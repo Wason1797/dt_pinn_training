@@ -1,0 +1,569 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Inference and visualization exporter for the 27D openings PINN.
+
+Companion to training/train_parametric_openings.py. Evaluates a trained model:
+
+    (x, y, z, t, 9 probe CO2 values, 6 windows x (velocity, inlet CO2), 2 door velocities)
+        -> (u, v, w, p, co2_ppm, occupancy)
+
+Two habits from the sibling scripts are kept on purpose:
+
+  1. The activation, layer sizes and layout are read from the checkpoint's ``model_config`` and
+     ``input_layout``. A Tanh checkpoint silently loaded into a SiLU-built model produces a wrong
+     field with zero warnings, so nothing about the architecture is assumed here.
+  2. Counts (windows, doors, probes) come from the checkpoint metadata and every caller-supplied
+     list is validated against them, naming both numbers when they disagree.
+
+A window velocity of 0 means CLOSED. There is no separate open/closed flag in the model, so
+``--window-velocities 1.2 1.2 0 0 1.2 0`` is a complete scenario.
+"""
+
+import argparse
+import os
+import sys
+from datetime import datetime
+from typing import Dict, List, Tuple
+from xml.etree import ElementTree as ET
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pyvista as pv
+import torch
+
+from physicsnemo.models.mlp.fully_connected import FullyConnected
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
+OUTPUT_DIR = os.path.join(REPO_ROOT, "outputs")
+
+from training.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
+
+
+def select_device(requested_device: str = "auto") -> torch.device:
+    if requested_device != "auto":
+        return torch.device(requested_device)
+    if torch.backends.mps.is_available():
+        print("Using Apple Silicon (MPS) acceleration 🚀")
+        return torch.device("mps")
+    elif torch.cuda.is_available():
+        print("Using NVIDIA CUDA acceleration 🚀")
+        return torch.device("cuda")
+    else:
+        print("Running on CPU.")
+        return torch.device("cpu")
+
+
+def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnected, Dict]:
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
+
+    print(f"Loading checkpoint from: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError(
+            f"{checkpoint_path} is a bare state_dict: the openings scripts need the metadata "
+            "(input_layout, probe_positions, t_max) that save_training_checkpoint writes."
+        )
+
+    state_dict = checkpoint["model_state_dict"]
+    metadata: Dict = {k: v for k, v in checkpoint.items() if k != "model_state_dict"}
+
+    model_config = metadata.get("model_config")
+    if model_config is None:
+        raise ValueError(
+            f"{checkpoint_path} carries no model_config; refusing to guess the architecture."
+        )
+
+    in_features = int(model_config["in_features"])
+    out_features = int(model_config["out_features"])
+    num_layers = int(model_config["num_layers"])
+    layer_size = int(model_config["layer_size"])
+    activation = str(model_config.get("activation", "silu")).lower()
+    skip_connections = bool(model_config.get("skip_connections", False))
+    weight_norm = bool(model_config.get("weight_norm", False))
+
+    print(
+        f"Rebuilding FullyConnected({in_features} -> {num_layers} x {layer_size} "
+        f"[{activation}] -> {out_features}), skip_connections={skip_connections}, "
+        f"weight_norm={weight_norm}"
+    )
+
+    model = FullyConnected(
+        in_features=in_features,
+        out_features=out_features,
+        num_layers=num_layers,
+        layer_size=layer_size,
+        activation_fn=activation,
+        skip_connections=skip_connections,
+        weight_norm=weight_norm,
+    ).to(device)
+
+    model.load_state_dict(state_dict)
+    model.eval()
+    return model, metadata
+
+
+def layout_of(metadata: Dict, in_features: int) -> List[str]:
+    """The checkpoint's declared input layout, validated against the rebuilt network."""
+    layout = metadata.get("input_layout")
+    if layout is None:
+        raise ValueError("Checkpoint has no input_layout; this is not an openings checkpoint.")
+    layout = [str(name) for name in layout]
+    if len(layout) != in_features:
+        raise ValueError(
+            f"input_layout declares {len(layout)} names but in_features={in_features}"
+        )
+    return layout
+
+
+def build_features(
+    grid_pts: np.ndarray,
+    t_val: float,
+    probe_co2: np.ndarray,
+    window_velocity: np.ndarray,
+    window_co2: np.ndarray,
+    door_velocity: np.ndarray,
+    layout: List[str],
+) -> np.ndarray:
+    """Assemble the model input BY NAME, in the checkpoint's declared order."""
+    n = grid_pts.shape[0]
+    columns: Dict[str, np.ndarray] = {
+        "x": grid_pts[:, 0:1],
+        "y": grid_pts[:, 1:2],
+        "z": grid_pts[:, 2:3],
+        "t": np.full((n, 1), t_val, dtype=np.float32),
+    }
+    for index, name in enumerate(probe_names(layout)):
+        columns[name] = np.full((n, 1), probe_co2[index], dtype=np.float32)
+    for k in range(len(window_velocity)):
+        columns[f"window_{k + 1}_velocity"] = np.full((n, 1), window_velocity[k], dtype=np.float32)
+        columns[f"window_{k + 1}_inlet_co2"] = np.full((n, 1), window_co2[k], dtype=np.float32)
+    for d in range(len(door_velocity)):
+        columns[f"door_{d + 1}_velocity"] = np.full((n, 1), door_velocity[d], dtype=np.float32)
+    return np.hstack([columns[name] for name in layout]).astype(np.float32)
+
+
+def predict_in_batches(
+    model: FullyConnected,
+    features: np.ndarray,
+    device: torch.device,
+    batch_size: int = 65536,
+) -> np.ndarray:
+    total_pts = features.shape[0]
+    out_features = int(model.out_features)
+    preds = np.empty((total_pts, out_features), dtype=np.float32)
+
+    with torch.no_grad():
+        for start in range(0, total_pts, batch_size):
+            end = min(start + batch_size, total_pts)
+            batch = torch.from_numpy(features[start:end]).to(device=device, dtype=torch.float32)
+            preds[start:end] = model(batch).cpu().numpy()
+
+    return preds
+
+
+def write_pvd_file(pvd_path: str, entries: List[Tuple[float, str]]) -> None:
+    root = ET.Element("VTKFile", type="Collection", version="0.1")
+    collection = ET.SubElement(root, "Collection")
+    for timestep, filepath in entries:
+        ET.SubElement(collection, "DataSet", timestep=str(timestep), file=filepath)
+    tree = ET.ElementTree(root)
+    os.makedirs(os.path.dirname(os.path.abspath(pvd_path)), exist_ok=True)
+    ET.indent(tree, space="  ")
+    tree.write(pvd_path, xml_declaration=True, encoding="utf-8")
+
+
+def _point_data(vtu: pv.UnstructuredGrid, preds: np.ndarray) -> None:
+    """The channel names the twin and the UI use, plus the legacy aliases for old ParaView states."""
+    vtu.point_data["velocity_u"] = preds[:, 0]
+    vtu.point_data["velocity_v"] = preds[:, 1]
+    vtu.point_data["velocity_w"] = preds[:, 2]
+    vtu.point_data["velocity_mag"] = np.linalg.norm(preds[:, 0:3], axis=1)
+    vtu.point_data["pressure"] = preds[:, 3]
+    vtu.point_data["co2_ppm"] = preds[:, 4]
+    vtu.point_data["pollutant_c"] = preds[:, 4]
+    if preds.shape[1] > 5:
+        vtu.point_data["occupancy"] = preds[:, 5]
+
+
+def export_snapshot(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_eval: float,
+    probe_co2: np.ndarray,
+    window_velocity: np.ndarray,
+    window_co2: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_vtu: str,
+    resolution: int = 40,
+) -> pv.UnstructuredGrid:
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    res = resolution
+    print(
+        f"Evaluating 3D grid ({res}x{res}x{res} = {res**3:,} pts) at t={t_eval:.1f}s, "
+        f"windows={np.round(window_velocity, 2).tolist()}, "
+        f"doors={np.round(door_velocity, 2).tolist()}..."
+    )
+
+    grid_x, grid_y, grid_z = np.mgrid[
+        xmin:xmax:complex(0, res),
+        ymin:ymax:complex(0, res),
+        zmin:zmax:complex(0, res),
+    ]
+    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+
+    features = build_features(
+        grid_pts, t_eval, probe_co2, window_velocity, window_co2, door_velocity, layout
+    )
+    preds = predict_in_batches(model, features, device)
+
+    vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
+    _point_data(vtu, preds)
+    os.makedirs(os.path.dirname(os.path.abspath(output_vtu)), exist_ok=True)
+    vtu.save(output_vtu)
+    print(f"Saved 3D VTU snapshot to: {output_vtu}")
+    return vtu
+
+
+def export_timelapse(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_max: float,
+    probe_co2: np.ndarray,
+    window_velocity: np.ndarray,
+    window_co2: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_dir: str,
+    n_frames: int = 60,
+    resolution: int = 40,
+) -> str:
+    os.makedirs(output_dir, exist_ok=True)
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    res = resolution
+
+    print(
+        f"Generating timelapse ({n_frames} frames, {res}x{res}x{res}) across t in [0, {t_max:.1f}]s..."
+    )
+
+    grid_x, grid_y, grid_z = np.mgrid[
+        xmin:xmax:complex(0, res),
+        ymin:ymax:complex(0, res),
+        zmin:zmax:complex(0, res),
+    ]
+    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+
+    entries: List[Tuple[float, str]] = []
+    for frame, t_val in enumerate(np.linspace(0.0, t_max, n_frames)):
+        features = build_features(
+            grid_pts, float(t_val), probe_co2, window_velocity, window_co2, door_velocity, layout
+        )
+        preds = predict_in_batches(model, features, device)
+
+        vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
+        _point_data(vtu, preds)
+
+        frame_file = f"step_{frame:04d}_t_{t_val:05.1f}s.vtu"
+        vtu.save(os.path.join(output_dir, frame_file))
+        entries.append((float(t_val), frame_file))
+
+        if (frame + 1) % 10 == 0 or frame == n_frames - 1:
+            print(f"    Exported frame {frame + 1}/{n_frames} at t = {t_val:.2f} s")
+
+    pvd_path = os.path.join(output_dir, "openings_timelapse.pvd")
+    write_pvd_file(pvd_path, entries)
+    return pvd_path
+
+
+def plot_2d_slice(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_eval: float,
+    probe_co2: np.ndarray,
+    window_velocity: np.ndarray,
+    window_co2: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_png: str,
+    z_eval: float = 1.10,
+    resolution: int = 100,
+) -> None:
+    """2D XY slice at ``z_eval``: velocity, CO2 in ppm, the predicted occupancy, and pressure."""
+    xmin, xmax, ymin, ymax, _, _ = bounds
+
+    x = np.linspace(xmin, xmax, resolution)
+    y = np.linspace(ymin, ymax, resolution)
+    xx, yy = np.meshgrid(x, y)
+    zz = np.full_like(xx, fill_value=z_eval)
+
+    slice_pts = np.vstack((xx.flatten(), yy.flatten(), zz.flatten())).T.astype(np.float32)
+    features = build_features(
+        slice_pts, t_eval, probe_co2, window_velocity, window_co2, door_velocity, layout
+    )
+    preds = predict_in_batches(model, features, device)
+
+    u = preds[:, 0].reshape(resolution, resolution)
+    v = preds[:, 1].reshape(resolution, resolution)
+    w = preds[:, 2].reshape(resolution, resolution)
+    v_mag = np.linalg.norm(preds[:, 0:3], axis=1).reshape(resolution, resolution)
+    p = preds[:, 3].reshape(resolution, resolution)
+    c = preds[:, 4].reshape(resolution, resolution)
+    occupancy = preds[:, 5].reshape(resolution, resolution) if preds.shape[1] > 5 else None
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 11))
+
+    im0 = axes[0, 0].imshow(v_mag, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="viridis")
+    axes[0, 0].streamplot(x, y, u, v, color="white", density=0.8, linewidth=0.7, arrowsize=0.8)
+    fig.colorbar(im0, ax=axes[0, 0], label="Velocity Magnitude (m/s)")
+    axes[0, 0].set_title(f"Velocity & Streamlines (Z = {z_eval:.2f} m, t = {t_eval:.1f} s)")
+    axes[0, 0].set_xlabel("X (m)")
+    axes[0, 0].set_ylabel("Y (m)")
+
+    im1 = axes[0, 1].imshow(c, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="inferno")
+    fig.colorbar(im1, ax=axes[0, 1], label="CO2 (ppm)")
+    axes[0, 1].set_title("CO2 Concentration (ppm)")
+    axes[0, 1].set_xlabel("X (m)")
+    axes[0, 1].set_ylabel("Y (m)")
+
+    if occupancy is not None:
+        im2 = axes[1, 0].imshow(
+            occupancy, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="magma"
+        )
+        fig.colorbar(im2, ax=axes[1, 0], label="Occupancy (people/m³)")
+        axes[1, 0].set_title(f"Predicted Occupancy (people/m³, total {float(np.sum(occupancy)):.3f})")
+    else:
+        axes[1, 0].set_title("Occupancy: not predicted by this checkpoint")
+    axes[1, 0].set_xlabel("X (m)")
+    axes[1, 0].set_ylabel("Y (m)")
+
+    im3 = axes[1, 1].imshow(w, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="bwr")
+    fig.colorbar(im3, ax=axes[1, 1], label="Vertical Velocity w (m/s)")
+    axes[1, 1].set_title("Vertical Velocity (w)")
+    axes[1, 1].set_xlabel("X (m)")
+    axes[1, 1].set_ylabel("Y (m)")
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(output_png)), exist_ok=True)
+    plt.savefig(output_png, dpi=200)
+    plt.close()
+    print(f"Exported 2D slice visualization to: {output_png}")
+
+
+def bounds_from(metadata: Dict) -> Tuple[float, float, float, float, float, float]:
+    """The room's six bounds: from the checkpoint when present, else straight from the STL."""
+    raw = metadata.get("bounds")
+    if raw is None:
+        raw = pv.read(os.path.join(GEOM_DIR, "RoomVolume.stl")).bounds
+    x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in raw)
+    return (x_min, x_max, y_min, y_max, z_min, z_max)
+
+
+def _expand(values: List[float] | None, count: int, name: str, default: float) -> np.ndarray:
+    """One value expands to all; otherwise the count must match exactly."""
+    if values is None:
+        return np.full(count, fill_value=default, dtype=np.float32)
+    if len(values) == 1:
+        return np.full(count, fill_value=values[0], dtype=np.float32)
+    if len(values) != count:
+        raise ValueError(f"expected {count} {name}, got {len(values)}")
+    return np.array(values, dtype=np.float32)
+
+
+def validate_count(values: List[float] | None, count: int, label: str) -> None:
+    if values is not None and len(values) not in (1, count):
+        raise ValueError(f"expected {count} {label}, got {len(values)}")
+
+
+def main() -> None:
+    date_str = datetime.now().strftime("%Y-%m-%d")
+    # Matches the trainer's auto-naming at its config defaults (6 hidden x 512, tanh).
+    default_dir = os.path.join(OUTPUT_DIR, date_str, "parametric_openings_tanh_L6_W512")
+    default_ckpt = os.path.join(default_dir, "model_latest.pth")
+
+    parser = argparse.ArgumentParser(
+        description="Inference and visualization for the 27D openings PINN."
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        default=default_ckpt,
+        help="Path to a trained openings checkpoint (.pth).",
+    )
+    parser.add_argument(
+        "--probe-co2",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Probe CO2 in ppm: nine values (centre, windows west->east, doors west->east) "
+        "or one value for all nine.",
+    )
+    parser.add_argument(
+        "--window-velocities",
+        type=float,
+        nargs="+",
+        default=None,
+        help="One velocity per window in m/s; 0 means CLOSED "
+        "(e.g. --window-velocities 1.2 1.2 0 0 1.2 0).",
+    )
+    parser.add_argument(
+        "--window-co2",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Inlet CO2 per window in ppm (one value expands to all).",
+    )
+    parser.add_argument(
+        "--door-velocities",
+        type=float,
+        nargs="+",
+        default=None,
+        help="One outlet velocity per door in m/s (one value expands to all).",
+    )
+    parser.add_argument(
+        "--time",
+        type=float,
+        default=300.0,
+        help="Evaluation time in seconds, within [0, t_max] (default: 300.0).",
+    )
+    parser.add_argument("--resolution", type=int, default=40, help="Grid resolution (default: 40).")
+    parser.add_argument(
+        "--slice",
+        action="store_true",
+        help="Export a 2D PNG slice at --slice-z (default 1.10 m).",
+    )
+    parser.add_argument(
+        "--slice-z", type=float, default=1.10, help="Height of the 2D slice (default: 1.10 m)."
+    )
+    parser.add_argument(
+        "--timelapse", action="store_true", help="Export a PVD/VTU time series."
+    )
+    parser.add_argument(
+        "--n-frames", type=int, default=60, help="Frames for --timelapse (default: 60)."
+    )
+    parser.add_argument("--output-dir", type=str, default=None, help="Output directory.")
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        choices=["auto", "cpu", "cuda", "mps"],
+        help="Computing device (default: auto).",
+    )
+
+    args = parser.parse_args()
+    device = select_device(args.device)
+
+    model, metadata = load_model(args.checkpoint, device)
+    layout = layout_of(metadata, int(model.in_features))
+
+    num_windows = int(metadata.get("num_windows", 0))
+    num_doors = int(metadata.get("num_doors", 0))
+    probe_count = len(probe_names(layout))
+    print(
+        f"Openings checkpoint: {num_windows} windows, {num_doors} doors "
+        f"({len(layout)} features, {int(model.out_features)} outputs)"
+    )
+
+    if num_windows < 1 or num_doors < 1 or probe_count < 1:
+        raise ValueError(
+            f"checkpoint metadata looks incomplete: num_windows={num_windows}, "
+            f"num_doors={num_doors}, probes={probe_count}"
+        )
+
+    validate_count(args.window_velocities, num_windows, "window velocities")
+    validate_count(args.door_velocities, num_doors, "door velocities")
+    validate_count(args.window_co2, num_windows, "window inlet CO2 values")
+    validate_count(args.probe_co2, probe_count, "probe CO2 values")
+
+    window_velocity = _expand(args.window_velocities, num_windows, "window velocities", 1.0)
+    window_co2 = _expand(args.window_co2, num_windows, "window inlet CO2 values", 420.0)
+    door_velocity = _expand(args.door_velocities, num_doors, "door velocities", 0.5)
+    probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
+
+    t_max = float(metadata.get("t_max", 300.0))
+    if not 0.0 <= args.time <= t_max:
+        raise ValueError(f"--time {args.time} is outside the checkpoint's horizon [0, {t_max}]")
+
+    if "bounds" in metadata:
+        bounds = bounds_from(metadata)
+    else:
+        bounds = bounds_from({})
+
+    output_dir = args.output_dir or os.path.join(
+        os.path.dirname(os.path.abspath(args.checkpoint)), "inference"
+    )
+    os.makedirs(output_dir, exist_ok=True)
+
+    window_centers = metadata.get("window_centers")
+    print("\n" + "=" * 60)
+    print(f"Opening Configuration ({num_windows} windows, {num_doors} doors):")
+    for w_idx, vel in enumerate(window_velocity, start=1):
+        loc = ""
+        if window_centers is not None and len(window_centers) >= w_idx:
+            loc = f" (X = {window_centers[w_idx - 1][0]:.2f} m)"
+        status = "CLOSED" if vel == 0.0 else f"OPEN ({vel:.2f} m/s)"
+        print(f"  Window {w_idx}{loc}: {status}, inlet {window_co2[w_idx - 1]:.0f} ppm")
+    for d_idx, vel in enumerate(door_velocity, start=1):
+        print(f"  Door {d_idx}: outlet {vel:.2f} m/s")
+    print(f"  Probes (ppm): {np.round(probe_co2, 0).tolist()}")
+    print(f"Evaluation Time: {args.time:.1f} s of {t_max:.0f} s")
+    print("=" * 60 + "\n")
+
+    if args.timelapse:
+        pvd_path = export_timelapse(
+            model=model,
+            bounds=bounds,
+            layout=layout,
+            t_max=t_max,
+            probe_co2=probe_co2,
+            window_velocity=window_velocity,
+            window_co2=window_co2,
+            door_velocity=door_velocity,
+            device=device,
+            output_dir=os.path.join(output_dir, "timelapse"),
+            n_frames=args.n_frames,
+            resolution=args.resolution,
+        )
+        print(f"Exported timelapse to {pvd_path}")
+
+    export_snapshot(
+        model=model,
+        bounds=bounds,
+        layout=layout,
+        t_eval=args.time,
+        probe_co2=probe_co2,
+        window_velocity=window_velocity,
+        window_co2=window_co2,
+        door_velocity=door_velocity,
+        device=device,
+        output_vtu=os.path.join(output_dir, f"snapshot_t_{args.time:.1f}s.vtu"),
+        resolution=args.resolution,
+    )
+
+    if args.slice:
+        plot_2d_slice(
+            model=model,
+            bounds=bounds,
+            layout=layout,
+            t_eval=args.time,
+            probe_co2=probe_co2,
+            window_velocity=window_velocity,
+            window_co2=window_co2,
+            door_velocity=door_velocity,
+            device=device,
+            output_png=os.path.join(output_dir, f"slice_t_{args.time:.1f}s.png"),
+            z_eval=args.slice_z,
+            resolution=max(args.resolution, 80),
+        )
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,81 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# LIVE config, read ONLY by training/train_parametric_openings.py.
+#
+# 27 inputs = (x, y, z, t) + 9 probe CO2 values + 6 windows * (velocity, co2)
+#             + 2 doors * (velocity).   CO2 in ppm, occupancy in people/m3 (an OUTPUT).
+# A closed window is velocity 0; doors carry no concentration (their CO2 is probe_door_k_co2).
+#
+# YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
+
+arch:
+  num_layers: 6
+  layer_size: 512          # 256 was enough for 13 inputs; nine field inputs need more room
+  activation: tanh
+  skip_connections: false
+  weight_norm: false
+
+optimizer:
+  lr: 1.0e-3
+
+loss_weights:
+  phy: 1.0
+  walls: 1.0
+  windows: 1.0
+  doors: 1.0
+  ic: 1.0
+  sealed: 1.0              # closed-window diffusive leak
+  occupancy: 1.0           # non-negativity of the predicted people field
+
+points:
+  interior: 8000
+  walls: 2000
+  windows_per_window: 200
+  doors_per_door: 200
+  ic: 2000                 # sampled at the nine probe positions, not in the interior
+
+probes:
+  # Nine CO2 probe positions, in model order: probe_0 = room centre, probe_window_1..6 =
+  # windows west -> east, probe_door_1..2 = doors. Set `explicit` to measured [x, y, z] triples
+  # (metres) and the list is used verbatim - no code change, and the checkpoint records exactly
+  # what was used.
+  explicit: null
+  # Used when `explicit` is null: 33 cm below the ceiling, 70 cm inside each opening.
+  drop_from_roof: 0.33
+  standoff: 0.70
+
+physics:
+  t_max: 300.0             # 5 minutes; the room's stations report every 60-67 s (meas. cadence)
+  # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
+  v_min: 0.0
+  v_max: 5.0
+  # CO2 ranges, taken from the room's own history rather than guessed
+  # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
+  # min 388, p01 404, p50 466, p95 1249, p99 1951, max 3759 ppm.
+  # The probe range spans the full observed set (400-4000) so the model never extrapolates on
+  # real input; the inlet range is the outdoor/ingress case, 400-2000.
+  window_co2_ppm: [400.0, 2000.0]
+  probe_co2_ppm: [400.0, 4000.0]
+  # A closed window is exactly zero velocity, so training samples the two cases directly: a
+  # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
+  closed_probability: 0.4
+  # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
+  gate_velocity: 0.1
+  tau_ramp: 2.0
+  nu: 0.01
+  rho: 1.0
+  diffusivity: 0.005
+  emission_per_person_g_s: 0.010   # 18 L/h, light activity (the README's documented rate)
+  breathing_height: 1.10
+  c_ref: 1000.0
+
+max_iters: 60000
+log_every: 10
+snapshot_every: 1000
+snapshot_resolution: 35
+log_csv: true
+
+resume: null
+checkpoint: null
+output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>

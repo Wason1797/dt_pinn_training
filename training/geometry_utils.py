@@ -165,6 +165,28 @@ def decompose_windows(windows_pv: pv.PolyData) -> Tuple[List[pv.PolyData], int]:
     return window_bodies, len(window_bodies)
 
 
+def select_windows(windows_pv: pv.PolyData, drop_from_ends: int = 1) -> List[pv.PolyData]:
+    """Return the window bodies sorted west -> east, minus `drop_from_ends` at each end.
+
+    Windows.stl is exported per sash, and the two outermost bodies are out of scope for this
+    model. Nothing is merged and the STL is never re-exported: the selection is expressed here,
+    so the six kept bodies keep the exact geometry the rest of the pipeline measured.
+    """
+    bodies = sorted(windows_pv.split_bodies(), key=lambda body: body.center[0])
+    if drop_from_ends <= 0:
+        return bodies
+    if len(bodies) - 2 * drop_from_ends < 1:
+        raise ValueError(
+            f"cannot drop {drop_from_ends} bodies from each end of {len(bodies)} windows"
+        )
+    return bodies[drop_from_ends : len(bodies) - drop_from_ends]
+
+
+def split_doors(doors_pv: pv.PolyData) -> List[pv.PolyData]:
+    """Return the door bodies sorted west -> east (both doors are always outlets)."""
+    return sorted(doors_pv.split_bodies(), key=lambda body: body.center[0])
+
+
 def find_seated_breathing_center(
     volume_pv: pv.PolyData,
     breathing_height: float = 1.10,

@@ -21,6 +21,10 @@ pinn_training/
 │   ├── train_parametric_occupancy.py # 6D (x,y,z,t,V_inlet,N_people) Parametric PINN
 │   ├── train_parametric_multi_window.py # 13D (x,y,z,t,V_1..V_8,N_people) Multi-Window PINN
 │   ├── train_parametric_multi_window_tanh.py # 13D Multi-Window, tunable arch (Tanh, flat LR, weighted loss)
+│   ├── train_parametric_openings.py # 27D Openings (6 windows, 2 doors, 9 probes) CO2 mass balance, occupancy as OUTPUT
+│   ├── openings_physics.py         # Openings residuals: CO2 mass balance, probe positions, ppm<->g/m3 carrier
+│   ├── openings_inputs.py          # Openings input/output layout names (written into every checkpoint)
+│   ├── verify_openings_setup.py    # Guard: geometry, probes, units, layout, residual scaling
 │   ├── checkpoint_utils.py         # Checkpoint save/load, resume & warm-start helpers
 │   ├── geometry_utils.py           # STL domain extraction, window decomposition, obstacle masking
 │   └── verify_geometry_match.py    # Regression check: geometry_utils vs legacy baseline
@@ -30,12 +34,14 @@ pinn_training/
 │   ├── inference_parametric.py     # Real-time query for arbitrary V_inlet (0.2 - 2.5 m/s)
 │   ├── inference_parametric_occupancy.py # Real-time query for arbitrary V_inlet & N_people
 │   ├── inference_parametric_multi_window.py # Real-time query for independent window velocities (V1..V8)
-│   └── inference_parametric_multi_window_tanh.py # Tunable-arch query (rebuilds the trained activation)
+│   ├── inference_parametric_multi_window_tanh.py # Tunable-arch query (rebuilds the trained activation)
+│   └── inference_openings.py       # Openings query: 9 probes + 6 window fluxes + 2 door fluxes
 ├── rendering/                      # Headless visualization & video rendering
 │   └── paraview_animate.py         # ParaView / pvpython batch animation renderer
 ├── outputs/                        # Checkpoints (.pth), snapshots (.vtu), and collections (.pvd)
 ├── config.yaml                     # Model architecture and scheduler config
 ├── config_multi_window_tanh.yaml   # Live config for the tunable-architecture trainer
+├── config_openings.yaml            # Live config for the openings trainer (probes, ranges, gate)
 └── README.md
 ```
 
@@ -105,6 +111,54 @@ $$\begin{aligned}
 - **Doors ($Y \approx 0\,\text{m}$):** Zero relative pressure outlet ($p = 0\,\text{Pa}$).
 - **Walls & Column Cylinders:** No-slip boundary ($u = v = w = 0\,\text{m/s}$).
 - **Initial Condition ($t = 0$):** Fluid initially at rest ($\mathbf{u} = \mathbf{0}, p = 0, c = 0$) or customized via fine-tuning.
+
+### 4. The Openings Model (1.8): CO2 Mass Balance with Predicted Occupancy
+
+Families **1.1 – 1.7** solve the transport equation above with a **hardcoded Gaussian source** for a fixed
+occupant count: `c` is dimensionless and `S(x)` is a shape the modeller chooses. The **openings model (1.8)**
+removes that assumption — occupancy becomes an output and the source is whatever the field implies:
+
+$$\begin{aligned}
+\text{3'. CO2 Mass Balance (conservation form):} \quad &
+  \frac{\partial c}{\partial t} + \nabla\cdot(\mathbf{u}c) - D\nabla^2 c = N(\mathbf{x},t)\,\kappa \\[4pt]
+\text{4. Occupant Source:} \quad &
+  \kappa = \dot{Q}_{\text{person}} / 1.83\times10^{-3}\ \text{ppm}\cdot\text{m}^3/(\text{g/s})
+\end{aligned}$$
+
+- `c` is **ppm** (the SCD41's unit, and the database's), `N` is **people/m³** and is **predicted** — so
+  `∫ N dV` over the room is the inferred head count and nothing has to measure people or guess a Gaussian.
+- The flux form `∇·(uc)` is used (not `u·∇c`) so a violated continuity equation shows up in the CO2 residual
+  instead of cancelling.
+- The transport residual is divided by `c_ref = 1000 ppm` **only** for loss balancing: a raw ppm-scale residual
+  would dominate the momentum terms by ~10⁶.
+
+| Input | Symbol | Range | Notes |
+| :--- | :---: | :---: | :--- |
+| Nine probe concentrations | `probe_0_co2`, `probe_window_1..6_co2`, `probe_door_1..2_co2` | 400 – 4000 ppm | Room centre, then windows west→east, then doors west→east. Measured, not interpolated |
+| Window through-flow | `window_k_velocity` | 0 – 5 m/s | **0 means closed** — there is no separate open/closed input |
+| Window inlet air | `window_k_inlet_co2` | 400 – 2000 ppm | The outside air entering that window |
+| Door through-flow | `door_k_velocity` | 0 – 5 m/s | Doors are always outlets |
+| Occupancy | `N` | output | people/m³, never an input |
+| Source coefficient | `κ` | 5.46 ppm·m³/(g/s) | `0.010 g/s` per person ÷ `1.83e-3 g/m³ per ppm` |
+| Inlet gate | `gate_velocity` | 0.1 m/s | `gate = V/(V + gate_velocity)`: 0 at a closed window, ~0.9 at 1 m/s |
+| CO2 unit conversion | — | `1 ppm ≈ 1.83 mg/m³` | At 20 °C, 1 atm. The room measured 15.9 – 30.6 °C, so this is accurate to ±5 % |
+
+**Doors carry no concentration input.** A door's CO2 reading is already its probe, and an outlet needs no
+imposed concentration: whatever reaches the door leaves with the flow. Listing it twice would report one
+measurement as two.
+
+| Opening | Condition | Normal velocity | CO2 |
+| :--- | :--- | :--- | :--- |
+| Windows | $v > 0$ (open) | $v = -v_{\text{meas}}\tanh(3t/\tau)$ | $c = c_{\text{meas}}$ (inlet) |
+| Windows | $v = 0$ (closed) | $v = 0,\ u = w = 0$ | $\partial c/\partial y = 0$ (sealed) |
+| Doors | always outlet | $v = -v_{\text{meas}}\tanh(3t/\tau)$ | none imposed; leaves with the flow, $p = 0$ |
+
+The CO2 boundary term is weighted by `gate = v_meas / (v_meas + gate_velocity)`, so it is exactly 0 at zero
+velocity and there is no state flag to learn or validate: a wall admits no air, a window cracked open still
+does. The initial condition is $u = v = w = 0$ and $c = \text{probe}_k$ **at the nine probe positions** — direct
+anchoring, no reconstruction kernel. Probes sit 33 cm below the ceiling and 70 cm inside each opening by
+default, or exactly where `probes.explicit` puts them; the two outermost window bodies are ignored and
+nothing is merged or re-exported. `N ≥ 0` is enforced with a penalty, not a clip.
 
 ---
 
@@ -242,6 +296,43 @@ Resuming works the same as every other trainer, and the architecture is validate
 ```bash
 .venv/bin/python training/train_parametric_multi_window_tanh.py \
   resume=outputs/2026-09-17/parametric_multi_window_tanh_L5_W128/model_checkpoint_10000.pth
+```
+
+#### 1.8 27D Openings PINN (6 windows, 2 doors, 5-minute horizon, occupancy as an output)
+
+*The model behind the digital twin: it takes exactly what the sensor network reports — nine CO2 probes, six
+window fluxes with their inlet air, two door fluxes — and predicts the room's CO2 field plus how many people
+are in it. Windows are never "open or closed" to this model, only `v = 0` or not.*
+
+```bash
+# Guard first: geometry, probe positions, units, layout and residual scaling
+.venv/bin/python training/verify_openings_setup.py
+
+# Then the run (5 hidden x 512 Tanh by default; see config_openings.yaml)
+.venv/bin/python training/train_parametric_openings.py
+```
+
+- **What it does:** Trains a fully-connected MLP
+  $(x, y, z, t, \text{probe}_0 \dots \text{probe\_door}_2\ [9],\ W_1 \dots W_6 \times (\text{velocity}, \text{inlet co2}),\ D_1, D_2) \to (u, v, w, p, c\ [\text{ppm}], N\ [\text{people/m}^3])$ — 27 inputs, 6 outputs. The physics is section 4 above: CO2 mass balance in conservation form with occupancy as the source, so the head count is **inferred** from the measured concentrations rather than supplied.
+- **Why 300 s:** the room's stations report every 60–67 s, so a 5-minute horizon is about five samples ahead. `t_max` is a config value, not a constant.
+- **Anchored initial condition:** `u = v = w = 0` and `c = probe_k` at the nine probe positions, sampled `points.ic` times per iteration. No interpolation kernel is involved anywhere in training.
+- **Closed windows:** a fraction `closed_probability` of windows is set to exactly `0 m/s`; the CO2 inlet term is gated by `gate = V/(V + gate_velocity)` so a closed window admits no air. Nothing else has to be sampled or validated.
+- **Probe positions are configuration.** `probes.explicit` takes nine `[x, y, z]` triples (metres) verbatim and the checkpoint records them along with `probe_source: explicit | derived`, so an exact sensor measurement never requires a code change. Changing them does require a retrain — they are model inputs.
+- **Outputs:** `outputs/YYYY-MM-DD/parametric_openings_<activation>_L<layers>_W<width>/` with `model_latest.pth`, `launch.log`, `loss_history.csv` and `snapshots_iter_*/` (5 time slices, `co2_ppm` + `occupancy` point data).
+- **Smoke run before committing to a night of training:**
+```bash
+.venv/bin/python training/train_parametric_openings.py max_iters=2 snapshot_every=2 \
+  points.interior=500 points.walls=200 points.windows_per_window=60 \
+  points.doors_per_door=60 points.ic=200
+```
+
+Checking the training ranges against the room's own history (the values in `config_openings.yaml` come from
+this):
+```bash
+# min/max CO2 and opening speed actually observed, in physical units
+psql -c "select min(scd41_co2)/1e6, max(scd41_co2)/1e6,
+                min(pav1015v_velocity)/1e6, max(pav1015v_velocity)/1e6
+           from sensor_data;"
 ```
 
 ### Resuming Training & Loading Checkpoints
@@ -497,6 +588,30 @@ All carry the same point-data arrays as every other exporter in this repo — `v
 
 ---
 
+#### 2.7 Generating Openings Visualizations ([inference/inference_openings.py](inference/inference_openings.py))
+
+```bash
+# Closed windows are velocity 0; probes are centre, 6 windows, 2 doors
+.venv/bin/python inference/inference_openings.py \
+  --checkpoint outputs/$(date +%F)/parametric_openings_tanh_L6_W512/model_latest.pth \
+  --probe-co2 700 700 700 750 800 750 700 700 700 \
+  --window-velocities 1.2 1.2 0 0 1.2 0 --window-co2 420 \
+  --door-velocities 0.5 0.5 \
+  --time 300 --resolution 24 --slice
+
+# Full time series over the 5-minute horizon, for ParaView
+.venv/bin/python inference/inference_openings.py \
+  --checkpoint outputs/$(date +%F)/parametric_openings_tanh_L6_W512/model_latest.pth \
+  --window-velocities 1.2 1.2 0 0 1.2 0 --timelapse --n-frames 60
+```
+
+Expect `Openings checkpoint: 6 windows, 2 doors (27 features, 6 outputs)`, then a `snapshot_t_<t>s.vtu` with
+`co2_ppm`, `occupancy`, `velocity_mag` and `pressure` point data. Any wrong list length fails by name —
+`ValueError: expected 6 window velocities, got 2` — and `--time` outside `[0, t_max]` is refused too, since the
+network was never trained beyond its horizon.
+
+---
+
 ### Step 3: Viewing & Rendering in ParaView
 
 ---
@@ -511,6 +626,7 @@ All carry the same point-data arrays as every other exporter in this repo — `v
    - For Multi-Window inference: `outputs/2026-09-16/parametric_multi_window/inference/timelapse/timelapse_multi_window.pvd`
    - For Tunable-Architecture inference: `outputs/2026-09-17/parametric_multi_window_tanh_L5_W128/inference/timelapse/timelapse_multi_window.pvd`
    - For in-training validation snapshots: `outputs/2026-09-17/parametric_multi_window_tanh_L5_W128/snapshots_iter_10000/multi_window_timelapse.pvd`
+   - For Openings inference: `outputs/<date>/parametric_openings_tanh_L6_W512/inference/timelapse/openings_timelapse.pvd`
 3. In the **Properties** panel on the left, click **Apply**.
 4. In the top toolbar, change **Solid Color** $\to$ **`velocity_mag`** or **`pollutant_c`**.
 5. Press the **▶ Play** button in the animation toolbar at the top. ParaView will scrub through physical simulation seconds ($t = 0 \to 120\,\text{s}$).
