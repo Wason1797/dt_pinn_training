@@ -16,6 +16,12 @@ import pyvista as pv
 REPO_ROOT = Path(__file__).resolve().parent.parent
 GEOM = REPO_ROOT / "geometries"
 
+# Run as a script, `sys.path[0]` is this directory, so `training.…` would need the repo root on the
+# path. uv installs the dependencies but not the project (there is no build backend), so do it here
+# rather than requiring PYTHONPATH or a `-m` invocation.
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
 WINDOW_COUNT = 6
 DOOR_COUNT = 2
 PROBE_COUNT = 9
@@ -162,24 +168,38 @@ def check_layout() -> None:
     from training.openings_inputs import build_input_layout, build_output_layout, probe_names
 
     layout = build_input_layout(num_windows=6, num_doors=2)
-    check("layout width", len(layout) == 27, str(len(layout)))
+    check("layout width", len(layout) == 36, str(len(layout)))
     check("layout prefix", layout[:4] == ["x", "y", "z", "t"], str(layout[:4]))
-    check("central probe first", layout[4] == "probe_0_co2", str(layout[4]))
+    co2_probes = probe_names(layout, "co2")
+    temperature_probes = probe_names(layout, "temperature")
+    check("central probe first", co2_probes[0] == "probe_0_co2", co2_probes[0])
     check(
         "window probe columns",
-        layout[5:11] == [f"probe_window_{i}_co2" for i in range(1, 7)],
-        str(layout[5:11]),
+        co2_probes[1:7] == [f"probe_window_{i}_co2" for i in range(1, 7)],
+        str(co2_probes[1:7]),
     )
     check(
         "door probe columns",
-        layout[11:13] == ["probe_door_1_co2", "probe_door_2_co2"],
-        str(layout[11:13]),
+        co2_probes[7:9] == ["probe_door_1_co2", "probe_door_2_co2"],
+        str(co2_probes[7:9]),
+    )
+    check(
+        "nine temperature probes, same order",
+        temperature_probes
+        == ["probe_0_temperature"]
+        + [f"probe_window_{i}_temperature" for i in range(1, 7)]
+        + ["probe_door_1_temperature", "probe_door_2_temperature"],
+        str(temperature_probes[:2]),
+    )
+    check(
+        "selecting one quantity never returns the other",
+        not set(co2_probes) & set(temperature_probes),
     )
     check(
         "window columns are velocity + inlet concentration",
-        layout[13:17]
+        layout[22:26]
         == ["window_1_velocity", "window_1_inlet_co2", "window_2_velocity", "window_2_inlet_co2"],
-        str(layout[13:17]),
+        str(layout[22:26]),
     )
     check(
         "no opening state anywhere",
@@ -192,20 +212,20 @@ def check_layout() -> None:
         str(layout[-2:]),
     )
     check(
-        "probe_names keeps the order",
-        probe_names(layout)
-        == ["probe_0_co2"]
-        + [f"probe_window_{i}_co2" for i in range(1, 7)]
-        + ["probe_door_1_co2", "probe_door_2_co2"],
-    )
-    check(
         "output layout",
-        build_output_layout() == ["u", "v", "w", "p", "co2_ppm", "occupancy"],
+        build_output_layout() == ["u", "v", "w", "p", "co2_ppm", "occupancy", "temperature_c"],
         str(build_output_layout()),
     )
+    try:
+        probe_names(layout, "humidity")
+    except ValueError:
+        check("an unknown probe quantity raises", True)
+    else:
+        check("an unknown probe quantity raises", False)
 
 
 def check_residual_magnitude() -> None:
+    """Every equation must be non-zero on a synthetic field and scaled to O(1)."""
     import torch
 
     from training.openings_physics import compute_mass_balance_residuals
@@ -214,17 +234,22 @@ def check_residual_magnitude() -> None:
     coords.requires_grad_(True)
     t = (torch.rand(256, 1, dtype=torch.float32) * 300.0).requires_grad_(True)
 
-    x, y = coords[:, 0:1], coords[:, 1:2]
+    x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
     # Every channel must depend on t, or autograd refuses the d/dt term: a real network output
-    # always does. The 0.0 * t terms keep the flow channels constant in time but still graph-linked.
+    # always does. The 0.0 * t terms keep a channel constant in time but still graph-linked.
+    # The flow field is deliberately not divergence-free (u has a y-dependence, v an x-dependence and
+    # w a z-dependence): a divergence-free test field would make the continuity residual identically
+    # zero and hide exactly the kind of unwired term this check is for.
+    temperature = 21.0 + 4.0 * torch.sin(x / 4.0) + 0.05 * t
     out = torch.cat(
         [
-            torch.sin(y) * 0.5 + 0.0 * t,
-            -torch.ones_like(x) * 0.8 + 0.0 * t,
-            0.0 * t,
-            0.0 * t,
+            0.5 * torch.sin(y) + 0.2 * z + 0.0 * t,
+            -0.8 + 0.3 * torch.sin(x) + 0.0 * t,
+            0.1 * torch.cos(z) + 0.0 * t,
+            0.7 * torch.sin(x / 2.0) * torch.cos(z / 3.0) + 0.0 * t,
             800.0 + 200.0 * torch.sin(x / 3.0) * torch.cos(y / 2.0) + 0.5 * t,
             torch.full_like(x, 0.2) + 0.0 * t,
+            temperature,
         ],
         dim=1,
     )
@@ -237,14 +262,143 @@ def check_residual_magnitude() -> None:
         rho=1.0,
         D=0.005,
         source_kappa=5.46,
+        beta=0.0334,
+        t_ambient=21.0,
+        alpha=0.005,
+        t_ref=5.0,
         c_ref=1000.0,
     )
     check("residuals are finite", all(bool(torch.isfinite(v).all()) for v in residuals.values()))
-    worst = max(float(torch.max(torch.abs(value)).detach()) for value in residuals.values())
     check(
-        "transport residual is O(1) after c_ref scaling",
+        "the equation set is continuity, three momenta, transport and energy",
+        set(residuals) == {"continuity", "momentum_x", "momentum_y", "momentum_z", "transport", "energy"},
+        str(sorted(residuals)),
+    )
+    # A residual that is identically zero means the term is not wired in - the failure that let the
+    # first run "converge" with a constant field and an identically zero physics loss.
+    magnitudes = {
+        name: float(torch.max(torch.abs(value)).detach()) for name, value in residuals.items()
+    }
+    check(
+        "no residual is identically zero",
+        all(magnitude > 1e-6 for magnitude in magnitudes.values()),
+        str({name: f"{value:.2e}" for name, value in magnitudes.items()}),
+    )
+    worst = max(magnitudes.values())
+    check(
+        "residuals are O(1) after non-dimensionalising",
         worst < 50.0,
         f"max |res| = {worst:.2f}",
+    )
+
+    # Buoyancy must actually enter the vertical momentum: removing beta has to change momentum_z.
+    cold = compute_mass_balance_residuals(
+        coords=coords,
+        t=t,
+        out=torch.cat([out[:, :6], torch.full_like(temperature, 21.0)], dim=1),
+        nu=0.01,
+        rho=1.0,
+        D=0.005,
+        source_kappa=5.46,
+        beta=0.0334,
+        t_ambient=21.0,
+        alpha=0.005,
+        t_ref=5.0,
+        c_ref=1000.0,
+    )
+    delta = float(
+        torch.max(torch.abs(residuals["momentum_z"] - cold["momentum_z"])).detach()
+    )
+    check(
+        "a temperature anomaly changes momentum_z (Boussinesq)",
+        delta > 1e-3,
+        f"max |delta| = {delta:.4f}",
+    )
+
+
+def check_feature_scaling() -> None:
+    """Scaling must map every feature into [-1, 1] and keep the activation out of saturation."""
+    import torch
+    from physicsnemo.models.mlp.fully_connected import FullyConnected
+
+    from training.openings_inputs import build_input_layout
+    from training.openings_physics import feature_scaling
+
+    layout = build_input_layout(num_windows=6, num_doors=2)
+    scale, offset = feature_scaling(
+        layout,
+        room_bounds(),
+        t_max=300.0,
+        probe_co2_ppm=(400.0, 4000.0),
+        probe_temperature_c=(15.9, 30.6),
+        window_co2_ppm=(400.0, 2000.0),
+        velocity=(0.0, 5.0),
+    )
+    check("one scale per feature", len(scale) == len(layout) == len(offset), str(len(scale)))
+
+    x_min, x_max, y_min, y_max, z_min, z_max = room_bounds()
+    high = {
+        "x": x_max,
+        "y": y_max,
+        "z": z_max,
+        "t": 300.0,
+        "probe_co2": 4000.0,
+        "probe_temperature": 30.6,
+        "window_inlet_co2": 2000.0,
+        "velocity": 5.0,
+    }
+    low = {
+        "x": x_min,
+        "y": y_min,
+        "z": z_min,
+        "t": 0.0,
+        "probe_co2": 400.0,
+        "probe_temperature": 15.9,
+        "window_inlet_co2": 400.0,
+        "velocity": 0.0,
+    }
+
+    def kind(name: str) -> str:
+        if name in ("x", "y", "z", "t"):
+            return name
+        if name.endswith("_inlet_co2"):
+            return "window_inlet_co2"
+        if name.endswith("_temperature"):
+            return "probe_temperature"
+        if name.endswith("_co2"):
+            return "probe_co2"
+        return "velocity"
+
+    upper = [high[kind(name)] * s + o for name, s, o in zip(layout, scale, offset)]
+    lower = [low[kind(name)] * s + o for name, s, o in zip(layout, scale, offset)]
+    check(
+        "each feature range maps to [-1, 1]",
+        all(abs(value - 1.0) < 1e-6 for value in upper)
+        and all(abs(value + 1.0) < 1e-6 for value in lower),
+        f"first feature: {lower[0]:.3f} .. {upper[0]:.3f}",
+    )
+
+    torch.manual_seed(7)
+    model = FullyConnected(
+        in_features=len(layout),
+        out_features=7,
+        num_layers=6,
+        layer_size=512,
+        activation_fn="tanh",
+        skip_connections=False,
+        weight_norm=False,
+    )
+    features = torch.rand(512, len(layout)) * 2.0 - 1.0
+    with torch.no_grad():
+        hidden = features
+        activations = []
+        for layer in model.layers:
+            hidden = layer(hidden)
+            activations.append(float(hidden.abs().mean()))
+    check(
+        "hidden activations stay out of tanh saturation",
+        max(activations) < 0.9,
+        "mean |activation| per layer: " + ", ".join(f"{value:.2f}" for value in activations),
     )
 
 
@@ -255,6 +409,7 @@ def main() -> None:
     check_physics()
     check_layout()
     check_residual_magnitude()
+    check_feature_scaling()
     print("\nAll openings-model setup checks passed.")
 
 

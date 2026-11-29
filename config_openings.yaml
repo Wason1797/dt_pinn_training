@@ -69,6 +69,19 @@ physics:
   emission_per_person_g_s: 0.010   # 18 L/h, light activity (the README's documented rate)
   breathing_height: 1.10
   c_ref: 1000.0
+  # Boussinesq buoyancy: momentum_z carries -beta (T - t_ambient). beta = g / T_mean with T_mean in
+  # kelvin (9.81 / 294), so a 5 K anomaly lifts air at ~0.17 m/s^2. t_ambient is the reference the
+  # linearisation is about, not a boundary condition.
+  beta: 0.0334             # m/s^2 per K
+  t_ambient: 21.0          # degC
+  # Thermal diffusivity of the energy equation. Effective rather than molecular (air's is 2.1e-5),
+  # to match the effective nu/diffusivity above: a coarse PINN cannot resolve the boundary layer.
+  t_alpha: 0.005           # m^2/s
+  t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
+  # Probe temperatures, from the room's own history (same dump as the CO2 ranges above):
+  # scd41_temperature min 15.94, p50 23.9, max 30.58 degC. Temperature is an input (one column per
+  # probe) and a predicted field, so the Boussinesq term has a measured value to start from.
+  probe_temperature_c: [15.9, 30.6]
 
 max_iters: 60000
 log_every: 10
