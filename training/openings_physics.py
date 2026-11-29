@@ -7,31 +7,42 @@ Three things live here:
 
 * where the nine probes are (`resolve_probe_positions`), because the network learns the initial
   field *at those points* and a wrong position silently corrupts a run,
-* the per-feature scaling that keeps the network's inputs inside ``[-1, 1]`` (`feature_scaling`),
-  and
-* the residuals the trainer minimises (`compute_mass_balance_residuals`), with CO2 in ppm and both
-  occupancy and temperature predicted rather than supplied.
+* the per-feature scaling that keeps the network's inputs inside ``[-1, 1]`` (`feature_scaling`), and
+* the residuals the trainer minimises (`compute_mass_balance_residuals`).
 
-The equation set follows ``AIQ_21_3D_CUDA-Copy1(1).ipynb`` (``IndoorThermalMultiphysics3D``):
+The equation set follows ``AIQ_21_3D_CUDA-Copy1(1).ipynb`` (``IndoorThermalMultiphysics3D``), minus
+the occupant source:
 
     continuity:   u_x + v_y + w_z = 0
     momentum_x:   u_t + u u_x + v u_y + w u_z + p_x / rho - nu lap(u) = 0
     momentum_y:   v_t + u v_x + v v_y + w v_z + p_y / rho - nu lap(v) = 0
     momentum_z:   w_t + u w_x + v w_y + w w_z + p_z / rho - nu lap(w) - beta (T - T_ambient) = 0
-    dispersion:   c_t + u c_x + v c_y + w c_z - D lap(c) - S = 0,      S = N * kappa
+    dispersion:   c_t + u c_x + v c_y + w c_z - D lap(c) = 0
     energy:       T_t + u T_x + v T_y + w T_z - alpha lap(T) = 0
+    humidity:     W_t + u W_x + v W_y + w W_z - D_h lap(W)
+                    = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
 
-i.e. advection-diffusion for each scalar (not the conservative ``div(u c)`` form), and a Boussinesq
-buoyancy term that acts on the vertical momentum only, linearised about ``T_ambient``.
+i.e. advection-diffusion for CO2 and heat (not the conservative ``div(u c)`` form) and a Boussinesq
+buoyancy term that acts on the vertical momentum only, linearised about ``T_ambient``. There is no
+source term: occupancy is not predicted, so it cannot supply one, and a scalar with no source simply
+transports and diffuses from what the probes measured at ``t = 0``.
 
-Two scalings keep the loss comparable across terms: the concentration residual divides by ``c_ref``
-(ppm-scale terms would otherwise dominate by ~1e6) and the energy residual by ``t_ref`` (a
-temperature scale in kelvin).
+Humidity is carried as the **humidity ratio** ``W`` in kg of water per kg of dry air, not as relative
+humidity, because ``W`` obeys linear conservation of mass while RH also depends on temperature and
+pressure. The mass balance is the room's moisture balance: generation ``m_gen``, ventilation pulling
+the room toward the supply air with the air-change rate ``Q/V`` (Q comes from the measured window
+through-flow and V from the room), and condensation ``m_cond``. Relative humidity is what the sensors
+report and what the twin displays, so `relative_humidity_to_ratio` and `ratio_to_relative_humidity`
+convert between the two with the Magnus-Tetens saturation curve: the probe readings are converted
+into W for the initial condition, and the serving side converts the predicted W back into RH using
+the predicted temperature.
 
-The occupancy field ``N`` is in people/m3 and enters the mass balance through ``S = N * kappa``:
-mass balance is what infers the head count, so no occupant count is an input.
+Three scalings keep the loss comparable across terms: the concentration residual divides by ``c_ref``
+(ppm-scale terms would otherwise dominate by ~1e6), the energy residual by ``t_ref`` (kelvin) and the
+humidity residual by ``humidity_ref`` (kg/kg).
 """
 
+import math
 from typing import Dict, List, Sequence, Tuple
 
 import pyvista as pv
@@ -42,9 +53,9 @@ CO2_MOLAR_MASS_G_PER_MOL = 44.01
 CO2_MOLAR_VOLUME_M3_PER_MOL = 0.02405
 G_PER_M3_PER_PPM = CO2_MOLAR_MASS_G_PER_MOL / CO2_MOLAR_VOLUME_M3_PER_MOL * 1e-6
 
-# Channel order of `build_output_layout()`: u, v, w, p, co2_ppm, occupancy, temperature_c.
-OCCUPANCY_CHANNEL = 5
-TEMPERATURE_CHANNEL = 6
+# Channel order of `build_output_layout()`: u, v, w, p, co2_ppm, temperature_c, humidity_ratio.
+TEMPERATURE_CHANNEL = 5
+HUMIDITY_CHANNEL = 6
 
 
 def ppm_to_g_per_m3(ppm: float) -> float:
@@ -55,15 +66,36 @@ def g_per_m3_to_ppm(g_per_m3: float) -> float:
     return g_per_m3 / G_PER_M3_PER_PPM
 
 
-def source_coefficient(emission_g_per_s: float) -> float:
-    """ppm/s produced by one person per cubic metre of room.
+def saturation_vapour_pressure_pa(temperature_c: float) -> float:
+    """Magnus-Tetens saturation vapour pressure over water, in Pa."""
+    return 610.94 * math.exp(17.625 * temperature_c / (temperature_c + 243.04))
 
-    The source is ``S = N(x) * kappa`` with the *predicted* occupancy field ``N`` in people/m3, so a
-    person emitting ``emission_g_per_s`` contributes ``emission_g_per_s / 1.83e-3`` ppm/s per m3 they
-    occupy. No Gaussian shape is hardcoded: the breathing-zone profile is part of what the network
-    predicts, and mass balance is what infers the head count.
-    """
-    return emission_g_per_s / G_PER_M3_PER_PPM
+
+def relative_humidity_to_ratio(
+    rh_pct: float, temperature_c: float, pressure_pa: float = 101325.0
+) -> float:
+    """kg of water per kg of dry air, from percent RH at a temperature and pressure."""
+    vapour = (rh_pct / 100.0) * saturation_vapour_pressure_pa(temperature_c)
+    pressure = max(pressure_pa - vapour, 1.0)
+    return 0.62198 * vapour / pressure
+
+
+def ratio_to_relative_humidity(
+    ratio: float, temperature_c: float, pressure_pa: float = 101325.0
+) -> float:
+    """Percent RH from a humidity ratio; the inverse of :func:`relative_humidity_to_ratio`."""
+    saturation = saturation_vapour_pressure_pa(temperature_c)
+    return 100.0 * pressure_pa * max(ratio, 0.0) / (saturation * (0.62198 + max(ratio, 0.0)))
+
+
+def relative_humidity_to_ratio_torch(
+    rh_pct: torch.Tensor, temperature_c: torch.Tensor, pressure_pa: float
+) -> torch.Tensor:
+    """Tensor form of :func:`relative_humidity_to_ratio`, for the trainer's initial condition."""
+    vapour = (rh_pct / 100.0) * (
+        610.94 * torch.exp(17.625 * temperature_c / (temperature_c + 243.04))
+    )
+    return 0.62198 * vapour / torch.clamp(pressure_pa - vapour, min=1.0)
 
 
 def resolve_probe_positions(
@@ -74,7 +106,7 @@ def resolve_probe_positions(
     drop_from_roof: float = 0.33,
     standoff: float = 0.70,
 ) -> Tuple[Tuple[float, float, float], ...]:
-    """The nine probe points, in the checkpoint's `probe_0`, `probe_window_1..6`, `probe_door_1..2` order.
+    """The nine probe points, in the checkpoint's `probe_0`, window 1..6, door 1..2 order.
 
     Order is part of the model's contract, so an explicit list must already be in that order: central
     probe first, then the windows west -> east, then the doors west -> east.
@@ -119,12 +151,12 @@ def feature_scaling(
     t_max: float,
     probe_co2_ppm: Tuple[float, float],
     probe_temperature_c: Tuple[float, float],
-    window_co2_ppm: Tuple[float, float],
+    probe_humidity_pct: Tuple[float, float],
     velocity: Tuple[float, float],
 ) -> Tuple[List[float], List[float]]:
     """Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.
 
-    Without this the network sees raw metres, seconds, ppm and kelvin as separate inputs of wildly
+    Without this the network sees raw metres, seconds, ppm and percent as separate inputs of wildly
     different size (t up to 300, CO2 up to 4000) and every tanh layer saturates at initialisation:
     the first run collapsed to a constant field with an identically zero physics residual, because a
     saturated network has no gradient left to learn with. Scaling the *features* — not the
@@ -146,10 +178,10 @@ def feature_scaling(
     for name in layout:
         if name in ranges:
             low, high = ranges[name]
+        elif name.endswith("_humidity"):
+            low, high = probe_humidity_pct
         elif name.endswith("_temperature"):
             low, high = probe_temperature_c
-        elif name.endswith("_inlet_co2"):
-            low, high = window_co2_ppm
         elif name.endswith("_co2"):
             low, high = probe_co2_ppm
         elif name.endswith("_velocity"):
@@ -192,19 +224,29 @@ def compute_mass_balance_residuals(
     nu: float,
     rho: float,
     D: float,
-    source_kappa: float,
+    humidity_diffusivity: float,
+    ventilation: torch.Tensor,
+    outdoor_ratio: torch.Tensor,
+    moisture_generation_kg_s: float,
+    condensation_kg_s: float,
+    room_volume_m3: float,
+    humidity_ref: float,
     beta: float,
     t_ambient: float,
     alpha: float,
     t_ref: float,
     c_ref: float = 1000.0,
 ) -> Dict[str, torch.Tensor]:
-    """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion and energy residuals.
+    """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
 
-    ``out`` has seven channels: u, v, w, p, c (ppm), N (people/m3), T (degC). The CO2 source is
-    ``N * source_kappa``, so occupancy is an unknown the mass balance solves for rather than an
-    input. ``c_ref`` non-dimensionalises the transport residual and ``t_ref`` the energy residual so
-    both are comparable to the momentum residuals.
+    ``out`` has seven channels: u, v, w, p, c (ppm), T (degC), W (kg/kg). ``c_ref``, ``t_ref`` and
+    ``humidity_ref`` non-dimensionalise the three scalar residuals so they are comparable to the
+    momentum residuals instead of dominating (or vanishing under) them.
+
+    ``ventilation`` is the air-change rate ``Q/V`` (1/s) at each point and ``outdoor_ratio`` the
+    humidity ratio of the air entering there, both derived from the sampled window through-flow: the
+    balance is per point, not a room average, so an open window ventilates locally. ``humidity_ref``
+    (kg/kg) makes the residual comparable to the others instead of ~1e-3.
 
     ``coords`` and ``t`` must be the leaves the features were built from: the scaling applied inside
     the feature vector is a constant, so differentiating here yields the physical derivatives, while
@@ -216,8 +258,8 @@ def compute_mass_balance_residuals(
     w = out[:, 2:3]
     p = out[:, 3:4]
     c = out[:, 4:5]
-    occupancy = out[:, OCCUPANCY_CHANNEL : OCCUPANCY_CHANNEL + 1]
     temperature = out[:, TEMPERATURE_CHANNEL : TEMPERATURE_CHANNEL + 1]
+    humidity = out[:, HUMIDITY_CHANNEL : HUMIDITY_CHANNEL + 1]
     ones = torch.ones_like(u)
 
     # 1. Temporal derivatives
@@ -226,6 +268,7 @@ def compute_mass_balance_residuals(
     w_t = _grad(w, t)
     c_t = _grad(c, t)
     temperature_t = _grad(temperature, t)
+    humidity_t = _grad(humidity, t)
 
     # 2. First spatial derivatives
     grad_u = _grad(u, coords)
@@ -234,6 +277,7 @@ def compute_mass_balance_residuals(
     grad_p = _grad(p, coords)
     grad_c = _grad(c, coords)
     grad_temperature = _grad(temperature, coords)
+    grad_humidity = _grad(humidity, coords)
 
     u_x, u_y, u_z = grad_u[:, 0:1], grad_u[:, 1:2], grad_u[:, 2:3]
     v_x, v_y, v_z = grad_v[:, 0:1], grad_v[:, 1:2], grad_v[:, 2:3]
@@ -243,6 +287,9 @@ def compute_mass_balance_residuals(
     temperature_x = grad_temperature[:, 0:1]
     temperature_y = grad_temperature[:, 1:2]
     temperature_z = grad_temperature[:, 2:3]
+    humidity_x = grad_humidity[:, 0:1]
+    humidity_y = grad_humidity[:, 1:2]
+    humidity_z = grad_humidity[:, 2:3]
 
     # 3. Second spatial derivatives (Laplacians)
     laplace_u = _laplacian(u, coords, ones)
@@ -250,6 +297,7 @@ def compute_mass_balance_residuals(
     laplace_w = _laplacian(w, coords, ones)
     laplace_c = _laplacian(c, coords, ones)
     laplace_temperature = _laplacian(temperature, coords, ones)
+    laplace_humidity = _laplacian(humidity, coords, ones)
 
     # 4. Flow residuals. Buoyancy acts on the vertical component only, linearised about T_ambient:
     #    warmer-than-ambient air accelerates upwards, colder air downwards.
@@ -266,11 +314,10 @@ def compute_mass_balance_residuals(
         - beta * (temperature - t_ambient)
     )
 
-    # 5. CO2 dispersion, advective form: Dc/Dt - D lap(c) - N kappa = 0
-    source = occupancy * source_kappa
-    res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c - source) / c_ref
+    # 5. CO2 dispersion, advective form and no source: Dc/Dt - D lap(c) = 0
+    res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c) / c_ref
 
-    # 6. Energy: DT/Dt - alpha lap(T) = 0, non-dimensionalised by a temperature scale
+    # 6. Energy: DT/Dt - alpha lap(T) = 0
     res_energy = (
         temperature_t
         + u * temperature_x
@@ -279,6 +326,20 @@ def compute_mass_balance_residuals(
         - alpha * laplace_temperature
     ) / t_ref
 
+    # 7. Humidity ratio balance (kg/kg), the room's moisture mass balance:
+    #    dW/dt + u.grad(W) - D_h lap(W) = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
+    transport_h = (
+        humidity_t
+        + u * humidity_x
+        + v * humidity_y
+        + w * humidity_z
+        - humidity_diffusivity * laplace_humidity
+    )
+    generation = moisture_generation_kg_s / (rho * room_volume_m3)
+    removal = condensation_kg_s / (rho * room_volume_m3)
+    exchange = ventilation * (outdoor_ratio - humidity)
+    res_humidity = (transport_h - generation - exchange + removal) / humidity_ref
+
     return {
         "continuity": res_continuity,
         "momentum_x": res_mom_x,
@@ -286,17 +347,8 @@ def compute_mass_balance_residuals(
         "momentum_z": res_mom_z,
         "transport": res_transport,
         "energy": res_energy,
+        "humidity": res_humidity,
     }
-
-
-def occupancy_penalty(out: torch.Tensor) -> torch.Tensor:
-    """People are never negative: penalise N below zero instead of clipping it.
-
-    Clipping would make the gradient zero wherever the model is wrong about a negative occupancy,
-    which is exactly where it needs correcting.
-    """
-    occupancy = out[:, OCCUPANCY_CHANNEL : OCCUPANCY_CHANNEL + 1]
-    return torch.mean(torch.relu(-occupancy) ** 2)
 
 
 def window_boundary_residuals(
@@ -310,15 +362,20 @@ def window_boundary_residuals(
 ) -> Dict[str, torch.Tensor]:
     """Window residuals for both states, as one smooth expression with no state flag.
 
-    A closed window is `velocity = 0`, which the ramp-up term already turns into a wall:
+    Air enters through a window: the measured speed points from the glass into the room, i.e. along
+    -Y, which is what ``out[:, 1:2] + target_velocity`` enforces. A closed window is `velocity = 0`,
+    and the same expression then pins the wall exactly:
 
-    * inflow - normal velocity is `-velocity * tanh(3t/tau)`, CO2 is the measured inlet value
+    * inflow - normal velocity is `-velocity * tanh(3t/tau)`, CO2 is the measured value there
     * closed - the same target is exactly 0 and the opening admits no air
 
-    `gate = velocity / (velocity + gate_velocity)` scales the CO2 condition, because a wall does
-    not admit outside air while a window open a crack still does: 0 exactly at zero velocity, 0.5
-    at `gate_velocity`, ~0.9 at 1 m/s. Windows are Y-normal here (y ~ 8.84), so the normal
-    derivative is `d/dy`.
+    ``inlet_co2`` is the window's own probe column: the sensor sits 70 cm inside the glass, so one
+    measurement answers both "what is the concentration at this opening" and "what is entering".
+
+    `gate = velocity / (velocity + gate_velocity)` scales the CO2 condition, because a wall does not
+    admit outside air while a window open a crack still does: 0 exactly at zero velocity, 0.5 at
+    `gate_velocity`, ~0.9 at 1 m/s. Windows are Y-normal here (y ~ 8.84), so the normal derivative is
+    `d/dy`.
     """
     c = out[:, 4:5]
     grad_c = torch.autograd.grad(c, coords, grad_outputs=torch.ones_like(c), create_graph=True)[0]
@@ -339,11 +396,10 @@ def door_boundary_residuals(
 ) -> Dict[str, torch.Tensor]:
     """Door residuals: doors are always outlets, so there is no open/closed switch.
 
-    Flow leaves along -Y at the measured magnitude and relative pressure is zero, so the door does
-    not push back on the domain. There is deliberately **no concentration term**: the door's CO2
-    reading is already probe_door_k_co2, and imposing it here as well would both count one
-    measurement twice and over-constrain an outflow boundary. Whatever concentration reaches the
-    door leaves with the flow.
+    Air leaves through a door along -Y at the measured speed, and relative pressure is zero, so the
+    door does not push back on the domain. There is deliberately **no concentration term**: an
+    outlet needs no imposed value — whatever reaches the door leaves with the flow, and pinning the
+    probe's reading there would over-constrain the boundary.
     """
     return {
         "tangential": torch.mean(out[:, 0:1] ** 2) + torch.mean(out[:, 2:3] ** 2),

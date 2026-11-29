@@ -145,7 +145,9 @@ def check_physics() -> None:
     from training.openings_physics import (
         G_PER_M3_PER_PPM,
         ppm_to_g_per_m3,
-        source_coefficient,
+        ratio_to_relative_humidity,
+        relative_humidity_to_ratio,
+        saturation_vapour_pressure_pa,
     )
 
     check("ppm->g/m3 constant", 1.75e-3 < G_PER_M3_PER_PPM < 1.90e-3, f"{G_PER_M3_PER_PPM:.4e}")
@@ -154,13 +156,20 @@ def check_physics() -> None:
         abs(ppm_to_g_per_m3(420.0) - 0.769) < 0.01,
         f"{ppm_to_g_per_m3(420.0):.3f}",
     )
-    # S = N * kappa with N in people/m3: 0.23 people/m3 must give ~1.26 ppm/s, the same peak the
-    # multi-window model gets from 20 people in a sigma = 2.5 m breathing zone.
-    kappa = source_coefficient(0.010)
+
+    # Magnus-Tetens: 2.34 kPa at 20 degC is the textbook saturation pressure over water.
     check(
-        "source coefficient",
-        abs(0.23 * kappa - 1.26) < 0.02,
-        f"0.23 * {kappa:.2f} = {0.23 * kappa:.3f} ppm/s",
+        "saturation vapour pressure at 20 degC",
+        abs(saturation_vapour_pressure_pa(20.0) - 2339.0) < 12.0,
+        f"{saturation_vapour_pressure_pa(20.0):.0f} Pa",
+    )
+    # 45 % RH at 21 degC is a humidity ratio of ~6.9 g/kg, the value the room sits at.
+    ratio = relative_humidity_to_ratio(45.0, 21.0)
+    check("45 % RH at 21 degC is ~0.0069 kg/kg", abs(ratio - 0.00693) < 5e-5, f"{ratio:.5f} kg/kg")
+    check(
+        "RH -> W -> RH round-trips",
+        abs(ratio_to_relative_humidity(ratio, 21.0) - 45.0) < 1e-6,
+        f"{ratio_to_relative_humidity(ratio, 21.0):.6f} %",
     )
 
 
@@ -168,38 +177,51 @@ def check_layout() -> None:
     from training.openings_inputs import build_input_layout, build_output_layout, probe_names
 
     layout = build_input_layout(num_windows=6, num_doors=2)
-    check("layout width", len(layout) == 36, str(len(layout)))
+    check("layout width", len(layout) == 39, str(len(layout)))
     check("layout prefix", layout[:4] == ["x", "y", "z", "t"], str(layout[:4]))
+    check(
+        "35 measured columns and nothing else",
+        len(layout) - 4 == 35,
+        f"{len(layout) - 4} measurement columns",
+    )
+
     co2_probes = probe_names(layout, "co2")
     temperature_probes = probe_names(layout, "temperature")
-    check("central probe first", co2_probes[0] == "probe_0_co2", co2_probes[0])
+    humidity_probes = probe_names(layout, "humidity")
     check(
-        "window probe columns",
-        co2_probes[1:7] == [f"probe_window_{i}_co2" for i in range(1, 7)],
-        str(co2_probes[1:7]),
+        "nine probes per quantity, centre first",
+        co2_probes[0] == "probe_0_co2"
+        and co2_probes[1:7] == [f"window_{i}_co2" for i in range(1, 7)]
+        and co2_probes[7:9] == ["door_1_co2", "door_2_co2"],
+        str(co2_probes),
     )
     check(
-        "door probe columns",
-        co2_probes[7:9] == ["probe_door_1_co2", "probe_door_2_co2"],
-        str(co2_probes[7:9]),
+        "temperature and humidity share that order",
+        temperature_probes == [name.replace("_co2", "_temperature") for name in co2_probes]
+        and humidity_probes == [name.replace("_co2", "_humidity") for name in co2_probes],
+        str(humidity_probes[:3]),
     )
     check(
-        "nine temperature probes, same order",
-        temperature_probes
-        == ["probe_0_temperature"]
-        + [f"probe_window_{i}_temperature" for i in range(1, 7)]
-        + ["probe_door_1_temperature", "probe_door_2_temperature"],
-        str(temperature_probes[:2]),
+        "one measurement, one column: no separate inlet/probe pair",
+        not any("probe_window" in name or "probe_door" in name or "inlet" in name for name in layout),
+        str([name for name in layout if "inlet" in name or "probe_window" in name]),
     )
     check(
-        "selecting one quantity never returns the other",
-        not set(co2_probes) & set(temperature_probes),
+        "each window carries velocity, co2, temperature and humidity",
+        layout[4:28]
+        == [f"window_{i}_{q}" for q in ("velocity", "co2", "temperature", "humidity") for i in range(1, 7)],
+        str(layout[4:10]),
     )
     check(
-        "window columns are velocity + inlet concentration",
-        layout[22:26]
-        == ["window_1_velocity", "window_1_inlet_co2", "window_2_velocity", "window_2_inlet_co2"],
-        str(layout[22:26]),
+        "each door carries velocity, co2, temperature and humidity",
+        layout[28:36]
+        == [f"door_{i}_{q}" for q in ("velocity", "co2", "temperature", "humidity") for i in range(1, 3)],
+        str(layout[28:36]),
+    )
+    check(
+        "the centre probe closes the layout",
+        layout[36:] == ["probe_0_co2", "probe_0_temperature", "probe_0_humidity"],
+        str(layout[36:]),
     )
     check(
         "no opening state anywhere",
@@ -207,17 +229,13 @@ def check_layout() -> None:
         str([name for name in layout if name.endswith("_open")]),
     )
     check(
-        "doors carry velocity only",
-        layout[-2:] == ["door_1_velocity", "door_2_velocity"],
-        str(layout[-2:]),
-    )
-    check(
-        "output layout",
-        build_output_layout() == ["u", "v", "w", "p", "co2_ppm", "occupancy", "temperature_c"],
+        "output layout: velocity, CO2, temperature, humidity ratio, no occupancy",
+        build_output_layout()
+        == ["u", "v", "w", "p", "co2_ppm", "temperature_c", "humidity_ratio"],
         str(build_output_layout()),
     )
     try:
-        probe_names(layout, "humidity")
+        probe_names(layout, "pressure")
     except ValueError:
         check("an unknown probe quantity raises", True)
     else:
@@ -241,6 +259,8 @@ def check_residual_magnitude() -> None:
     # w a z-dependence): a divergence-free test field would make the continuity residual identically
     # zero and hide exactly the kind of unwired term this check is for.
     temperature = 21.0 + 4.0 * torch.sin(x / 4.0) + 0.05 * t
+    # The humidity channel is a ratio (kg/kg), not percent: ~7 g/kg with a 1 g/kg spatial swing.
+    humidity = 0.007 + 0.001 * torch.cos(y / 3.0) + 0.00001 * t
     out = torch.cat(
         [
             0.5 * torch.sin(y) + 0.2 * z + 0.0 * t,
@@ -248,31 +268,57 @@ def check_residual_magnitude() -> None:
             0.1 * torch.cos(z) + 0.0 * t,
             0.7 * torch.sin(x / 2.0) * torch.cos(z / 3.0) + 0.0 * t,
             800.0 + 200.0 * torch.sin(x / 3.0) * torch.cos(y / 2.0) + 0.5 * t,
-            torch.full_like(x, 0.2) + 0.0 * t,
             temperature,
+            humidity,
         ],
         dim=1,
     )
 
-    residuals = compute_mass_balance_residuals(
-        coords=coords,
-        t=t,
-        out=out,
-        nu=0.01,
-        rho=1.0,
-        D=0.005,
-        source_kappa=5.46,
-        beta=0.0334,
-        t_ambient=21.0,
-        alpha=0.005,
-        t_ref=5.0,
-        c_ref=1000.0,
-    )
+    ventilation = torch.full((256, 1), 0.002, dtype=torch.float32)
+    outdoor_ratio = torch.full((256, 1), 0.008, dtype=torch.float32)
+
+    def residuals_for(field: "torch.Tensor", ventilation_rate: "torch.Tensor" = ventilation):
+        return compute_mass_balance_residuals(
+            coords=coords,
+            t=t,
+            out=field,
+            nu=0.01,
+            rho=1.0,
+            D=0.005,
+            humidity_diffusivity=0.005,
+            ventilation=ventilation_rate,
+            outdoor_ratio=outdoor_ratio,
+            moisture_generation_kg_s=0.0,
+            condensation_kg_s=0.0,
+            room_volume_m3=445.0,
+            humidity_ref=0.002,
+            beta=0.0334,
+            t_ambient=21.0,
+            alpha=0.005,
+            t_ref=5.0,
+            c_ref=1000.0,
+        )
+
+    residuals = residuals_for(out)
     check("residuals are finite", all(bool(torch.isfinite(v).all()) for v in residuals.values()))
     check(
-        "the equation set is continuity, three momenta, transport and energy",
-        set(residuals) == {"continuity", "momentum_x", "momentum_y", "momentum_z", "transport", "energy"},
+        "the equation set is continuity, three momenta, dispersion, energy and humidity",
+        set(residuals)
+        == {
+            "continuity",
+            "momentum_x",
+            "momentum_y",
+            "momentum_z",
+            "transport",
+            "energy",
+            "humidity",
+        },
         str(sorted(residuals)),
+    )
+    check(
+        "no occupancy channel is served",
+        out.shape[1] == 7,
+        f"{out.shape[1]} channels",
     )
     # A residual that is identically zero means the term is not wired in - the failure that let the
     # first run "converge" with a constant field and an identically zero physics loss.
@@ -291,28 +337,35 @@ def check_residual_magnitude() -> None:
         f"max |res| = {worst:.2f}",
     )
 
-    # Buoyancy must actually enter the vertical momentum: removing beta has to change momentum_z.
-    cold = compute_mass_balance_residuals(
-        coords=coords,
-        t=t,
-        out=torch.cat([out[:, :6], torch.full_like(temperature, 21.0)], dim=1),
-        nu=0.01,
-        rho=1.0,
-        D=0.005,
-        source_kappa=5.46,
-        beta=0.0334,
-        t_ambient=21.0,
-        alpha=0.005,
-        t_ref=5.0,
-        c_ref=1000.0,
-    )
+    # Buoyancy must actually enter the vertical momentum: holding T at ambient has to change it.
+    isothermal = torch.cat([out[:, :5], torch.full_like(temperature, 21.0), out[:, 6:]], dim=1)
     delta = float(
-        torch.max(torch.abs(residuals["momentum_z"] - cold["momentum_z"])).detach()
+        torch.max(torch.abs(residuals["momentum_z"] - residuals_for(isothermal)["momentum_z"])).detach()
     )
     check(
         "a temperature anomaly changes momentum_z (Boussinesq)",
         delta > 1e-3,
         f"max |delta| = {delta:.4f}",
+    )
+
+    # The scalar equations must react to their own field, not to a shared one.
+    varied = torch.cat([out[:, :6], torch.full_like(humidity, 45.0)], dim=1)
+    humidity_delta = float(
+        torch.max(torch.abs(residuals["humidity"] - residuals_for(varied)["humidity"])).detach()
+    )
+    check(
+        "flattening humidity changes the humidity residual",
+        humidity_delta > 1e-6,
+        f"max |delta| = {humidity_delta:.2e}",
+    )
+
+    # The moisture balance exchanges with the ventilation, so the air-change rate must matter.
+    vented = residuals_for(out, ventilation_rate=torch.full((256, 1), 0.05, dtype=torch.float32))
+    vent_delta = float(torch.max(torch.abs(vented["humidity"] - residuals["humidity"])).detach())
+    check(
+        "a ten-fold higher air-change rate changes the humidity residual",
+        vent_delta > 1e-3,
+        f"max |delta| = {vent_delta:.3f}",
     )
 
 
@@ -321,7 +374,7 @@ def check_feature_scaling() -> None:
     import torch
     from physicsnemo.models.mlp.fully_connected import FullyConnected
 
-    from training.openings_inputs import build_input_layout
+    from training.openings_inputs import build_input_layout, build_output_layout
     from training.openings_physics import feature_scaling
 
     layout = build_input_layout(num_windows=6, num_doors=2)
@@ -331,7 +384,7 @@ def check_feature_scaling() -> None:
         t_max=300.0,
         probe_co2_ppm=(400.0, 4000.0),
         probe_temperature_c=(15.9, 30.6),
-        window_co2_ppm=(400.0, 2000.0),
+        probe_humidity_pct=(25.0, 75.0),
         velocity=(0.0, 5.0),
     )
     check("one scale per feature", len(scale) == len(layout) == len(offset), str(len(scale)))
@@ -342,9 +395,9 @@ def check_feature_scaling() -> None:
         "y": y_max,
         "z": z_max,
         "t": 300.0,
-        "probe_co2": 4000.0,
-        "probe_temperature": 30.6,
-        "window_inlet_co2": 2000.0,
+        "co2": 4000.0,
+        "temperature": 30.6,
+        "humidity": 75.0,
         "velocity": 5.0,
     }
     low = {
@@ -352,22 +405,16 @@ def check_feature_scaling() -> None:
         "y": y_min,
         "z": z_min,
         "t": 0.0,
-        "probe_co2": 400.0,
-        "probe_temperature": 15.9,
-        "window_inlet_co2": 400.0,
+        "co2": 400.0,
+        "temperature": 15.9,
+        "humidity": 25.0,
         "velocity": 0.0,
     }
 
     def kind(name: str) -> str:
         if name in ("x", "y", "z", "t"):
             return name
-        if name.endswith("_inlet_co2"):
-            return "window_inlet_co2"
-        if name.endswith("_temperature"):
-            return "probe_temperature"
-        if name.endswith("_co2"):
-            return "probe_co2"
-        return "velocity"
+        return name.rsplit("_", 1)[-1]
 
     upper = [high[kind(name)] * s + o for name, s, o in zip(layout, scale, offset)]
     lower = [low[kind(name)] * s + o for name, s, o in zip(layout, scale, offset)]
@@ -381,7 +428,7 @@ def check_feature_scaling() -> None:
     torch.manual_seed(7)
     model = FullyConnected(
         in_features=len(layout),
-        out_features=7,
+        out_features=len(build_output_layout()),
         num_layers=6,
         layer_size=512,
         activation_fn="tanh",

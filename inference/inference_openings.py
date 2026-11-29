@@ -1,12 +1,13 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""Inference and visualization exporter for the 36D openings PINN.
+"""Inference and visualization exporter for the 39D openings PINN.
 
 Companion to training/train_parametric_openings.py. Evaluates a trained model:
 
-    (x, y, z, t, 9 probe CO2 values, 6 windows x (velocity, inlet CO2), 2 door velocities)
-        -> (u, v, w, p, co2_ppm, occupancy, temperature_c)
+    (x, y, z, t, 6 windows x (velocity, co2, temperature, humidity),
+     2 doors x (velocity, co2, temperature, humidity), centre probe x (co2, temperature, humidity))
+        -> (u, v, w, p, co2_ppm, temperature_c, humidity_ratio)
 
 Two habits from the sibling scripts are kept on purpose:
 
@@ -105,7 +106,24 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
 
     model.load_state_dict(state_dict)
     model.eval()
+    humidity_scale = metadata.get("humidity_output_scale")
+    if humidity_scale is not None:
+        model = _ScaledHumidity(model, float(humidity_scale))
     return model, metadata
+
+
+class _ScaledHumidity(torch.nn.Module):
+    """Undo the trainer's humidity-output scaling: channel 6 was trained as W / scale."""
+
+    def __init__(self, network: FullyConnected, scale: float) -> None:
+        super().__init__()
+        self.network = network
+        self.scale = scale
+        self.out_features = network.out_features
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        out = self.network(features)
+        return torch.cat([out[:, :6], out[:, 6:7] * self.scale], dim=1)
 
 
 def layout_of(metadata: Dict, in_features: int) -> List[str]:
@@ -124,16 +142,17 @@ def layout_of(metadata: Dict, in_features: int) -> List[str]:
 def build_features(
     grid_pts: np.ndarray,
     t_val: float,
-    probe_co2: np.ndarray,
-    probe_temperature: np.ndarray,
+    probes: Dict[str, np.ndarray],
     window_velocity: np.ndarray,
-    window_co2: np.ndarray,
     door_velocity: np.ndarray,
     layout: List[str],
-    probe_temperature: np.ndarray | None = None,
     scaling: Tuple[np.ndarray, np.ndarray] | None = None,
 ) -> np.ndarray:
     """Assemble the model input BY NAME, in the checkpoint's declared order, then scale it.
+
+    ``probes`` maps a quantity (``co2``, ``temperature``, ``humidity``) to its nine per-probe values
+    in probe order. Each opening column is filled from the matching probe block, so a window's
+    concentration is the same number the trainer used for its inlet and its initial condition.
 
     The scaling comes from the checkpoint (`input_scale` / `input_offset`): the trainer maps every
     feature to roughly [-1, 1] before the network sees it, so feeding raw metres and ppm here would
@@ -146,20 +165,22 @@ def build_features(
         "z": grid_pts[:, 2:3],
         "t": np.full((n, 1), t_val, dtype=np.float32),
     }
-    for index, name in enumerate(probe_names(layout, "co2")):
-        columns[name] = np.full((n, 1), probe_co2[index], dtype=np.float32)
-    temperature_names = probe_names(layout, "temperature")
-    if temperature_names:
-        if probe_temperature is None:
+    for quantity, values in probes.items():
+        names = probe_names(layout, quantity)
+        if names and len(values) != len(names):
             raise ValueError(
-                f"checkpoint declares {len(temperature_names)} probe temperature columns but no "
-                "values were given: pass --probe-temperature"
+                f"checkpoint declares {len(names)} {quantity} probe columns but "
+                f"{len(values)} values were given"
             )
-        for index, name in enumerate(temperature_names):
-            columns[name] = np.full((n, 1), probe_temperature[index], dtype=np.float32)
+        for index, name in enumerate(names):
+            columns[name] = np.full((n, 1), values[index], dtype=np.float32)
+    missing = {name for name in layout if name not in columns} - {
+        f"window_{k + 1}_velocity" for k in range(len(window_velocity))
+    } - {f"door_{k + 1}_velocity" for k in range(len(door_velocity))}
+    if missing:
+        raise ValueError(f"no values for checkpoint columns: {sorted(missing)}")
     for k in range(len(window_velocity)):
         columns[f"window_{k + 1}_velocity"] = np.full((n, 1), window_velocity[k], dtype=np.float32)
-        columns[f"window_{k + 1}_inlet_co2"] = np.full((n, 1), window_co2[k], dtype=np.float32)
     for d in range(len(door_velocity)):
         columns[f"door_{d + 1}_velocity"] = np.full((n, 1), door_velocity[d], dtype=np.float32)
     features = np.hstack([columns[name] for name in layout]).astype(np.float32)
@@ -226,9 +247,9 @@ def _point_data(vtu: pv.UnstructuredGrid, preds: np.ndarray) -> None:
     vtu.point_data["co2_ppm"] = preds[:, 4]
     vtu.point_data["pollutant_c"] = preds[:, 4]
     if preds.shape[1] > 5:
-        vtu.point_data["occupancy"] = preds[:, 5]
+        vtu.point_data["temperature_c"] = preds[:, 5]
     if preds.shape[1] > 6:
-        vtu.point_data["temperature_c"] = preds[:, 6]
+        vtu.point_data["humidity_ratio"] = preds[:, 6]
 
 
 def export_snapshot(
@@ -236,10 +257,8 @@ def export_snapshot(
     bounds: Tuple[float, float, float, float, float, float],
     layout: List[str],
     t_eval: float,
-    probe_co2: np.ndarray,
-    probe_temperature: np.ndarray,
+    probes: Dict[str, np.ndarray],
     window_velocity: np.ndarray,
-    window_co2: np.ndarray,
     door_velocity: np.ndarray,
     device: torch.device,
     output_vtu: str,
@@ -264,12 +283,10 @@ def export_snapshot(
     features = build_features(
         grid_pts,
         t_eval,
-        probe_co2,
+        probes,
         window_velocity,
-        window_co2,
         door_velocity,
         layout,
-        probe_temperature=probe_temperature,
         scaling=scaling,
     )
     preds = predict_in_batches(model, features, device)
@@ -287,10 +304,8 @@ def export_timelapse(
     bounds: Tuple[float, float, float, float, float, float],
     layout: List[str],
     t_max: float,
-    probe_co2: np.ndarray,
-    probe_temperature: np.ndarray,
+    probes: Dict[str, np.ndarray],
     window_velocity: np.ndarray,
-    window_co2: np.ndarray,
     door_velocity: np.ndarray,
     device: torch.device,
     output_dir: str,
@@ -318,12 +333,10 @@ def export_timelapse(
         features = build_features(
             grid_pts,
             float(t_val),
-            probe_co2,
+            probes,
             window_velocity,
-            window_co2,
             door_velocity,
             layout,
-            probe_temperature=probe_temperature,
             scaling=scaling,
         )
         preds = predict_in_batches(model, features, device)
@@ -348,10 +361,8 @@ def plot_2d_slice(
     bounds: Tuple[float, float, float, float, float, float],
     layout: List[str],
     t_eval: float,
-    probe_co2: np.ndarray,
-    probe_temperature: np.ndarray,
+    probes: Dict[str, np.ndarray],
     window_velocity: np.ndarray,
-    window_co2: np.ndarray,
     door_velocity: np.ndarray,
     device: torch.device,
     output_png: str,
@@ -359,7 +370,7 @@ def plot_2d_slice(
     resolution: int = 100,
     scaling: Tuple[np.ndarray, np.ndarray] | None = None,
 ) -> None:
-    """2D XY slice at ``z_eval``: velocity, CO2 in ppm, the predicted occupancy, and pressure."""
+    """2D XY slice at ``z_eval``: velocity, CO2 in ppm, the predicted humidity, and w."""
     xmin, xmax, ymin, ymax, _, _ = bounds
 
     x = np.linspace(xmin, xmax, resolution)
@@ -371,12 +382,10 @@ def plot_2d_slice(
     features = build_features(
         slice_pts,
         t_eval,
-        probe_co2,
+        probes,
         window_velocity,
-        window_co2,
         door_velocity,
         layout,
-        probe_temperature=probe_temperature,
         scaling=scaling,
     )
     preds = predict_in_batches(model, features, device)
@@ -387,7 +396,7 @@ def plot_2d_slice(
     v_mag = np.linalg.norm(preds[:, 0:3], axis=1).reshape(resolution, resolution)
     p = preds[:, 3].reshape(resolution, resolution)
     c = preds[:, 4].reshape(resolution, resolution)
-    occupancy = preds[:, 5].reshape(resolution, resolution) if preds.shape[1] > 5 else None
+    humidity = preds[:, 6].reshape(resolution, resolution) * 1000.0 if preds.shape[1] > 6 else None
 
     fig, axes = plt.subplots(2, 2, figsize=(15, 11))
 
@@ -404,14 +413,16 @@ def plot_2d_slice(
     axes[0, 1].set_xlabel("X (m)")
     axes[0, 1].set_ylabel("Y (m)")
 
-    if occupancy is not None:
+    if humidity is not None:
         im2 = axes[1, 0].imshow(
-            occupancy, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="magma"
+            humidity, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="YlGnBu"
         )
-        fig.colorbar(im2, ax=axes[1, 0], label="Occupancy (people/m³)")
-        axes[1, 0].set_title(f"Predicted Occupancy (people/m³, total {float(np.sum(occupancy)):.3f})")
+        fig.colorbar(im2, ax=axes[1, 0], label="Humidity ratio (g water / kg dry air)")
+        axes[1, 0].set_title(
+            f"Predicted Humidity Ratio (g/kg, mean {float(np.mean(humidity)):.2f})"
+        )
     else:
-        axes[1, 0].set_title("Occupancy: not predicted by this checkpoint")
+        axes[1, 0].set_title("Humidity: not predicted by this checkpoint")
     axes[1, 0].set_xlabel("X (m)")
     axes[1, 0].set_ylabel("Y (m)")
 
@@ -493,11 +504,12 @@ def main() -> None:
         "(e.g. --window-velocities 1.2 1.2 0 0 1.2 0).",
     )
     parser.add_argument(
-        "--window-co2",
+        "--probe-humidity",
         type=float,
         nargs="+",
         default=None,
-        help="Inlet CO2 per window in ppm (one value expands to all).",
+        help="Probe relative humidity in %: nine values (centre, windows west->east, doors "
+        "west->east) or one value for all nine.",
     )
     parser.add_argument(
         "--door-velocities",
@@ -558,11 +570,11 @@ def main() -> None:
 
     validate_count(args.window_velocities, num_windows, "window velocities")
     validate_count(args.door_velocities, num_doors, "door velocities")
-    validate_count(args.window_co2, num_windows, "window inlet CO2 values")
     validate_count(args.probe_co2, probe_count, "probe CO2 values")
 
     window_velocity = _expand(args.window_velocities, num_windows, "window velocities", 1.0)
-    window_co2 = _expand(args.window_co2, num_windows, "window inlet CO2 values", 420.0)
+    probe_humidity = _expand(args.probe_humidity, probe_count, "probe humidities", 45.0)
+    probes = {"co2": probe_co2, "temperature": probe_temperature, "humidity": probe_humidity}
     door_velocity = _expand(args.door_velocities, num_doors, "door velocities", 0.5)
     probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
 
@@ -596,12 +608,15 @@ def main() -> None:
         if window_centers is not None and len(window_centers) >= w_idx:
             loc = f" (X = {window_centers[w_idx - 1][0]:.2f} m)"
         status = "CLOSED" if vel == 0.0 else f"OPEN ({vel:.2f} m/s)"
-        print(f"  Window {w_idx}{loc}: {status}, inlet {window_co2[w_idx - 1]:.0f} ppm")
+        print(f"  Window {w_idx}{loc}: {status}")
     for d_idx, vel in enumerate(door_velocity, start=1):
         print(f"  Door {d_idx}: outlet {vel:.2f} m/s")
     print(f"  Probes (ppm): {np.round(probe_co2, 0).tolist()}")
     print(f"  Probe temperatures (degC, valid {temperature_range[0]}-{temperature_range[1]}): "
           f"{np.round(probe_temperature, 1).tolist()}")
+    humidity_range = metadata.get("probe_humidity_pct") or [25.0, 75.0]
+    print(f"  Probe humidity (%, valid {humidity_range[0]}-{humidity_range[1]}): "
+          f"{np.round(probe_humidity, 0).tolist()}")
     print(f"Evaluation Time: {args.time:.1f} s of {t_max:.0f} s")
     print("=" * 60 + "\n")
 
@@ -611,10 +626,8 @@ def main() -> None:
             bounds=bounds,
             layout=layout,
             t_max=t_max,
-            probe_co2=probe_co2,
-            probe_temperature=probe_temperature,
+            probes=probes,
             window_velocity=window_velocity,
-            window_co2=window_co2,
             door_velocity=door_velocity,
             device=device,
             output_dir=os.path.join(output_dir, "timelapse"),
@@ -629,10 +642,8 @@ def main() -> None:
         bounds=bounds,
         layout=layout,
         t_eval=args.time,
-        probe_co2=probe_co2,
-        probe_temperature=probe_temperature,
+        probes=probes,
         window_velocity=window_velocity,
-        window_co2=window_co2,
         door_velocity=door_velocity,
         device=device,
         output_vtu=os.path.join(output_dir, f"snapshot_t_{args.time:.1f}s.vtu"),
@@ -646,10 +657,8 @@ def main() -> None:
             bounds=bounds,
             layout=layout,
             t_eval=args.time,
-            probe_co2=probe_co2,
-            probe_temperature=probe_temperature,
+            probes=probes,
             window_velocity=window_velocity,
-            window_co2=window_co2,
             door_velocity=door_velocity,
             device=device,
             output_png=os.path.join(output_dir, f"slice_t_{args.time:.1f}s.png"),

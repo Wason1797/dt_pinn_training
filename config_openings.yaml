@@ -3,9 +3,13 @@
 #
 # LIVE config, read ONLY by training/train_parametric_openings.py.
 #
-# 27 inputs = (x, y, z, t) + 9 probe CO2 values + 6 windows * (velocity, co2)
-#             + 2 doors * (velocity).   CO2 in ppm, occupancy in people/m3 (an OUTPUT).
-# A closed window is velocity 0; doors carry no concentration (their CO2 is probe_door_k_co2).
+# 39 inputs = (x, y, z, t) + 35 measured columns:
+#   6 windows * (velocity, co2, temperature, humidity)
+#   2 doors   * (velocity, co2, temperature, humidity)
+#   1 centre probe * (co2, temperature, humidity)
+# One measurement, one column: a window probe sits 70 cm inside the glass, so its reading is both the
+# inlet condition and the initial value - there is no separate inlet column.
+# A closed window is velocity 0. Outputs: u, v, w, p, co2_ppm, temperature_c, humidity_pct.
 #
 # YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
 
@@ -26,7 +30,6 @@ loss_weights:
   doors: 1.0
   ic: 1.0
   sealed: 1.0              # closed-window diffusive leak
-  occupancy: 1.0           # non-negativity of the predicted people field
 
 points:
   interior: 8000
@@ -50,13 +53,15 @@ physics:
   # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
   v_min: 0.0
   v_max: 5.0
-  # CO2 ranges, taken from the room's own history rather than guessed
+  # Probe ranges, taken from the room's own history rather than guessed
   # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
-  # min 388, p01 404, p50 466, p95 1249, p99 1951, max 3759 ppm.
-  # The probe range spans the full observed set (400-4000) so the model never extrapolates on
-  # real input; the inlet range is the outdoor/ingress case, 400-2000.
-  window_co2_ppm: [400.0, 2000.0]
+  #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> 400-4000 covers it
+  #   scd41_temperature min 15.94, p50 23.9, p99 29.9, max 30.58 degC -> 15.9-30.6
+  # Humidity: the 590 samples in the twin's store span 30-65 % RH; widened to 25-75 so seasonal
+  # drift does not make the model extrapolate on live input.
   probe_co2_ppm: [400.0, 4000.0]
+  probe_temperature_c: [15.9, 30.6]
+  probe_humidity_pct: [25.0, 75.0]
   # A closed window is exactly zero velocity, so training samples the two cases directly: a
   # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
   closed_probability: 0.4
@@ -65,8 +70,24 @@ physics:
   tau_ramp: 2.0
   nu: 0.01
   rho: 1.0
-  diffusivity: 0.005
-  emission_per_person_g_s: 0.010   # 18 L/h, light activity (the README's documented rate)
+  diffusivity: 0.005               # CO2
+  humidity_diffusivity: 0.005      # water vapour; effective, like nu and diffusivity
+  # Humidity is carried as the humidity ratio W (kg water per kg dry air) because W conserves mass
+  # linearly; the probes report RH, which the trainer converts with the Magnus-Tetens curve using the
+  # temperature it already has. Room pressure is a constant here: a +-100 Pa change moves RH by less
+  # than 0.1 %, so the central station's reading is optional rather than a 36th input.
+  pressure_pa: 101325.0
+  humidity_ref_kg_per_kg: 0.002    # kg/kg, non-dimensionalises the humidity residual
+  # The network predicts W / humidity_output_scale and the trainer multiplies it back: 7e-3 kg/kg is
+  # three orders below an untrained network's output range, and the checkpoint records the factor so
+  # the serving side applies it too.
+  humidity_output_scale: 0.01
+  # dW/dt + u.grad(W) - D_h lap(W) = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
+  # With occupancy gone nothing generates moisture, and nothing dehumidifies: both are zero until a
+  # real source is measured. Q/V is not a parameter - it is computed per point from the sampled
+  # window areas and velocities and the room volume.
+  moisture_generation_kg_s: 0.0
+  condensation_kg_s: 0.0
   breathing_height: 1.10
   c_ref: 1000.0
   # Boussinesq buoyancy: momentum_z carries -beta (T - t_ambient). beta = g / T_mean with T_mean in
@@ -78,10 +99,6 @@ physics:
   # to match the effective nu/diffusivity above: a coarse PINN cannot resolve the boundary layer.
   t_alpha: 0.005           # m^2/s
   t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
-  # Probe temperatures, from the room's own history (same dump as the CO2 ranges above):
-  # scd41_temperature min 15.94, p50 23.9, max 30.58 degC. Temperature is an input (one column per
-  # probe) and a predicted field, so the Boussinesq term has a measured value to start from.
-  probe_temperature_c: [15.9, 30.6]
 
 max_iters: 60000
 log_every: 10

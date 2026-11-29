@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""36D openings-aware 3D room Navier-Stokes + CO2 dispersion + energy PINN.
+"""39D openings-aware 3D room Navier-Stokes + CO2 dispersion + energy + humidity PINN.
 
 Maps, in raw physical units:
 
@@ -63,9 +63,8 @@ from training.openings_physics import (
     compute_mass_balance_residuals,
     door_boundary_residuals,
     feature_scaling,
-    occupancy_penalty,
+    relative_humidity_to_ratio_torch,
     resolve_probe_positions,
-    source_coefficient,
     window_boundary_residuals,
 )
 
@@ -181,7 +180,6 @@ def room_trainer_openings(cfg: DictConfig) -> None:
     w_doors = float(cfg.loss_weights.doors)
     w_ic = float(cfg.loss_weights.ic)
     w_sealed = float(cfg.loss_weights.sealed)
-    w_occupancy = float(cfg.loss_weights.occupancy)
 
     # ----------------------------------------------------------------- point counts
     pts_int = int(cfg.points.interior)
@@ -194,25 +192,30 @@ def room_trainer_openings(cfg: DictConfig) -> None:
     t_max = float(cfg.physics.t_max)
     v_min = float(cfg.physics.v_min)
     v_max = float(cfg.physics.v_max)
-    window_co2_min, window_co2_max = (float(v) for v in cfg.physics.window_co2_ppm)
     probe_co2_min, probe_co2_max = (float(v) for v in cfg.physics.probe_co2_ppm)
+    probe_temperature_min, probe_temperature_max = (
+        float(value) for value in cfg.physics.probe_temperature_c
+    )
+    probe_humidity_min, probe_humidity_max = (
+        float(value) for value in cfg.physics.probe_humidity_pct
+    )
     closed_probability = float(cfg.physics.closed_probability)
     gate_velocity = float(cfg.physics.gate_velocity)
     tau_ramp = float(cfg.physics.tau_ramp)
     nu = float(cfg.physics.nu)
     rho = float(cfg.physics.rho)
     diffusivity = float(cfg.physics.diffusivity)
-    emission_g_s = float(cfg.physics.emission_per_person_g_s)
+    humidity_diffusivity = float(cfg.physics.humidity_diffusivity)
+    pressure_pa = float(cfg.physics.pressure_pa)
+    humidity_ref = float(cfg.physics.humidity_ref_kg_per_kg)
+    moisture_generation_kg_s = float(cfg.physics.moisture_generation_kg_s)
+    condensation_kg_s = float(cfg.physics.condensation_kg_s)
     breathing_height = float(cfg.physics.breathing_height)
     c_ref = float(cfg.physics.c_ref)
-    source_kappa = source_coefficient(emission_g_s)
     beta = float(cfg.physics.beta)
     t_ambient = float(cfg.physics.t_ambient)
     t_alpha = float(cfg.physics.t_alpha)
     t_ref_scale = float(cfg.physics.t_ref_scale)
-    probe_temperature_min, probe_temperature_max = (
-        float(value) for value in cfg.physics.probe_temperature_c
-    )
 
     # -------------------------------------------------------------------- training
     total_iters = int(cfg.max_iters)
@@ -293,36 +296,29 @@ def room_trainer_openings(cfg: DictConfig) -> None:
 
     layout = build_input_layout(num_windows, num_doors)
 
-    def sample_window_parameters(n_points: int):
-        """Velocities and inlet concentrations for the six windows.
+    def sample_window_velocities(n_points: int):
+        """Through-flow speeds for the six windows.
 
         A window is closed with probability `closed_probability`, and closed means exactly 0 m/s:
-        the state lives in the velocity, so it must be a hard zero, not a small number.
+        the state lives in the velocity, so it must be a hard zero, not a small number. The air
+        enters the room, i.e. it moves along -Y from the glass inwards.
         """
         velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
         closed = torch.bernoulli(
             torch.full((n_points, num_windows), closed_probability, device=device)
         )
-        velocity = velocity * (1.0 - closed)
-        co2 = window_co2_min + torch.rand(n_points, num_windows, device=device) * (
-            window_co2_max - window_co2_min
-        )
-        return velocity, co2
+        return velocity * (1.0 - closed)
 
-    def sample_door_parameters(n_points: int):
-        """Outlet velocities for the two doors.
-
-        No concentration: a door's CO2 reading is already the value of its probe, and an outlet does
-        not need a concentration boundary condition.
-        """
+    def sample_door_velocities(n_points: int):
+        """Outlet speeds for the two doors: air leaves along -Y as well."""
         return v_min + torch.rand(n_points, num_doors, device=device) * (v_max - v_min)
 
     def sample_probe_values(n_points: int):
-        """Nine CO2 concentrations and nine temperatures per case, in probe order.
+        """Nine CO2, nine temperature and nine humidity readings per case, in probe order.
 
-        Temperature is needed because the momentum equation carries a Boussinesq buoyancy term: the
-        network has to know how warm each probe is for the predicted temperature field to start from
-        the measurement instead of from the ambient reference.
+        One draw per probe, and the same numbers fill that probe's columns: a window's reading is
+        both the inlet condition and the initial value, so sampling them separately would let the
+        two disagree inside one case.
         """
         co2 = probe_co2_min + torch.rand(n_points, PROBE_COUNT, device=device) * (
             probe_co2_max - probe_co2_min
@@ -330,7 +326,10 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         temperature = probe_temperature_min + torch.rand(
             n_points, PROBE_COUNT, device=device
         ) * (probe_temperature_max - probe_temperature_min)
-        return co2, temperature
+        humidity = probe_humidity_min + torch.rand(n_points, PROBE_COUNT, device=device) * (
+            probe_humidity_max - probe_humidity_min
+        )
+        return co2, temperature, humidity
 
     # Every feature is mapped to roughly [-1, 1] before it reaches the network. Raw metres, seconds,
     # ppm and kelvin as separate inputs differ by three orders of magnitude, and a tanh MLP fed them
@@ -343,34 +342,56 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         t_max,
         (probe_co2_min, probe_co2_max),
         (probe_temperature_min, probe_temperature_max),
-        (window_co2_min, window_co2_max),
+        (probe_humidity_min, probe_humidity_max),
         (v_min, v_max),
     )
     feature_scale = torch.tensor(feature_scale_list, device=device, dtype=torch.float32)
     feature_offset = torch.tensor(feature_offset_list, device=device, dtype=torch.float32)
 
-    def assemble_features(coords, t, probes, window_params, door_params):
-        """Build (n, 36) from named columns, scaled, in the order the checkpoint declares."""
-        probe_co2, probe_temperature = probes
-        window_v, window_c = window_params
-        door_v = door_params
+    def assemble_features(coords, t, probes, window_velocity, door_velocity):
+        """Build (n, 39) from named columns, scaled, in the order the checkpoint declares.
+
+        Probe columns are filled by name from the three per-quantity blocks, so a window's CO2,
+        temperature and humidity all come from the same draw and the layout order stays the only
+        place that decides column positions.
+        """
+        blocks = {"co2": probes[0], "temperature": probes[1], "humidity": probes[2]}
         columns = {
             "x": coords[:, 0:1],
             "y": coords[:, 1:2],
             "z": coords[:, 2:3],
             "t": t,
         }
-        for probe_index, name in enumerate(probe_names(layout, "co2")):
-            columns[name] = probe_co2[:, probe_index : probe_index + 1]
-        for probe_index, name in enumerate(probe_names(layout, "temperature")):
-            columns[name] = probe_temperature[:, probe_index : probe_index + 1]
+        for quantity, values in blocks.items():
+            for probe_index, name in enumerate(probe_names(layout, quantity)):
+                columns[name] = values[:, probe_index : probe_index + 1]
         for k in range(num_windows):
-            columns[f"window_{k + 1}_velocity"] = window_v[:, k : k + 1]
-            columns[f"window_{k + 1}_inlet_co2"] = window_c[:, k : k + 1]
+            columns[f"window_{k + 1}_velocity"] = window_velocity[:, k : k + 1]
         for d in range(num_doors):
-            columns[f"door_{d + 1}_velocity"] = door_v[:, d : d + 1]
+            columns[f"door_{d + 1}_velocity"] = door_velocity[:, d : d + 1]
         features = torch.cat([columns[name] for name in layout], dim=1)
         return features * feature_scale + feature_offset
+
+    # The moisture balance vents through the windows, so the air-change rate is data, not a knob:
+    # Q/V per point from the sampled window speeds (m3/s) and the room's own volume, and the ratio of
+    # the air entering as the flow-weighted mean of those windows' probes.
+    x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in bounds)
+    room_volume_m3 = (x_max - x_min) * (y_max - y_min) * (z_max - z_min)
+    window_area_m2 = torch.tensor(
+        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
+    ).view(1, -1)
+    def ventilation_of(window_velocity: torch.Tensor, probe_ratio: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+        """Air-change rate (1/s) and the humidity ratio of the air entering, per point."""
+        flow = window_velocity * window_area_m2  # (n, num_windows) in m3/s
+        total_flow = flow.sum(dim=1, keepdim=True)
+        inlet_ratio = probe_ratio[:, 1 : 1 + num_windows]
+        weighted = (flow * inlet_ratio).sum(dim=1, keepdim=True)
+        outdoor_ratio = weighted / torch.clamp(total_flow, min=1e-9)
+        return total_flow / room_volume_m3, outdoor_ratio
+
+    def probe_humidity_ratio(probe_temperature: torch.Tensor, probe_humidity: torch.Tensor) -> torch.Tensor:
+        """The probes report RH; the balance is linear in W, so convert with their own temperature."""
+        return relative_humidity_to_ratio_torch(probe_humidity, probe_temperature, pressure_pa)
 
     def sample_boundary_30d(surface_mesh, areas, n_points, current_device):
         """Points on a wall: no-slip only, so the opening parameters just carry the case."""
@@ -383,8 +404,8 @@ def room_trainer_openings(cfg: DictConfig) -> None:
             pts,
             t,
             sample_probe_values(n_points),
-            sample_window_parameters(n_points),
-            sample_door_parameters(n_points),
+            sample_window_velocities(n_points),
+            sample_door_velocities(n_points),
         )
 
     def sample_windows(n_points_per_window: int):
@@ -400,7 +421,6 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         pts_batches: List[torch.Tensor] = []
         t_batches: List[torch.Tensor] = []
         velocity_batches: List[torch.Tensor] = []
-        inlet_batches: List[torch.Tensor] = []
         window_of_point: List[torch.Tensor] = []
 
         for index, body_mesh in enumerate(mesh_windows):
@@ -415,9 +435,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
             t_batches.append(
                 torch.rand(n_points_per_window, 1, device=device, dtype=torch.float32) * t_max
             )
-            window_v, window_c = sample_window_parameters(n_points_per_window)
-            velocity_batches.append(window_v)
-            inlet_batches.append(window_c)
+            velocity_batches.append(sample_window_velocities(n_points_per_window))
             window_of_point.append(
                 torch.full((n_points_per_window,), index, device=device, dtype=torch.long)
             )
@@ -425,18 +443,20 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         pts = torch.cat(pts_batches, dim=0).requires_grad_(True)  # sealed-window term differentiates in Y
         t = torch.cat(t_batches, dim=0)
         window_v = torch.cat(velocity_batches, dim=0)
-        window_c = torch.cat(inlet_batches, dim=0)
         # Each point's own window column: the through-flow it is subject to.
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
-        inlet_co2 = window_c.gather(1, selector)
+        probes = sample_probe_values(pts.shape[0])
+        # The window's own probe column supplies the inlet condition: one measurement, one column.
+        window_inlet = probes[0][:, 1 : 1 + num_windows]
+        inlet_co2 = window_inlet.gather(1, selector)
 
         features = assemble_features(
             pts,
             t,
-            sample_probe_values(pts.shape[0]),
-            (window_v, window_c),
-            sample_door_parameters(pts.shape[0]),
+            probes,
+            window_v,
+            sample_door_velocities(pts.shape[0]),
         )
         target = velocity * torch.tanh(3.0 * t / tau_ramp)
         return features, pts, target, velocity, inlet_co2
@@ -452,17 +472,17 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 device=device, dtype=torch.float32
             )
             t = torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32) * t_max
-            door_params = sample_door_parameters(n_points_per_door)
+            door_velocity = sample_door_velocities(n_points_per_door)
             feature_batches.append(
                 assemble_features(
                     pts,
                     t,
                     sample_probe_values(n_points_per_door),
-                    sample_window_parameters(n_points_per_door),
-                    door_params,
+                    sample_window_velocities(n_points_per_door),
+                    door_velocity,
                 )
             )
-            target_batches.append(door_params[:, index : index + 1] * torch.tanh(3.0 * t / tau_ramp))
+            target_batches.append(door_velocity[:, index : index + 1] * torch.tanh(3.0 * t / tau_ramp))
         return torch.cat(feature_batches, dim=0), torch.cat(target_batches, dim=0)
 
     raw_pts = np.random.uniform(
@@ -488,40 +508,62 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         idx = torch.randint(0, len(interior_pool), (n_points,), device=device)
         coords = interior_pool[idx].clone().requires_grad_(True)
         t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
+        probes = sample_probe_values(n_points)
+        window_velocity = sample_window_velocities(n_points)
         features = assemble_features(
             coords,
             t,
-            sample_probe_values(n_points),
-            sample_window_parameters(n_points),
-            sample_door_parameters(n_points),
+            probes,
+            window_velocity,
+            sample_door_velocities(n_points),
         )
-        return coords, t, features
+        ventilation, outdoor_ratio = ventilation_of(
+            window_velocity, probe_humidity_ratio(probes[1], probes[2])
+        )
+        return coords, t, features, ventilation, outdoor_ratio
 
     def sample_initial_condition_30d(n_points):
         """t = 0 at the nine probe points: each point carries its own measured values.
 
         Direct anchoring, no reconstruction: the network learns whatever spatial structure the
         physics implies between the probes, and nothing is invented by an interpolation kernel.
-        Temperature is anchored the same way, because the buoyancy term acts on the predicted
-        temperature field and ``t = 0`` is the only measured state it has.
+        All three scalars are anchored the same way, because ``t = 0`` is the only measured state the
+        budget has and the buoyancy term acts on the predicted temperature.
         """
         probe_index = torch.randint(0, PROBE_COUNT, (n_points,), device=device)
         coords = probes_xyz[probe_index]
         t_zero = torch.zeros(n_points, 1, device=device, dtype=torch.float32)
-        probe_co2, probe_temperature = sample_probe_values(n_points)
-        co2_target = probe_co2.gather(1, probe_index.view(-1, 1))
-        temperature_target = probe_temperature.gather(1, probe_index.view(-1, 1))
+        probes = sample_probe_values(n_points)
+        co2_target = probes[0].gather(1, probe_index.view(-1, 1))
+        temperature_target = probes[1].gather(1, probe_index.view(-1, 1))
+        # The station reports RH; the field carries W, so the anchor is the converted value.
+        ratio_target = probe_humidity_ratio(probes[1], probes[2]).gather(
+            1, probe_index.view(-1, 1)
+        )
         features = assemble_features(
             coords,
             t_zero,
-            (probe_co2, probe_temperature),
-            sample_window_parameters(n_points),
-            sample_door_parameters(n_points),
+            probes,
+            sample_window_velocities(n_points),
+            sample_door_velocities(n_points),
         )
-        return features, co2_target, temperature_target
+        return features, co2_target, temperature_target, ratio_target
+
+    # The humidity ratio is ~7e-3 kg/kg, three orders below what an untrained tanh MLP emits, so a
+    # raw channel 6 starts ~250 sigma away from its target and its IC term alone reaches 1e4, which
+    # swamps everything else. Train that channel as W / humidity_scale and multiply it back here:
+    # inputs were scaled for the same reason, and the pair is written into the checkpoint.
+    humidity_scale = float(cfg.physics.humidity_output_scale)
+
+    def forward(features: torch.Tensor) -> torch.Tensor:
+        out = model(features)
+        scaled = torch.cat(
+            [out[:, :6], out[:, 6:7] * humidity_scale], dim=1
+        )
+        return scaled
 
     in_features = len(layout)
-    out_features = len(build_output_layout())  # u, v, w, p, co2_ppm, occupancy, temperature_c
+    out_features = len(build_output_layout())  # u, v, w, p, co2_ppm, temperature_c, humidity_pct
     log.info(f"Input layout ({in_features} features): {' '.join(layout)}")
     log.info(f"Output layout ({out_features} channels): {' '.join(build_output_layout())}")
 
@@ -565,7 +607,9 @@ def room_trainer_openings(cfg: DictConfig) -> None:
             "input_layout": list(layout),
             "output_layout": build_output_layout(),
             "co2_unit": "ppm",
-            "occupancy_unit": "people/m3",
+            "temperature_unit": "degC",
+            "humidity_unit": "kg/kg",
+            "humidity_input_unit": "%RH",
             "c_ref": c_ref,
             "bounds": tuple(float(b) for b in bounds),
             "center": tuple(float(c) for c in center),
@@ -582,31 +626,37 @@ def room_trainer_openings(cfg: DictConfig) -> None:
             "probe_positions": [[float(v) for v in point] for point in probes],
             "probe_source": "explicit" if explicit_probes else "derived",
             "probe_co2_ppm": [probe_co2_min, probe_co2_max],
-            "temperature_unit": "degC",
             "probe_temperature_c": [probe_temperature_min, probe_temperature_max],
+            "probe_humidity_pct": [probe_humidity_min, probe_humidity_max],
             "beta": beta,
             "t_ambient": t_ambient,
             "t_alpha": t_alpha,
             "t_ref_scale": t_ref_scale,
+            "humidity_diffusivity": humidity_diffusivity,
+            "pressure_pa": pressure_pa,
+            "humidity_ref_kg_per_kg": humidity_ref,
+            "humidity_output_scale": humidity_scale,
+            "moisture_generation_kg_s": moisture_generation_kg_s,
+            "condensation_kg_s": condensation_kg_s,
+            "room_volume_m3": room_volume_m3,
             # The network's inputs are scaled by these, one pair per layout column: the serving side
             # must apply the identical transform, or it feeds raw values into a scaled network.
             "input_scale": list(feature_scale_list),
             "input_offset": list(feature_offset_list),
             "closed_probability": closed_probability,
             "gate_velocity": gate_velocity,
-            "window_co2_ppm": [window_co2_min, window_co2_max],
             # What the network is valid for, so the twin can warn instead of silently extrapolating.
             "input_ranges": {
                 "velocity": [v_min, v_max],
                 "probe_co2": [probe_co2_min, probe_co2_max],
-                "window_co2": [window_co2_min, window_co2_max],
                 "probe_temperature": [probe_temperature_min, probe_temperature_max],
+                "probe_humidity": [probe_humidity_min, probe_humidity_max],
             },
             "tau_ramp": tau_ramp,
             "flat_lr": lr,
             "loss_weights": {
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
-                "ic": w_ic, "sealed": w_sealed, "occupancy": w_occupancy,
+                "ic": w_ic, "sealed": w_sealed,
             },
             "point_counts": {
                 "interior": pts_int, "walls": pts_walls, "windows_per_window": pts_win,
@@ -656,17 +706,19 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "occupancy,lr\n"
+                "raw_sealed,lr\n"
             )
 
     log.info(
-        f"Starting 36D Openings Parametric PINN training from iteration {start_iter} to {total_iters:,} "
+        f"Starting 39D Openings Parametric PINN training from iteration {start_iter} to {total_iters:,} "
         f"(t in [0, {t_max:.1f}]s, V in [{v_min:.1f}, {v_max:.1f}] m/s across {num_windows} windows "
-        f"and {num_doors} doors, probes at {probe_co2_min:.0f}-{probe_co2_max:.0f} ppm)..."
+        f"and {num_doors} doors, probes at {probe_co2_min:.0f}-{probe_co2_max:.0f} ppm, "
+        f"{probe_temperature_min:.1f}-{probe_temperature_max:.1f} degC, "
+        f"{probe_humidity_min:.0f}-{probe_humidity_max:.0f} %RH)..."
     )
     log.info(
         f"Loss weights: phy={w_phy:g}, walls={w_walls:g}, windows={w_windows:g}, "
-        f"doors={w_doors:g}, ic={w_ic:g}, sealed={w_sealed:g}, occupancy={w_occupancy:g} | "
+        f"doors={w_doors:g}, ic={w_ic:g}, sealed={w_sealed:g} | "
         f"flat LR={lr:.2e} (no scheduler)"
     )
     log.info(
@@ -710,23 +762,24 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 pts_win
             )
             door_features, door_target = sample_doors(pts_doors_per_door)
-            inp_ic, ic_target, ic_temperature_target = sample_initial_condition_30d(pts_ic)
-            coords_int, t_int, inp_interior = sample_interior_30d(pts_int)
+            inp_ic, ic_co2, ic_temperature, ic_humidity = sample_initial_condition_30d(pts_ic)
+            coords_int, t_int, inp_interior, ventilation, outdoor_ratio = sample_interior_30d(
+                pts_int
+            )
 
-            out_walls = model(inp_walls)
-            out_windows = model(window_features)
-            out_doors = model(door_features)
-            out_ic = model(inp_ic)
-            out_interior = model(inp_interior)
+            out_walls = forward(inp_walls)
+            out_windows = forward(window_features)
+            out_doors = forward(door_features)
+            out_ic = forward(inp_ic)
+            out_interior = forward(inp_interior)
 
-            # 1. Initial condition: at rest, CO2 and temperature equal to the measured value at
-            #    each probe point
+            # 1. Initial condition: at rest, and CO2, temperature and humidity equal to the
+            #    measured value at each probe point
             loss_ic = (
                 torch.mean(out_ic[:, 0:3] ** 2)
-                + torch.mean(((out_ic[:, 4:5] - ic_target) / c_ref) ** 2)
-                + torch.mean(
-                    ((out_ic[:, 6:7] - ic_temperature_target) / t_ref_scale) ** 2
-                )
+                + torch.mean(((out_ic[:, 4:5] - ic_co2) / c_ref) ** 2)
+                + torch.mean(((out_ic[:, 5:6] - ic_temperature) / t_ref_scale) ** 2)
+                + torch.mean(((out_ic[:, 6:7] - ic_humidity) / humidity_ref) ** 2)
             )
 
             # 2. Walls: no slip
@@ -745,12 +798,11 @@ def room_trainer_openings(cfg: DictConfig) -> None:
             loss_windows = window_res["tangential"] + window_res["normal"] + window_res["inlet_co2"]
             loss_sealed = window_res["sealed_co2"]
 
-            # 4. Doors: always outlets, velocity only (their CO2 is a probe, not a boundary)
+            # 4. Doors: always outlets, velocity only (no imposed concentration at an outlet)
             door_res = door_boundary_residuals(out_doors, door_target)
             loss_doors = door_res["tangential"] + door_res["normal"] + door_res["outlet_pressure"]
 
-            # 5. Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy, and
-            #    non-negative occupancy
+            # 5. Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy, humidity
             res_dict = compute_mass_balance_residuals(
                 coords=coords_int,
                 t=t_int,
@@ -758,7 +810,13 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 nu=nu,
                 rho=rho,
                 D=diffusivity,
-                source_kappa=source_kappa,
+                humidity_diffusivity=humidity_diffusivity,
+                ventilation=ventilation,
+                outdoor_ratio=outdoor_ratio,
+                moisture_generation_kg_s=moisture_generation_kg_s,
+                condensation_kg_s=condensation_kg_s,
+                room_volume_m3=room_volume_m3,
+                humidity_ref=humidity_ref,
                 beta=beta,
                 t_ambient=t_ambient,
                 alpha=t_alpha,
@@ -772,8 +830,8 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 + torch.mean(res_dict["momentum_z"] ** 2)
                 + torch.mean(res_dict["transport"] ** 2)
                 + torch.mean(res_dict["energy"] ** 2)
+                + torch.mean(res_dict["humidity"] ** 2)
             )
-            loss_occupancy = occupancy_penalty(out_interior)
 
             # Weighted objective: the only thing that is optimized. The per-term formulas above
             # are the raw residuals, so the values logged below stay comparable across weightings.
@@ -784,7 +842,6 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 + w_doors * loss_doors
                 + w_ic * loss_ic
                 + w_sealed * loss_sealed
-                + w_occupancy * loss_occupancy
             )
             total_loss.backward()
             optimizer.step()
@@ -802,8 +859,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                     r_doors = loss_doors.item()
                     r_ic = loss_ic.item()
                     r_sealed = loss_sealed.item()
-                    r_occ = loss_occupancy.item()
-                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_sealed + r_occ
+                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_sealed
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -811,7 +867,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                     with open(csv_path, "a") as fh:
                         fh.write(
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
-                            f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_occ:.8f},{current_lr:.8e}\n"
+                            f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e}\n"
                         )
 
             if do_short:
@@ -827,8 +883,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] | "
                     f"WLoss: {w_total:.5f} | RawSum: {raw_sum:.5f} | "
                     f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, Walls={r_walls:.5f}, "
-                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}, "
-                    f"Occupancy={r_occ:.5f} | "
+                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
                     f"Elapsed: {format_duration(elapsed)} | "
                     f"ETA: {format_duration(eta_seconds)}"
@@ -848,15 +903,13 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                     f"Weighted Total: {w_total:.5f} | Unweighted Sum: {raw_sum:.5f}\n"
                     f"  Raw (unweighted, comparable across weightings):\n"
                     f"    Phy={r_phy:.5f}, IC={r_ic:.5f}, Walls={r_walls:.5f}, "
-                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}, "
-                    f"Occupancy={r_occ:.5f}\n"
+                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
                     f"    Phy={w_phy*r_phy:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
                     f"Walls={w_walls*r_walls:.5f} (w={w_walls:g}), "
                     f"Win={w_windows*r_win:.5f} (w={w_windows:g}), "
                     f"Doors={w_doors*r_doors:.5f} (w={w_doors:g}), "
-                    f"Sealed={w_sealed*r_sealed:.5f} (w={w_sealed:g}), "
-                    f"Occupancy={w_occupancy*r_occ:.5f} (w={w_occupancy:g})\n"
+                    f"Sealed={w_sealed*r_sealed:.5f} (w={w_sealed:g})\n"
                     f"  Arch: {arch_num_layers}x{arch_layer_size} [{arch_activation}] | "
                     f"LR={current_lr:.2e} (flat, no scheduler)\n"
                     f"  Time Remaining: ETA={eta_str} | Elapsed={format_duration(elapsed)}\n"
@@ -866,9 +919,9 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                 last_log_time = now
                 last_log_iter = i
 
-                # Validation snapshot: windows 1, 3 and 6 open at 1.2 m/s with 420 ppm outside
-                # (the other three at exactly 0 m/s, i.e. closed); both doors at 0.5 m/s; all
-                # nine probes at 700 ppm.
+                # Validation snapshot: windows 1, 3 and 6 open at 1.2 m/s (the other three at
+                # exactly 0 m/s, i.e. closed); both doors at 0.5 m/s; every probe at 700 ppm,
+                # ambient temperature and 45 % RH.
                 with torch.no_grad():
                     res_grid = snapshot_resolution
                     grid_x, grid_y, grid_z = np.mgrid[
@@ -886,10 +939,10 @@ def room_trainer_openings(cfg: DictConfig) -> None:
 
                     window_v_nom = np.zeros(num_windows, dtype=np.float32)
                     window_v_nom[[0, 2, 5]] = 1.2
-                    window_c_nom = np.full(num_windows, 420.0, dtype=np.float32)
                     door_v_nom = np.full(num_doors, 0.5, dtype=np.float32)
-                    probe_nom = np.full(PROBE_COUNT, 700.0, dtype=np.float32)
+                    probe_co2_nom = np.full(PROBE_COUNT, 700.0, dtype=np.float32)
                     probe_temp_nom = np.full(PROBE_COUNT, t_ambient, dtype=np.float32)
+                    probe_hum_nom = np.full(PROBE_COUNT, 45.0, dtype=np.float32)
                     for t_val in time_slices:
                         n_pts = grid_pts.shape[0]
                         # assemble_features, not a hand-built hstack: the feature vector is scaled
@@ -898,29 +951,18 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                         eval_inp = assemble_features(
                             torch.tensor(grid_pts, dtype=torch.float32, device=device),
                             torch.full((n_pts, 1), float(t_val), dtype=torch.float32, device=device),
-                            (
+                            tuple(
                                 torch.tensor(
-                                    np.tile(probe_nom, (n_pts, 1)),
+                                    np.tile(nominal, (n_pts, 1)),
                                     dtype=torch.float32,
                                     device=device,
-                                ),
-                                torch.tensor(
-                                    np.tile(probe_temp_nom, (n_pts, 1)),
-                                    dtype=torch.float32,
-                                    device=device,
-                                ),
+                                )
+                                for nominal in (probe_co2_nom, probe_temp_nom, probe_hum_nom)
                             ),
-                            (
-                                torch.tensor(
-                                    np.tile(window_v_nom, (n_pts, 1)),
-                                    dtype=torch.float32,
-                                    device=device,
-                                ),
-                                torch.tensor(
-                                    np.tile(window_c_nom, (n_pts, 1)),
-                                    dtype=torch.float32,
-                                    device=device,
-                                ),
+                            torch.tensor(
+                                np.tile(window_v_nom, (n_pts, 1)),
+                                dtype=torch.float32,
+                                device=device,
                             ),
                             torch.tensor(
                                 np.tile(door_v_nom, (n_pts, 1)),
@@ -928,7 +970,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                                 device=device,
                             ),
                         )
-                        preds = model(eval_inp).cpu().numpy()
+                        preds = forward(eval_inp).cpu().numpy()
 
                         vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
                         vtu.point_data["velocity_u"] = preds[:, 0]
@@ -938,8 +980,8 @@ def room_trainer_openings(cfg: DictConfig) -> None:
                         vtu.point_data["pressure"] = preds[:, 3]
                         vtu.point_data["co2_ppm"] = preds[:, 4]
                         vtu.point_data["pollutant_c"] = preds[:, 4]
-                        vtu.point_data["occupancy"] = preds[:, 5]
-                        vtu.point_data["temperature_c"] = preds[:, 6]
+                        vtu.point_data["temperature_c"] = preds[:, 5]
+                        vtu.point_data["humidity_ratio"] = preds[:, 6]
 
                         vtu_name = f"openings_t_{t_val:05.1f}s.vtu"
                         vtu.save(os.path.join(iter_dir, vtu_name))
@@ -1020,7 +1062,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
     )
     total_time = time.time() - start_time
     log.info(
-        f"36D Openings PINN training complete in {format_duration(total_time)}! "
+        f"39D Openings PINN training complete in {format_duration(total_time)}! "
         f"Saved final model to {os.path.join(output_dir, 'model_final.pth')}"
     )
 

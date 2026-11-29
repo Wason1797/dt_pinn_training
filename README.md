@@ -21,7 +21,7 @@ pinn_training/
 │   ├── train_parametric_occupancy.py # 6D (x,y,z,t,V_inlet,N_people) Parametric PINN
 │   ├── train_parametric_multi_window.py # 13D (x,y,z,t,V_1..V_8,N_people) Multi-Window PINN
 │   ├── train_parametric_multi_window_tanh.py # 13D Multi-Window, tunable arch (Tanh, flat LR, weighted loss)
-│   ├── train_parametric_openings.py # 36D Openings (6 windows, 2 doors, 9 probes) Boussinesq flow, CO2 + T + occupancy as OUTPUT
+│   ├── train_parametric_openings.py # 39D Openings (6 windows, 2 doors, 9 probes) Boussinesq flow; CO2, T and humidity-ratio fields
 │   ├── openings_physics.py         # Openings residuals: Boussinesq momentum, CO2 dispersion, energy; feature scaling
 │   ├── openings_inputs.py          # Openings input/output layout names (written into every checkpoint)
 │   ├── verify_openings_setup.py    # Guard: geometry, probes, units, layout, residuals, feature scaling
@@ -112,12 +112,13 @@ $$\begin{aligned}
 - **Walls & Column Cylinders:** No-slip boundary ($u = v = w = 0\,\text{m/s}$).
 - **Initial Condition ($t = 0$):** Fluid initially at rest ($\mathbf{u} = \mathbf{0}, p = 0, c = 0$) or customized via fine-tuning.
 
-### 4. The Openings Model (1.8): Thermal Buoyancy, CO2 Dispersion, Predicted Occupancy
+### 4. The Openings Model (1.8): Buoyancy, CO2 Dispersion, Heat and Moisture
 
 Families **1.1 – 1.7** solve the transport equation above with a **hardcoded Gaussian source** for a fixed
 occupant count: `c` is dimensionless and `S(x)` is a shape the modeller chooses. The **openings model (1.8)**
-removes that assumption — occupancy becomes an output, temperature becomes a second predicted scalar, and the
-flow is coupled to it through buoyancy. The equation set is the notebook's `IndoorThermalMultiphysics3D`:
+drops that: there is no occupancy and no source. It predicts the flow, the CO2 field, the temperature field
+and the moisture field from what the nine probes measure, and the flow is coupled to the temperature through
+buoyancy. The flow and scalar equations follow the notebook's `IndoorThermalMultiphysics3D`:
 
 $$\begin{aligned}
 \text{1. Continuity:} \quad & u_x + v_y + w_z = 0 \\[4pt]
@@ -127,52 +128,56 @@ $$\begin{aligned}
   v_t + u\,v_x + v\,v_y + w\,v_z + p_y/\rho - \nu\nabla^2 v &= 0 \\
   w_t + u\,w_x + v\,w_y + w\,w_z + p_z/\rho - \nu\nabla^2 w - \beta\,(T - T_{\text{amb}}) &= 0
   \end{aligned} \\[4pt]
-\text{3'. CO2 dispersion:} \quad &
-  c_t + u\,c_x + v\,c_y + w\,c_z - D\nabla^2 c = N(\mathbf{x},t)\,\kappa \\[4pt]
-\text{4. Energy:} \quad &
-  T_t + u\,T_x + v\,T_y + w\,T_z - \alpha\nabla^2 T = 0 \\[4pt]
-\text{5. Occupant source:} \quad &
-  \kappa = \dot{Q}_{\text{person}} / 1.83\times10^{-3}\ \text{ppm}\cdot\text{m}^3/(\text{g/s})
+\text{3. CO2 dispersion:} \quad & c_t + u\,c_x + v\,c_y + w\,c_z - D\nabla^2 c = 0 \\[4pt]
+\text{4. Energy:} \quad & T_t + u\,T_x + v\,T_y + w\,T_z - \alpha\nabla^2 T = 0 \\[4pt]
+\text{5. Moisture (humidity ratio } W\text{, kg/kg):} \quad &
+  W_t + u\,W_x + v\,W_y + w\,W_z - D_h\nabla^2 W
+    = \frac{\dot m_{\text{gen}}}{\rho V} + \frac{Q}{V}\left(W_{\text{out}} - W\right) - \frac{\dot m_{\text{cond}}}{\rho V}
 \end{aligned}$$
 
-- `c` is **ppm** (the SCD41's unit, and the database's), `T` is **°C**, `N` is **people/m³** and is
-  **predicted** — so `∫ N dV` over the room is the inferred head count and nothing has to measure people or
-  guess a Gaussian.
-- **Dispersion uses the advective form** `u·∇c`, not the conservative `∇·(uc)`: that is the form the notebook
-  and families 1.1–1.7 use, and continuity is enforced as its own residual, so a compressible prediction is
-  penalised by the continuity term where it belongs instead of being folded into the concentration equation.
+- **The scalars are reported in the units the sensors use**: `c` in **ppm** (SCD41, and the database),
+  `T` in **°C**. The outputs are `u, v, w, p, co2_ppm, temperature_c, humidity_ratio`.
+- **Humidity is carried as the humidity ratio `W`** (kg water per kg dry air), not as percent RH, because
+  only `W` conserves mass linearly. The probes report RH, which the trainer converts at `t = 0` with the
+  Magnus–Tetens saturation curve
+  `P_ws(T) = 610.94 exp(17.625 T / (T + 243.04))` and
+  `W = 0.62198 · RH·P_ws / (P − RH·P_ws)`; the serving side converts the predicted `W` back to RH with the
+  predicted temperature. Room pressure is a constant (a ±100 Pa error moves RH by < 0.1 %), so the central
+  station's pressure reading is optional rather than a 36th input.
+- **Ventilation is measured, not assumed.** The air-change rate `Q/V` is computed per point from the window
+  areas and the sampled window speeds (m³/s) over the room's volume, and `W_out` is the flow-weighted mean of
+  those windows' own probes. No occupants means nothing generates moisture, so `ṁ_gen = ṁ_cond = 0` until a
+  real source is measured.
+- **Dispersion uses the advective form** `u·∇c`, not the conservative `∇·(uc)`: that is the notebook's form,
+  and continuity is enforced as its own residual, so a compressible prediction is penalised there instead of
+  being folded into the concentration equation.
 - **Boussinesq** buoyancy acts on the vertical momentum only and is linearised about `t_ambient`:
-  `β = g/\bar{T} = 9.81/294 ≈ 0.0334 m/s²/K`, so a 5 K anomaly lifts air at ~0.17 m/s². Temperature is
-  therefore a **7th output**, anchored at `t = 0` by the nine measured probe temperatures.
-- The transport residual is divided by `c_ref = 1000 ppm` and the energy residual by `t_ref = 5 K` **only** for
-  loss balancing: raw ppm-scale and kelvin-scale residuals would otherwise dominate the momentum terms.
-- **Every input is scaled to roughly [-1, 1] before the network sees it** (`input_scale` / `input_offset` in
-  every checkpoint). Without that, x/y/z, t (≤ 300 s), CO2 (≤ 4000 ppm) and temperature as separate raw
-  columns push every tanh layer into saturation at initialisation: the first run collapsed to a **constant**
-  field (CO2 1843 ppm everywhere, occupancy constant, `Phy = 0.00000` for all 39 000 iterations) because a
-  saturated network has no gradient left. Scaling the features — not the residuals — keeps the optimiser
-  alive, and because the scale is a constant the autograd derivatives the physics needs stay physical.
+  `β = g/\bar{T} = 9.81/294 ≈ 0.0334 m/s²/K`, so a 5 K anomaly lifts air at ~0.17 m/s².
+- **One measurement, one column.** A window probe sits 70 cm inside the glass, so its CO2 reading is *both*
+  the inlet condition and the initial value — it gets one column, not a `probe_…`/`inlet_…` pair. That is
+  what brings the layout to 4 coordinates + 35 measured columns = 39 features:
 
-| Input | Symbol | Range | Notes |
-| :--- | :---: | :---: | :--- |
-| Nine probe concentrations | `probe_0_co2`, `probe_window_1..6_co2`, `probe_door_1..2_co2` | 400 – 4000 ppm | Room centre, then windows west→east, then doors west→east. Measured, not interpolated |
-| Nine probe temperatures | `probe_0_temperature`, `probe_window_1..6_temperature`, `probe_door_1..2_temperature` | 15.9 – 30.6 °C | Same probes, same order; the buoyancy term starts from these |
-| Window through-flow | `window_k_velocity` | 0 – 5 m/s | **0 means closed** — there is no separate open/closed input |
-| Window inlet air | `window_k_inlet_co2` | 400 – 2000 ppm | The outside air entering that window |
-| Door through-flow | `door_k_velocity` | 0 – 5 m/s | Doors are always outlets |
-| Occupancy | `N` | output | people/m³, never an input |
-| Temperature | `T` | output | °C, never an input — the outputs are `u, v, w, p, co2_ppm, occupancy, temperature_c` |
-| Buoyancy coefficient | `β` | 0.0334 m/s²/K | `g / \bar{T}`, `\bar{T} = 294 K` |
-| Buoyancy reference | `t_ambient` | 21.0 °C | The temperature the linearisation is about, not a boundary condition |
-| Thermal diffusivity | `α` | 0.005 m²/s | Effective, to match the effective `ν` and `D`; air's molecular value is 2.1e-5 |
-| Energy scale | `t_ref` | 5.0 K | Non-dimensionalises the energy residual only |
-| Source coefficient | `κ` | 5.46 ppm·m³/(g/s) | `0.010 g/s` per person ÷ `1.83e-3 g/m³ per ppm` |
-| Inlet gate | `gate_velocity` | 0.1 m/s | `gate = V/(V + gate_velocity)`: 0 at a closed window, ~0.9 at 1 m/s |
-| CO2 unit conversion | — | `1 ppm ≈ 1.83 mg/m³` | At 20 °C, 1 atm. The room measured 15.9 – 30.6 °C, so this is accurate to ±5 % |
+| Input group | Columns | Range | Notes |
+| :--- | :--- | :---: | :--- |
+| Coordinates and time | `x`, `y`, `z`, `t` | room / 0–300 s | Scaled per feature |
+| Window through-flow | `window_1..6_velocity` | 0 – 5 m/s | **0 means closed**; air flows from the window into the room (−Y) |
+| Window probes | `window_1..6_co2`, `_temperature`, `_humidity` | 400–4000 ppm, 15.9–30.6 °C, 25–75 % | Inlet condition *and* initial value; one column each |
+| Door through-flow | `door_1..2_velocity` | 0 – 5 m/s | Always outlets, along −Y |
+| Door probes | `door_1..2_co2`, `_temperature`, `_humidity` | as above | Outlets carry no imposed concentration |
+| Centre probe | `probe_0_co2`, `probe_0_temperature`, `probe_0_humidity` | as above | The one probe that belongs to no opening |
+| Buoyancy coefficient | `β` | 0.0334 m/s²/K | `g/\bar{T}`, `\bar{T} = 294 K` |
+| Buoyancy reference | `t_ambient` | 21.0 °C | What the linearisation is about, not a boundary condition |
+| Thermal diffusivity | `α` | 0.005 m²/s | Effective, matching the effective `ν`/`D`; air's molecular value is 2.1e-5 |
+| Moisture diffusivity | `D_h` | 0.005 m²/s | Effective, same reason |
+| Moisture scales | `humidity_ref`, `humidity_output_scale` | 0.002 kg/kg, 0.01 | Loss balancing, and the output scaling below |
+| Inlet gate | `gate_velocity` | 0.1 m/s | `gate = V/(V + gate_velocity)`: 0 closed, ~0.9 at 1 m/s |
 
-**Doors carry no concentration input.** A door's CO2 reading is already its probe, and an outlet needs no
-imposed concentration: whatever reaches the door leaves with the flow. Listing it twice would report one
-measurement as two.
+**Both ends of the network are scaled.** Inputs map to roughly [-1, 1] (`input_scale` / `input_offset` in
+every checkpoint) and the humidity channel is trained as `W / humidity_output_scale`, because 7 g/kg sits
+three orders below what an untrained tanh MLP emits and its initial residual would otherwise be ~10⁴. Without
+the input scaling the first run collapsed to a **constant** field (CO2 1843 ppm everywhere, `Phy = 0.00000`
+for all 39 000 iterations) because every tanh layer saturated at initialisation; with it the mean hidden
+activation is 0.16 and the physics term is alive from iteration 0.
 
 | Opening | Condition | Normal velocity | CO2 |
 | :--- | :--- | :--- | :--- |
@@ -182,10 +187,10 @@ measurement as two.
 
 The CO2 boundary term is weighted by `gate = v_meas / (v_meas + gate_velocity)`, so it is exactly 0 at zero
 velocity and there is no state flag to learn or validate: a wall admits no air, a window cracked open still
-does. The initial condition is $u = v = w = 0$, $c = \text{probe}_k$ and $T = \text{probe}_k$ **at the nine probe
-positions** — direct anchoring, no reconstruction kernel. Probes sit 33 cm below the ceiling and 70 cm inside
-each opening by default, or exactly where `probes.explicit` puts them; the two outermost window bodies are
-ignored and nothing is merged or re-exported. `N ≥ 0` is enforced with a penalty, not a clip.
+does. The initial condition is $u = v = w = 0$, $c = \text{probe}_k$, $T = \text{probe}_k$ and
+$W = W(\text{RH}_k, T_k)$ **at the nine probe positions** — direct anchoring, no reconstruction kernel. Probes
+sit 33 cm below the ceiling and 70 cm inside each opening by default, or exactly where `probes.explicit` puts
+them; the two outermost window bodies are ignored and nothing is merged or re-exported.
 
 ---
 
@@ -325,12 +330,11 @@ Resuming works the same as every other trainer, and the architecture is validate
   resume=outputs/2026-09-17/parametric_multi_window_tanh_L5_W128/model_checkpoint_10000.pth
 ```
 
-#### 1.8 36D Openings PINN (6 windows, 2 doors, 5-minute horizon, buoyancy + occupancy as outputs)
+#### 1.8 39D Openings PINN (6 windows, 2 doors, 5-minute horizon, buoyancy + CO2, temperature and moisture fields)
 
-*The model behind the digital twin: it takes exactly what the sensor network reports — nine CO2 probes with
-their temperatures, six window fluxes with their inlet air, two door fluxes — and predicts the room's flow,
-CO2 field, temperature field and how many people are in it. Windows are never "open or closed" to this
-model, only `v = 0` or not.*
+*The model behind the digital twin: it takes exactly what the sensor network reports — nine probes with CO2,
+temperature and humidity, six window fluxes, two door fluxes — and predicts the room's flow, CO2 field,
+temperature field and moisture field. Windows are never "open or closed" to this model, only `v = 0` or not.*
 
 ```bash
 # Guard first: geometry, probe positions, units, layout and residual scaling
@@ -341,12 +345,12 @@ model, only `v = 0` or not.*
 ```
 
 - **What it does:** Trains a fully-connected MLP
-  $(x, y, z, t, \text{probe}_0 \dots \text{probe\_door}_2\ [9\ \text{CO2} + 9\ T],\ W_1 \dots W_6 \times (\text{velocity}, \text{inlet co2}),\ D_1, D_2) \to (u, v, w, p, c\ [\text{ppm}], N\ [\text{people/m}^3], T\ [^\circ\text{C}])$ — 36 inputs, 7 outputs. The physics is section 4 above: advective CO2 dispersion with occupancy as the source (so the head count is **inferred** from the measured concentrations rather than supplied), a Boussinesq buoyancy term coupling the flow to the predicted temperature, and an energy equation. Every input is scaled to roughly [-1, 1] using the `input_scale`/`input_offset` pairs the checkpoint carries.
+  $(x, y, z, t,\ \text{windows } 1..6 \times (\text{velocity}, c, T, \text{RH}),\ \text{doors } 1..2 \times (\text{velocity}, c, T, \text{RH}),\ \text{probe}_0 \times (c, T, \text{RH})) \to (u, v, w, p, c\ [\text{ppm}], T\ [^\circ\text{C}], W\ [\text{kg/kg}])$ — 39 inputs, 7 outputs. The physics is section 4 above: advective dispersion for CO2, energy for the temperature, a humidity-ratio balance with the measured ventilation for moisture, and a Boussinesq buoyancy term coupling the flow to the predicted temperature. Inputs are scaled to roughly [-1, 1] and the humidity channel is trained scaled (`input_scale`/`input_offset`, `humidity_output_scale` in every checkpoint).
 - **Why 300 s:** the room's stations report every 60–67 s, so a 5-minute horizon is about five samples ahead. `t_max` is a config value, not a constant.
-- **Anchored initial condition:** `u = v = w = 0`, `c = probe_k` and `T = probe_k` at the nine probe positions, sampled `points.ic` times per iteration. No interpolation kernel is involved anywhere in training.
+- **Anchored initial condition:** `u = v = w = 0`, `c = probe_k`, `T = probe_k` and `W = W(RH_k, T_k)` at the nine probe positions, sampled `points.ic` times per iteration. No interpolation kernel is involved anywhere in training.
 - **Closed windows:** a fraction `closed_probability` of windows is set to exactly `0 m/s`; the CO2 inlet term is gated by `gate = V/(V + gate_velocity)` so a closed window admits no air. Nothing else has to be sampled or validated.
 - **Probe positions are configuration.** `probes.explicit` takes nine `[x, y, z]` triples (metres) verbatim and the checkpoint records them along with `probe_source: explicit | derived`, so an exact sensor measurement never requires a code change. Changing them does require a retrain — they are model inputs.
-- **Outputs:** `outputs/YYYY-MM-DD/parametric_openings_<activation>_L<layers>_W<width>/` with `model_latest.pth`, `launch.log`, `loss_history.csv` and `snapshots_iter_*/` (5 time slices, `co2_ppm`, `occupancy` and `temperature_c` point data).
+- **Outputs:** `outputs/YYYY-MM-DD/parametric_openings_<activation>_L<layers>_W<width>/` with `model_latest.pth`, `launch.log`, `loss_history.csv` and `snapshots_iter_*/` (5 time slices, `co2_ppm`, `temperature_c` and `humidity_ratio` point data).
 - **Smoke run before committing to a night of training:**
 ```bash
 .venv/bin/python training/train_parametric_openings.py max_iters=2 snapshot_every=2 \
