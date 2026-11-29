@@ -382,9 +382,9 @@ def check_feature_scaling() -> None:
         layout,
         room_bounds(),
         t_max=300.0,
-        probe_co2_ppm=(400.0, 4000.0),
+        probe_co2_ppm=(388.0, 3759.0),
         probe_temperature_c=(15.9, 30.6),
-        probe_humidity_pct=(25.0, 75.0),
+        probe_humidity_pct=(15.4, 63.9),
         velocity=(0.0, 5.0),
     )
     check("one scale per feature", len(scale) == len(layout) == len(offset), str(len(scale)))
@@ -395,9 +395,9 @@ def check_feature_scaling() -> None:
         "y": y_max,
         "z": z_max,
         "t": 300.0,
-        "co2": 4000.0,
+        "co2": 3759.0,
         "temperature": 30.6,
-        "humidity": 75.0,
+        "humidity": 63.9,
         "velocity": 5.0,
     }
     low = {
@@ -405,9 +405,9 @@ def check_feature_scaling() -> None:
         "y": y_min,
         "z": z_min,
         "t": 0.0,
-        "co2": 400.0,
+        "co2": 388.0,
         "temperature": 15.9,
-        "humidity": 25.0,
+        "humidity": 15.4,
         "velocity": 0.0,
     }
 
