@@ -27,11 +27,13 @@ physics, the same checkpoints, booked as two stages instead of one run.
     stage 2  resumes that checkpoint and spends the rest of the budget fine-tuning.
 
 Name a checkpoint in ``schedule.from_checkpoint`` (or ``resume``) and stage 1 is skipped entirely:
-the fine-tune starts wherever that file stopped and runs ``schedule.iters`` more iterations. Two
-fine-tune modes: ``walls`` keeps the whole network trainable and re-weights the loss towards the wall
-boundary residual, ``layers`` freezes everything except the hidden layers you list (``3`` ->
-``layers.3.*``, plus ``final`` for the output head) so one part of the network can be probed without
-disturbing the rest.
+the fine-tune starts wherever that file stopped and runs ``schedule.iters`` more iterations - so the
+same mechanism resumes an interrupted run (point it at its ``model_latest.pth``) and fine-tunes a
+finished one (point it at a numbered checkpoint).
+
+The wall term is weighted on its **normal** component only: penetration of a solid face is a physical
+violation, while the tangential residual is the boundary layer a 0.5 m cell cannot resolve, so it is
+reported and left unweighted instead of being paid for.
 
 All configuration lives in config_openings_finetune.yaml at the repo root.
 """
@@ -175,7 +177,6 @@ class TrainStage:
     resume_from: Optional[str] = None
     lr: Optional[float] = None
     loss_weights: Dict[str, float] = field(default_factory=dict)
-    trainable_layers: Optional[Tuple[object, ...]] = None
     log_name: str = "launch.log"
 
 
@@ -201,38 +202,6 @@ def checkpoint_iteration(path: str) -> int:
     return int(checkpoint.get("iteration", 0))
 
 
-def freeze_except(model: FullyConnected, keep: Tuple[object, ...]) -> Tuple[int, int]:
-    """Freeze every parameter outside the named hidden layers, returning (trainable, frozen) counts.
-
-    ``keep`` takes hidden layer indices (``3`` -> ``layers.3.*``) and the literal ``"final"`` for the
-    linear head. Adam skips parameters whose ``grad`` is None, so freezing *after* the optimizer and
-    its state are loaded keeps the checkpoint's parameter groups intact: a state dict saved by a full
-    run resumes into a fine-tune without a shape mismatch.
-    """
-    prefixes: list[str] = []
-    for entry in keep:
-        if entry == "final":
-            prefixes.append("final_layer.")
-        elif isinstance(entry, int) or str(entry).isdigit():
-            prefixes.append(f"layers.{int(entry)}.")
-        else:
-            raise ValueError(
-                f"schedule.trainable_layers takes hidden layer indices and/or 'final', got {entry!r}"
-            )
-    if not prefixes:
-        raise ValueError("schedule.trainable_layers is empty: nothing would be trained")
-
-    trainable = frozen = 0
-    for name, parameter in model.named_parameters():
-        selected = name.startswith(tuple(prefixes))
-        parameter.requires_grad_(selected)
-        if selected:
-            trainable += parameter.numel()
-        else:
-            frozen += parameter.numel()
-    return trainable, frozen
-
-
 def plan_stages(cfg: DictConfig) -> List[TrainStage]:
     """Book the stages from ``schedule``: the whole budget from zero, or a fine-tune of one file."""
     schedule = cfg.get("schedule") or {}
@@ -242,27 +211,10 @@ def plan_stages(cfg: DictConfig) -> List[TrainStage]:
         )
 
     total = int(cfg.max_iters)
-    mode = str(schedule.get("mode", "walls"))
-    if mode not in {"walls", "layers"}:
-        raise ValueError(f"schedule.mode must be 'walls' or 'layers', got {mode!r}")
-
     weights = {
         str(key): float(value) for key, value in (schedule.get("loss_weights") or {}).items()
     }
     lr = schedule.get("lr")
-    trainable = tuple(schedule.get("trainable_layers") or (3,)) if mode == "layers" else None
-    if trainable is not None:
-        # Validate before the model is built: a typo in a layer index should not cost a model load.
-        depth = int(cfg.arch.num_layers)
-        for entry in trainable:
-            valid = entry == "final" or (
-                (isinstance(entry, int) or str(entry).isdigit()) and 0 <= int(entry) < depth
-            )
-            if not valid:
-                raise ValueError(
-                    f"schedule.trainable_layers takes hidden layer indices 0..{depth - 1} or "
-                    f"'final', got {entry!r}"
-                )
 
     from_checkpoint = schedule.get("from_checkpoint") or cfg.get("resume")
     if from_checkpoint:
@@ -276,7 +228,6 @@ def plan_stages(cfg: DictConfig) -> List[TrainStage]:
                 resume_from=str(from_checkpoint),
                 lr=None if lr is None else float(lr),
                 loss_weights=weights,
-                trainable_layers=trainable,
             )
         ]
 
@@ -295,7 +246,6 @@ def plan_stages(cfg: DictConfig) -> List[TrainStage]:
             resume_from=os.path.join(run_output_dir(cfg), "model_latest.pth"),
             lr=None if lr is None else float(lr),
             loss_weights=weights,
-            trainable_layers=trainable,
             # PythonLogger.file_logging removes the file it is given, so the second stage cannot
             # share stage 1's launch.log without deleting its history.
             log_name="launch_finetune.log",
@@ -310,8 +260,6 @@ def describe_stage(stage: TrainStage, start: int) -> str:
         parts.append(f"from {os.path.basename(stage.resume_from)}")
     if stage.lr is not None:
         parts.append(f"lr {stage.lr:.2e}")
-    if stage.trainable_layers is not None:
-        parts.append("only layers " + ", ".join(str(entry) for entry in stage.trainable_layers))
     if stage.loss_weights:
         parts.append(
             "weights " + ", ".join(f"{key}={value:g}" for key, value in stage.loss_weights.items())
@@ -352,14 +300,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     w_doors = float(cfg.loss_weights.doors)
     w_ic = float(cfg.loss_weights.ic)
     w_sealed = float(cfg.loss_weights.sealed)
-    # No-penetration and no-slip as separate numbers. None keeps the single `walls` weight, so a
-    # config written before the split trains exactly as it did.
+    # Normal (penetration) is the only wall term that is paid for; the tangential residual is the
+    # boundary layer a half-metre cell cannot resolve, so it is reported and left at weight 0 unless
+    # a config asks for it. `walls` remains the fallback for the normal weight.
     normal_weight = cfg.loss_weights.get("walls_normal")
-    tangential_weight = cfg.loss_weights.get("walls_tangential")
     w_walls_normal = w_walls if normal_weight is None else float(normal_weight)
-    w_walls_tangential = w_walls if tangential_weight is None else float(tangential_weight)
-    # Momentum balance evaluated at the wall points themselves; 0 keeps the old behaviour.
-    w_phy_wall = float(cfg.loss_weights.get("phy_wall") or 0.0)
+    w_walls_tangential = float(cfg.loss_weights.get("walls_tangential") or 0.0)
     walls_refresh_every = max(1, int(cfg.points.get("walls_refresh_every") or 1))
     walls_face_min_share = float(cfg.points.get("walls_face_min_share") or 0.0)
 
@@ -958,7 +904,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
                 "ic": w_ic, "sealed": w_sealed,
                 "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
-                "phy_wall": w_phy_wall,
             },
             "point_counts": {
                 "interior": pts_int, "walls": pts_walls, "windows_per_window": pts_win,
@@ -1001,15 +946,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # must match the file's before any of them is frozen, and the lr re-asserted above is the one the
     # stage asked for (the driver books schedule.lr into cfg.optimizer.lr).
     log.info(f"Booked {describe_stage(stage, start_iter)}")
-    if stage.trainable_layers is not None:
-        trainable_count, frozen_count = freeze_except(model, stage.trainable_layers)
-        log.info(
-            f"[{stage.label}] {trainable_count:,} trainable / {frozen_count:,} frozen parameters."
-        )
-    else:
-        log.info(
-            f"[{stage.label}] all {sum(p.numel() for p in model.parameters()):,} parameters trainable."
-        )
+    log.info(
+        f"[{stage.label}] all {sum(p.numel() for p in model.parameters()):,} parameters trainable."
+    )
 
     if start_iter >= total_iters:
         log.warning(
@@ -1023,7 +962,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_phy_wall\n"
+                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential\n"
             )
 
     log.info(
@@ -1034,8 +973,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"{probe_humidity_min:.0f}-{probe_humidity_max:.0f} %RH)..."
     )
     log.info(
-        f"Loss weights: phy={w_phy:g}, phy_wall={w_phy_wall:g}, walls={w_walls:g} "
-        f"(normal {w_walls_normal:g}, tangential {w_walls_tangential:g}), windows={w_windows:g}, "
+        f"Loss weights: phy={w_phy:g}, "
+        f"walls (normal {w_walls_normal:g}, tangential {w_walls_tangential:g}), windows={w_windows:g}, "
         f"doors={w_doors:g}, ic={w_ic:g}, sealed={w_sealed:g} | "
         f"wall batch refreshed every {walls_refresh_every} iter | "
         f"flat LR={lr:.2e} (no scheduler)"
@@ -1157,44 +1096,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + torch.mean(res_dict["humidity"] ** 2)
             )
 
-            # 2b. Momentum balance AT the wall. Without it the network can pay the no-slip
-            #     penalty and keep a slip layer the interior equations never see - which is what a
-            #     0.18 m/s tangential residual along the floor looked like at iteration 25 000.
-            #     Ventilation is zero on a wall, so the humidity exchange term vanishes there.
-            if w_phy_wall > 0.0:
-                wall_physics = compute_mass_balance_residuals(
-                    coords=wall_coords,
-                    t=wall_t,
-                    out=out_walls,
-                    nu=nu,
-                    rho=rho,
-                    D=diffusivity,
-                    humidity_diffusivity=humidity_diffusivity,
-                    ventilation=torch.zeros_like(wall_t),
-                    outdoor_ratio=torch.zeros_like(wall_t),
-                    moisture_generation_kg_s=moisture_generation_kg_s,
-                    condensation_kg_s=condensation_kg_s,
-                    room_volume_m3=room_volume_m3,
-                    humidity_ref=humidity_ref,
-                    beta=beta,
-                    t_ambient=t_ambient,
-                    alpha=t_alpha,
-                    t_ref=t_ref_scale,
-                    c_ref=c_ref,
-                )
-                loss_phy_wall = (
-                    torch.mean(wall_physics["momentum_x"] ** 2)
-                    + torch.mean(wall_physics["momentum_y"] ** 2)
-                    + torch.mean(wall_physics["momentum_z"] ** 2)
-                )
-            else:
-                loss_phy_wall = torch.zeros((), device=device)
-
             # Weighted objective: the only thing that is optimized. The per-term formulas above
             # are the raw residuals, so the values logged below stay comparable across weightings.
             total_loss = (
                 w_phy * loss_phy
-                + w_phy_wall * loss_phy_wall
                 + w_walls_normal * loss_walls_normal
                 + w_walls_tangential * loss_walls_tangential
                 + w_windows * loss_windows
@@ -1216,14 +1121,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     r_walls = loss_walls.item()
                     r_walls_normal = loss_walls_normal.item()
                     r_walls_tangential = loss_walls_tangential.item()
-                    r_phy_wall = loss_phy_wall.item()
                     r_win = loss_windows.item()
                     r_doors = loss_doors.item()
                     r_ic = loss_ic.item()
                     r_sealed = loss_sealed.item()
-                raw_sum = (
-                    r_phy + r_phy_wall + r_walls + r_win + r_doors + r_ic + r_sealed
-                )
+                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_sealed
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -1232,7 +1134,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         fh.write(
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
                             f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
-                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_phy_wall:.8f}\n"
+                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f}\n"
                         )
 
             if do_short:
@@ -1247,7 +1149,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 log.info(
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] | "
                     f"WLoss: {w_total:.5f} | RawSum: {raw_sum:.5f} | "
-                    f"raw Phy={r_phy:.5f}, WallMom={r_phy_wall:.5f}, IC={r_ic:.5f}, "
+                    f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
@@ -1268,14 +1170,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] "
                     f"Weighted Total: {w_total:.5f} | Unweighted Sum: {raw_sum:.5f}\n"
                     f"  Raw (unweighted, comparable across weightings):\n"
-                    f"    Phy={r_phy:.5f}, WallMom={r_phy_wall:.5f}, IC={r_ic:.5f}, "
+                    f"    Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, "
                     f"t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
                     f"    Phy={w_phy*r_phy:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
-                    f"Walls={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
-                    f"WallMom={w_phy_wall*r_phy_wall:.5f} (w={w_phy_wall:g}), "
+                    f"Walls(n)={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
+                    f"Walls(t)={w_walls_tangential*r_walls_tangential:.5f} "
+                    f"(w={w_walls_tangential:g}), "
                     f"Win={w_windows*r_win:.5f} (w={w_windows:g}), "
                     f"Doors={w_doors*r_doors:.5f} (w={w_doors:g}), "
                     f"Sealed={w_sealed*r_sealed:.5f} (w={w_sealed:g})\n"

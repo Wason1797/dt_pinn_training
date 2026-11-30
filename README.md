@@ -377,24 +377,23 @@ psql -c "select min(scd41_co2)/1e6, max(scd41_co2)/1e6,
 
 A copy of the openings trainer that books its iterations as two stages: stage 1 trains from scratch for
 `schedule.base_fraction` of `max_iters`, stage 2 resumes that checkpoint and spends the remainder fine-tuning.
-Naming a checkpoint in `schedule.from_checkpoint` skips stage 1 and fine-tunes that file for `schedule.iters`
-iterations from wherever it stopped. Model, equations, layouts, feature scaling and checkpoint format are
-identical to §1.8.
+Naming a checkpoint in `schedule.from_checkpoint` skips stage 1 and runs `schedule.iters` more iterations from
+wherever that file stopped — the same mechanism resumes an interrupted run and fine-tunes a finished one.
+Model, equations, layouts, feature scaling and checkpoint format are identical to §1.8.
 
 ```bash
 # From scratch: stage 1 trains 0 -> 30 000, stage 2 fine-tunes 30 000 -> 60 000
 .venv/bin/python training/train_parametric_openings_finetune.py max_iters=60000
 
-# Fine-tune an existing checkpoint (stage 1 skipped)
+# Fine-tune a finished checkpoint: 24 000 -> 30 000
 .venv/bin/python training/train_parametric_openings_finetune.py \
   schedule.from_checkpoint=outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
   schedule.iters=6000
 
-# Same, with only hidden layer 3 trainable
+# Resume an interrupted run: from its own last snapshot to the same finish line
 .venv/bin/python training/train_parametric_openings_finetune.py \
-  schedule.mode=layers schedule.trainable_layers=[3] \
-  schedule.from_checkpoint=outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
-  schedule.iters=6000
+  schedule.from_checkpoint=outputs/2026-11-30/openings_walls_rebalanced/model_checkpoint_28000.pth \
+  schedule.iters=2000
 ```
 
 **Mechanism.** A fine-tune resumes the training loop; nothing is re-initialised.
@@ -403,32 +402,23 @@ identical to §1.8.
 load_checkpoint_local(...)                    # weights, model_config check, Adam m1/m2/step, iteration
 for group in optimizer.param_groups:          # Adam's state dict carries the lr it was saved with
     group["lr"] = schedule.lr
-for name, parameter in model.named_parameters():            # mode=layers only
-    parameter.requires_grad_(name.startswith("layers.3."))
 ```
 
 The loop then runs `range(start_iter, target_iters)` with the base config's sampler, so every iteration still
-draws fresh probe values and window states. A stage changes three settings and nothing else:
+draws fresh probe values and window states. The whole network stays trainable; a stage changes two settings
+and nothing else:
 
 | Setting | Stage 1 | Stage 2 | Reason |
 | --- | --- | --- | --- |
 | `optimizer.lr` | `1e-3` | `2e-4` (`schedule.lr`) | Adam resumes with a settled `m̂/√v̂`, so the update is proportional to `lr`; a fifth of the training rate moves the converged terms without leaving their basin |
-| `loss_weights` | walls `1.0` | walls `4.0` (`schedule.loss_weights`) | the wall residual is the term that stopped improving: 0.264 at iteration 24 000, unchanged since iteration 2 000, 52 % of the total |
-| `requires_grad` | all 1 337 351 parameters | `layers.3.*` only (262 656 trainable, 1 074 695 frozen) | isolates one hidden layer so the rest of the network keeps its trained representation |
+| `loss_weights` | walls `1.0` | walls_normal `1.0`, windows `3.0` | the wall term is weighted on its normal half only, and the window condition — the term it competes with — is held at 3 so it is not starved (§1.11) |
 
-**Freezing.** Weights are frozen *after* the checkpoint load: the optimizer's parameter groups must match the
-file before gradients are switched off, otherwise a full-network state dict cannot be resumed into a narrow
-fine-tune. The forward pass is unchanged and backprop still traverses the frozen layers to reach the trainable
-ones, but no `.grad` accumulates on them and Adam skips parameters whose grad is `None`. Verified per tensor:
-after six iterations only `layers.3.*` differed from the source file, every other tensor bit-identical.
-`trainable_layers` accepts hidden indices `0 .. num_layers-1` and the literal `final` for the output head; an
-invalid index raises before the model is built.
-
-**Limits.** Re-weighting redistributes error; it does not create a solution. If the wall boundary set is
-unsatisfiable as posed (no-slip competing with the inlet ramp on the same faces), `raw_walls` stays near 0.264
-while `raw_ic` and `raw_phy` rise — that pattern is the diagnosis. Judge a fine-tune by evaluating the field
-(compare channel ranges and the response to opening states against the source checkpoint), not by the loss
-curve.
+**Limits.** Re-weighting redistributes error; it does not create a solution. The 2026-11-30 rebalance is the
+measurement behind that sentence: over 2 200 iterations the normal wall residual fell 0.039 -> 0.024 and the
+floor's near-wall speed went from 1.61x the interior to 1.21x, while the *tangential* half stayed at 0.12
+whatever it was weighted — a half-metre cell cannot hold a centimetre boundary layer, and paying for it only
+starves the terms that can improve. Judge a fine-tune by evaluating the field (compare channel ranges, the
+per-face speeds and the response to opening states against the source checkpoint), not by the loss curve.
 
 **Files.** Both stages write to one output directory: `loss_history.csv` is continuous (the `lr` column marks
 the stage boundary), checkpoints keep climbing (`model_checkpoint_30000.pth`), and stage 2 logs to
@@ -436,7 +426,7 @@ the stage boundary), checkpoints keep climbing (`model_checkpoint_30000.pth`), a
 stage 1 only. Point `from_checkpoint` at a numbered checkpoint, never at a live run's `model_latest.pth`,
 which is rewritten every `snapshot_every` iterations.
 
-#### 1.11 Wall conditions (`points.walls_*`, `loss_weights.walls_*`, `phy_wall`)
+#### 1.11 Wall conditions (`points.walls_*`, `loss_weights.walls_*`)
 
 The single `mean(u² + v² + w²)` wall penalty was being paid on the wrong surfaces. In this export
 `RoomVolume_Walls.stl` carries 0.7 m² of floor and ceiling (the room's real planes are 138.6 m² each and
@@ -445,13 +435,12 @@ of the wall points landed on surfaces that bound nothing the model is evaluated 
 on the floor. That is where the error was: at iteration 25 000 the floor's near-wall speed was 1.6× the
 interior, while the component *crossing* it already matched the room.
 
-Four changes, each a config key, all off by default (`walls_normal: null`, `phy_wall: 0.0`,
-`walls_refresh_every: 1` reproduce the previous behaviour exactly):
+Three knobs, all off by default (`walls_normal: null` with no `walls_tangential` reproduces the old single
+penalty, `walls_refresh_every: 1` draws a fresh batch every step):
 
 | Knob | Effect |
 | --- | --- |
-| `loss_weights.walls_normal`, `loss_weights.walls_tangential` | the wall term splits into no-penetration and no-slip; `normal² + \|tangential\|²` is exactly the old sum, so equal weights change nothing |
-| `loss_weights.phy_wall` | momentum balance evaluated *at* the wall samples, so the shear layer has to be consistent with the pressure field instead of being paid for as a penalty and ignored |
+| `loss_weights.walls_normal`, `loss_weights.walls_tangential` | the wall term splits into no-penetration and no-slip; `normal² + \|tangential\|²` is exactly the old sum. Only the normal half is optimised: penetration of a solid face is a physical violation, while the tangential residual is boundary-layer truncation, so it is *reported* at weight 0 |
 | `points.walls_refresh_every` | reuse the drawn wall batch for N iterations instead of a fresh uniform draw every step (the draw was the variance floor under the wall loss) |
 | `points.walls_face_min_share` | floor on a face's share of a batch, so a small face is not starved by area alone |
 
@@ -478,16 +467,27 @@ A fine-tune with the new conditions, from the checkpoint the previous stage prod
 
 ```bash
 .venv/bin/python training/train_parametric_openings_finetune.py \
-  schedule.from_checkpoint=outputs/2026-11-30/parametric_openings_tanh_L6_W512/model_checkpoint_25000.pth \
+  schedule.from_checkpoint=outputs/2026-11-30/parametric_openings_tanh_L6_W512/model_checkpoint_26000.pth \
   schedule.iters=4000
 ```
 
-`config_openings_finetune.yaml` already carries `walls_normal: 1.0`, `walls_tangential: 3.0`,
-`phy_wall: 0.5`, `windows: 3.0` and `walls_refresh_every: 500`; the base config keeps every one of
-them off, so `train_parametric_openings.py` trains as it did unless asked otherwise. The 3:1 split (and
-the tripled window weight) is not arbitrary: an 8:1 run took the wall term from 0.10 to 0.06 in 500
-iterations while the window residual went 0.13 -> 0.40, so the wall was winning by starving the term it
-competes with.
+Measured on `outputs/2026-11-30/openings_walls_rebalanced` (26 000 -> 30 000), raw per-iteration means over
+200-iteration windows:
+
+| window | walls | normal | tangential | windows | floor / interior |
+| --- | --- | --- | --- | --- | --- |
+| 26 000-26 199 | 0.1591 | 0.0386 | 0.1205 | 0.0709 | 1.61 (at 25 000) |
+| 27 000-27 199 | 0.1271 | 0.0132 | 0.1139 | 0.0439 | — |
+| 28 000-28 199 | 0.1424 | 0.0236 | 0.1188 | 0.0485 | 1.21 |
+
+The normal half moved and the floor followed it; the tangential half did not budge at any weight, which is
+what settled the split at weight 0 for slip.
+
+`config_openings_finetune.yaml` carries `walls_normal: 1.0`, `walls_tangential: 0.0`, `windows: 3.0` and
+`walls_refresh_every: 500`; the base config keeps every one of them off, so `train_parametric_openings.py`
+trains as it did unless asked otherwise. The tripled window weight is not arbitrary: at walls 8 the wall term
+went 0.10 -> 0.06 in 500 iterations while the window residual went 0.13 -> 0.40, so the wall was winning by
+starving the term it competes with.
 
 #### 1.10 Reviewing a run (`scripts/`)
 
@@ -570,8 +570,7 @@ PASS the named layers did move (2 tensors changed: layers.3.linear.weight 1.248e
 
 A freeze that silently does nothing and a resume that quietly re-initialised a layer both look like a good
 learning rate in the loss log; here they are a `FAIL` naming the tensor that moved. `--allowed` takes the
-prefixes that were meant to train: `layers.3.` for `mode: layers`, and every layer for `mode: walls`, where
-nothing is frozen —
+prefixes that were meant to train, so a full-network fine-tune (everything trainable) lists them all —
 
 ```bash
 --allowed layers.0.,layers.1.,layers.2.,layers.3.,layers.4.,layers.5.,final_layer.

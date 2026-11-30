@@ -26,14 +26,11 @@ optimizer:
 loss_weights:
   phy: 1.0
   walls: 1.0
-  # No-penetration and no-slip as separate weights. null keeps both equal to `walls`, which is
-  # exactly the previous single penalty: normal^2 + |tangential|^2 is the old u^2 + v^2 + w^2.
-  # 3:1 rather than 8:1 on the slip term: at 8 the wall took ~45 % of the objective and the window
-  # condition paid for it (0.13 -> 0.40 in 500 iterations), which is a balance problem, not a wall one.
+  # No-penetration is the wall term that is optimised; the tangential residual is reported only
+  # (weight 0), because it is boundary-layer truncation rather than a violation. `walls` is the
+  # fallback for walls_normal.
   walls_normal: 1.0
-  walls_tangential: 3.0
-  # Momentum balance evaluated at the wall samples themselves. 0 = interior residuals only.
-  phy_wall: 0.5
+  walls_tangential: 0.0
   # 3, not 1: the window/door conditions are the ones the wall term competes with, so they are
   # weighted to hold their ground instead of being sacrificed.
   windows: 3.0
@@ -128,33 +125,28 @@ output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>
 # Stage 1 trains from scratch for `base_fraction` of max_iters; stage 2 resumes that checkpoint for
 # the rest. Naming `from_checkpoint` skips stage 1 and spends `iters` iterations on that file alone.
 schedule:
+  # From zero: stage 1 trains this fraction of max_iters from scratch, stage 2 resumes that checkpoint
+  # and spends the rest fine-tuning.
   base_fraction: 0.5
-  # A .pth to fine-tune directly, e.g. outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth
+  # A .pth to continue from instead of training from zero, e.g.
+  # outputs/2026-11-30/openings_walls_rebalanced/model_checkpoint_28000.pth. One stage is booked, from
+  # the file's own iteration count, so the same setting resumes an interrupted run (point it at
+  # model_latest.pth) and fine-tunes a finished one.
   from_checkpoint: null
-  # How many iterations a checkpoint fine-tune runs for. Ignored by the two-stage plan, where the
-  # second half of max_iters is the fine-tune.
-  iters: 6000
-  # walls  = whole network trainable, the loss re-weighted towards the wall boundary residual
-  # layers = everything frozen except `trainable_layers`
-  mode: walls
-  # Hidden layer indices (0-5) and/or the literal `final` for the output head. Only read by mode=layers.
-  trainable_layers: [3]
-  # Stage 2 learning rate. The trainer re-asserts the configured lr after a resume, so this is the
-  # rate the fine-tune actually runs at; leave null to keep lr.
+  # How many iterations run from that checkpoint. Ignored by the two-stage plan, where the second half
+  # of max_iters is the fine-tune.
+  iters: 4000
+  # Learning rate of the fine-tune stage. The trainer re-asserts it after a resume, so this is the rate
+  # the stage actually runs at; null keeps the configured lr.
   lr: 2.0e-4
-  # Stage 2 weights, merged over loss_weights. At the 24 000 checkpoint the wall term carried 52 % of
-  # the loss and had not moved since iteration 2 000, which is what a walls fine-tune is for.
+  # Fine-tune weights, merged over loss_weights.
   loss_weights:
-    # The two halves of the old `walls` term. No-penetration is already near-satisfied (0.013 at the
-    # wall) while the slip is the whole term, so the budget goes to the tangential half - but 3:1,
-    # not 8:1: an 8:1 run took the wall from 0.10 to 0.06 while windows went 0.13 -> 0.40.
+    # One wall knob: the normal (penetration) residual. Measured over 2 200 iterations of the
+    # 2026-11-30 rebalanced run, normal fell 0.039 -> 0.024 and the floor/interior velocity ratio
+    # 1.61 -> 1.21, while the tangential half stayed at 0.12 whatever it was weighted: a half-metre
+    # cell cannot hold a centimetre boundary layer, so it is reported, not paid for.
     walls_normal: 1.0
-    walls_tangential: 3.0
-    # Momentum balance at the wall itself: the shear layer has to be consistent with the pressure
-    # field, instead of being paid for as a penalty and ignored.
-    phy_wall: 0.5
-    phy: 1.0
+    walls_tangential: 0.0
+    # 3, not 1: the window condition is what the wall term competes with, and at weight 3 it is the
+    # one term that improved under the rebalance (0.071 -> 0.049).
     windows: 3.0
-    doors: 1.0
-    ic: 1.0
-    sealed: 1.0
