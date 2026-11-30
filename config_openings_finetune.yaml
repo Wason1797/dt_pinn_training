@@ -1,0 +1,138 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# LIVE config, read ONLY by training/train_parametric_openings.py.
+#
+# 39 inputs = (x, y, z, t) + 35 measured columns:
+#   6 windows * (velocity, co2, temperature, humidity)
+#   2 doors   * (velocity, co2, temperature, humidity)
+#   1 centre probe * (co2, temperature, humidity)
+# One measurement, one column: a window probe sits 70 cm inside the glass, so its reading is both the
+# inlet condition and the initial value - there is no separate inlet column.
+# A closed window is velocity 0. Outputs: u, v, w, p, co2_ppm, temperature_c, humidity_pct.
+#
+# YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
+
+arch:
+  num_layers: 6
+  layer_size: 512          # 256 was enough for 13 inputs; nine field inputs need more room
+  activation: tanh
+  skip_connections: false
+  weight_norm: false
+
+optimizer:
+  lr: 1.0e-3
+
+loss_weights:
+  phy: 1.0
+  walls: 1.0
+  windows: 1.0
+  doors: 1.0
+  ic: 1.0
+  sealed: 1.0              # closed-window diffusive leak
+
+points:
+  interior: 8000
+  walls: 2000
+  windows_per_window: 200
+  doors_per_door: 200
+  ic: 2000                 # sampled at the nine probe positions, not in the interior
+
+probes:
+  # Nine CO2 probe positions, in model order: probe_0 = room centre, probe_window_1..6 =
+  # windows west -> east, probe_door_1..2 = doors. Set `explicit` to measured [x, y, z] triples
+  # (metres) and the list is used verbatim - no code change, and the checkpoint records exactly
+  # what was used.
+  explicit: null
+  # Used when `explicit` is null: 33 cm below the ceiling, 70 cm inside each opening.
+  drop_from_roof: 0.33
+  standoff: 0.70
+
+physics:
+  t_max: 300.0             # 5 minutes; the room's stations report every 60-67 s (meas. cadence)
+  # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
+  v_min: 0.0
+  v_max: 5.0
+  # Probe ranges, taken from the room's own history rather than guessed
+  # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
+  #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
+  #   scd41_temperature min 15.94, p50 23.9, p99 29.9, max 30.58 degC -> 15.9-30.6
+  # Humidity: scd41_humidity min 15.4, max 63.9 % RH over the same 549 339 samples.
+  probe_co2_ppm: [388.0, 3759.0]
+  probe_temperature_c: [15.9, 30.6]
+  probe_humidity_pct: [15.4, 63.9]
+  # A closed window is exactly zero velocity, so training samples the two cases directly: a
+  # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
+  closed_probability: 0.4
+  # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
+  gate_velocity: 0.1
+  tau_ramp: 2.0
+  nu: 0.01
+  rho: 1.0
+  diffusivity: 0.005               # CO2
+  humidity_diffusivity: 0.005      # water vapour; effective, like nu and diffusivity
+  # Humidity is carried as the humidity ratio W (kg water per kg dry air) because W conserves mass
+  # linearly; the probes report RH, which the trainer converts with the Magnus-Tetens curve using the
+  # temperature it already has. Room pressure is a constant here: a +-100 Pa change moves RH by less
+  # than 0.1 %, so the central station's reading is optional rather than a 36th input.
+  pressure_pa: 101325.0
+  humidity_ref_kg_per_kg: 0.002    # kg/kg, non-dimensionalises the humidity residual
+  # The network predicts W / humidity_output_scale and the trainer multiplies it back: 7e-3 kg/kg is
+  # three orders below an untrained network's output range, and the checkpoint records the factor so
+  # the serving side applies it too.
+  humidity_output_scale: 0.01
+  # dW/dt + u.grad(W) - D_h lap(W) = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
+  # With occupancy gone nothing generates moisture, and nothing dehumidifies: both are zero until a
+  # real source is measured. Q/V is not a parameter - it is computed per point from the sampled
+  # window areas and velocities and the room volume.
+  moisture_generation_kg_s: 0.0
+  condensation_kg_s: 0.0
+  breathing_height: 1.10
+  c_ref: 1000.0
+  # Boussinesq buoyancy: momentum_z carries -beta (T - t_ambient). beta = g / T_mean with T_mean in
+  # kelvin (9.81 / 294), so a 5 K anomaly lifts air at ~0.17 m/s^2. t_ambient is the reference the
+  # linearisation is about, not a boundary condition.
+  beta: 0.0334             # m/s^2 per K
+  t_ambient: 21.0          # degC
+  # Thermal diffusivity of the energy equation. Effective rather than molecular (air's is 2.1e-5),
+  # to match the effective nu/diffusivity above: a coarse PINN cannot resolve the boundary layer.
+  t_alpha: 0.005           # m^2/s
+  t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
+
+max_iters: 60000
+log_every: 10
+snapshot_every: 1000
+snapshot_resolution: 35
+log_csv: true
+
+resume: null
+checkpoint: null
+output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>
+
+# --------------------------------------------------------------------- fine-tune schedule
+# Stage 1 trains from scratch for `base_fraction` of max_iters; stage 2 resumes that checkpoint for
+# the rest. Naming `from_checkpoint` skips stage 1 and spends `iters` iterations on that file alone.
+schedule:
+  base_fraction: 0.5
+  # A .pth to fine-tune directly, e.g. outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth
+  from_checkpoint: null
+  # How many iterations a checkpoint fine-tune runs for. Ignored by the two-stage plan, where the
+  # second half of max_iters is the fine-tune.
+  iters: 6000
+  # walls  = whole network trainable, the loss re-weighted towards the wall boundary residual
+  # layers = everything frozen except `trainable_layers`
+  mode: walls
+  # Hidden layer indices (0-5) and/or the literal `final` for the output head. Only read by mode=layers.
+  trainable_layers: [3]
+  # Stage 2 learning rate. The trainer re-asserts the configured lr after a resume, so this is the
+  # rate the fine-tune actually runs at; leave null to keep lr.
+  lr: 2.0e-4
+  # Stage 2 weights, merged over loss_weights. At the 24 000 checkpoint the wall term carried 52 % of
+  # the loss and had not moved since iteration 2 000, which is what a walls fine-tune is for.
+  loss_weights:
+    walls: 4.0
+    phy: 1.0
+    windows: 1.0
+    doors: 1.0
+    ic: 1.0
+    sealed: 1.0

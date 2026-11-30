@@ -22,6 +22,7 @@ pinn_training/
 │   ├── train_parametric_multi_window.py # 13D (x,y,z,t,V_1..V_8,N_people) Multi-Window PINN
 │   ├── train_parametric_multi_window_tanh.py # 13D Multi-Window, tunable arch (Tanh, flat LR, weighted loss)
 │   ├── train_parametric_openings.py # 39D Openings (6 windows, 2 doors, 9 probes) Boussinesq flow; CO2, T and humidity-ratio fields
+│   ├── train_parametric_openings_finetune.py # Same model, booked as base + fine-tune stages (walls, or one layer)
 │   ├── openings_physics.py         # Openings residuals: Boussinesq momentum, CO2 dispersion, energy; feature scaling
 │   ├── openings_inputs.py          # Openings input/output layout names (written into every checkpoint)
 │   ├── verify_openings_setup.py    # Guard: geometry, probes, units, layout, residuals, feature scaling
@@ -42,6 +43,7 @@ pinn_training/
 ├── config.yaml                     # Model architecture and scheduler config
 ├── config_multi_window_tanh.yaml   # Live config for the tunable-architecture trainer
 ├── config_openings.yaml            # Live config for the openings trainer (probes, ranges, gate)
+├── config_openings_finetune.yaml   # Stage schedule for the staged openings trainer (base_fraction, modes, lr)
 └── README.md
 ```
 
@@ -366,6 +368,41 @@ psql -c "select min(scd41_co2)/1e6, max(scd41_co2)/1e6,
                 min(pav1015v_velocity)/1e6, max(pav1015v_velocity)/1e6
            from sensor_data;"
 ```
+
+#### 1.9 Staged training and fine-tuning (`train_parametric_openings_finetune.py`)
+
+A copy of the openings trainer that books its iterations as **two stages** instead of one run, so the second
+half of the budget is spent on what the first half left behind. Same model, same physics, same checkpoints.
+
+```bash
+# From scratch: `schedule.base_fraction` of the budget trains everything, the rest fine-tunes it
+.venv/bin/python training/train_parametric_openings_finetune.py max_iters=60000
+
+# Fine-tune a checkpoint you already have, starting wherever that file stopped
+.venv/bin/python training/train_parametric_openings_finetune.py \
+  schedule.from_checkpoint=outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
+  schedule.iters=6000
+```
+
+- **Stage 2 of the from-scratch plan** resumes the stage-1 checkpoint and runs to `max_iters` at
+  `schedule.lr`. Both stages share one output directory, one `loss_history.csv` and one set of
+  checkpoints; stage 2 logs to `launch_finetune.log` because `launch.log` belongs to stage 1 — the
+  logger deletes the file it is handed, so one name would wipe the first half's history.
+- **`schedule.mode: walls`** keeps the whole network trainable and re-weights the loss
+  (`schedule.loss_weights: {walls: 4.0}`). This is what the wall residual needs: at the 24 000 checkpoint of
+  the 2026-11-29 run it carried 52 % of the loss and had not moved since iteration 2 000 while the physics
+  and the initial condition were still improving.
+- **`schedule.mode: layers`** freezes everything except the hidden layers in
+  `schedule.trainable_layers: [3]` (indices `0 .. num_layers-1`, plus `final` for the output head), so one
+  layer can be probed without disturbing the rest. Whatever is frozen keeps its stage-1 weights exactly, and
+  the optimizer's parameter groups are unchanged, so a full run's state dict resumes without a shape
+  mismatch. Measured on the 24 000 checkpoint: **262 656 trainable / 1 074 695 frozen** parameters, and six
+  iterations later only `layers.3.*` differs from the source file, bit for bit.
+- **`schedule.lr`** is re-asserted after the resume (Adam's state dict carries the lr it was saved with),
+  and `schedule.loss_weights` is merged over `loss_weights`, so a fine-tune stage can change the balance
+  without a second config file.
+- **Every checkpoint still carries the full metadata** (`input_layout`, probes, `input_scale`, ranges,
+  `loss_weights`) — a fine-tuned file is served exactly like a freshly trained one.
 
 ### Resuming Training & Loading Checkpoints
 
