@@ -12,3 +12,6 @@ wheels/
 /outputs
 /animation_renders
 .mypy_cache/
+
+# Agent workspace: plans and one-off scratch scripts, never part of the model
+/.hermes/
