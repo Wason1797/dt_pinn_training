@@ -346,7 +346,7 @@ temperature field and moisture field. Windows are never "open or closed" to this
 # Guard first: geometry, probe positions, units, layout and residual scaling
 .venv/bin/python training/verify_openings_setup.py
 
-# Then the run (5 hidden x 512 Tanh by default; see config_openings.yaml)
+# Then the run (6 hidden x 412 Tanh by default; see config_openings.yaml)
 .venv/bin/python training/train_parametric_openings.py
 ```
 

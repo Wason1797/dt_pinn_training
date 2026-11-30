@@ -15,7 +15,9 @@
 
 arch:
   num_layers: 6
-  layer_size: 512          # 256 was enough for 13 inputs; nine field inputs need more room
+  # 256 was enough for the 13-input model; this one also predicts CO2, temperature and humidity, which
+  # need more room. 412 is the comparison default - a 512 run exists to measure against.
+  layer_size: 412
   activation: tanh
   skip_connections: false
   weight_norm: false
