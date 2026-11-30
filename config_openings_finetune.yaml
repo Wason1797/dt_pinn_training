@@ -28,11 +28,15 @@ loss_weights:
   walls: 1.0
   # No-penetration and no-slip as separate weights. null keeps both equal to `walls`, which is
   # exactly the previous single penalty: normal^2 + |tangential|^2 is the old u^2 + v^2 + w^2.
+  # 3:1 rather than 8:1 on the slip term: at 8 the wall took ~45 % of the objective and the window
+  # condition paid for it (0.13 -> 0.40 in 500 iterations), which is a balance problem, not a wall one.
   walls_normal: 1.0
-  walls_tangential: 8.0
+  walls_tangential: 3.0
   # Momentum balance evaluated at the wall samples themselves. 0 = interior residuals only.
-  phy_wall: 1.0
-  windows: 1.0
+  phy_wall: 0.5
+  # 3, not 1: the window/door conditions are the ones the wall term competes with, so they are
+  # weighted to hold their ground instead of being sacrificed.
+  windows: 3.0
   doors: 1.0
   ic: 1.0
   sealed: 1.0              # closed-window diffusive leak
@@ -141,15 +145,16 @@ schedule:
   # Stage 2 weights, merged over loss_weights. At the 24 000 checkpoint the wall term carried 52 % of
   # the loss and had not moved since iteration 2 000, which is what a walls fine-tune is for.
   loss_weights:
-    # The two halves of the old `walls` term. No-penetration is already near-satisfied (0.006-0.015
-    # on the x faces) while the floor's excess is tangential, so the budget goes to the slip term.
+    # The two halves of the old `walls` term. No-penetration is already near-satisfied (0.013 at the
+    # wall) while the slip is the whole term, so the budget goes to the tangential half - but 3:1,
+    # not 8:1: an 8:1 run took the wall from 0.10 to 0.06 while windows went 0.13 -> 0.40.
     walls_normal: 1.0
-    walls_tangential: 8.0
+    walls_tangential: 3.0
     # Momentum balance at the wall itself: the shear layer has to be consistent with the pressure
     # field, instead of being paid for as a penalty and ignored.
-    phy_wall: 1.0
+    phy_wall: 0.5
     phy: 1.0
-    windows: 1.0
+    windows: 3.0
     doors: 1.0
     ic: 1.0
     sealed: 1.0

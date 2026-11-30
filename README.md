@@ -482,9 +482,12 @@ A fine-tune with the new conditions, from the checkpoint the previous stage prod
   schedule.iters=4000
 ```
 
-`config_openings_finetune.yaml` already carries `walls_normal: 1.0`, `walls_tangential: 8.0`,
-`phy_wall: 1.0` and `walls_refresh_every: 500`; the base config keeps every one of them off, so
-`train_parametric_openings.py` trains as it did unless asked otherwise.
+`config_openings_finetune.yaml` already carries `walls_normal: 1.0`, `walls_tangential: 3.0`,
+`phy_wall: 0.5`, `windows: 3.0` and `walls_refresh_every: 500`; the base config keeps every one of
+them off, so `train_parametric_openings.py` trains as it did unless asked otherwise. The 3:1 split (and
+the tripled window weight) is not arbitrary: an 8:1 run took the wall term from 0.10 to 0.06 in 500
+iterations while the window residual went 0.13 -> 0.40, so the wall was winning by starving the term it
+competes with.
 
 #### 1.10 Reviewing a run (`scripts/`)
 
