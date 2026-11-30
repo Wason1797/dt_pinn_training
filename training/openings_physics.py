@@ -351,6 +351,26 @@ def compute_mass_balance_residuals(
     }
 
 
+def wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor) -> Dict[str, torch.Tensor]:
+    """Split the wall velocity into the component crossing the surface and the one sliding along it.
+
+    ``mean(u^2 + v^2 + w^2)`` cannot tell a face the flow passes through from one it slides along, and
+    the two failures need different answers: penetration is a physical impossibility on a solid wall,
+    slip is a truncated boundary layer. Measured on the 2026-11-29 checkpoint at iteration 25 000, the
+    floor's excess was almost entirely tangential (0.18 m/s along it against 0.07 across it) while the
+    normal component already matched the room interior - a single penalty was spending its budget on
+    the half that was nearly satisfied. ``normal^2 + |tangential|^2`` reconstructs the old sum exactly,
+    so equal weights on the two keep the previous behaviour.
+
+    ``normals`` is (n, 3), one unit outward (or inward) normal per point; the split is invariant to the
+    sign, so the surface orientation does not have to be consistent.
+    """
+    velocity = out[:, 0:3]
+    normal_speed = torch.sum(velocity * normals, dim=1, keepdim=True)
+    tangential = velocity - normal_speed * normals
+    return {"normal": normal_speed, "tangential": tangential}
+
+
 def window_boundary_residuals(
     out: torch.Tensor,
     coords: torch.Tensor,

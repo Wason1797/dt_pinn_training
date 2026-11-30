@@ -8,7 +8,7 @@ flow direction verification, and dynamic multi-window partitioning.
 """
 
 import os
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import numpy as np
 import pyvista as pv
@@ -73,6 +73,64 @@ def split_walls_and_obstacles(
                 obstacle_bodies.extend(ext_bodies)
 
     return walls_pv, obstacle_bodies
+
+
+def room_boundary_surface(
+    volume_pv: pv.PolyData,
+    obstacle_bodies: Sequence[pv.PolyData],
+) -> pv.PolyData:
+    """The surface a no-slip condition belongs on, derived from the geometry alone.
+
+    Three things the wall *solid* (``RoomVolume_Walls.stl``) is not: its floor and ceiling planes
+    carry almost no area in this export (0.7 m² of the 277 m² they bound), it closes the room from
+    outside, and it includes every obstacle face as if it were a wall. Sampling no-slip on it put
+    ~72 % of the batch on surfaces that bound nothing the model is evaluated on, and effectively none
+    on the floor - which is where the slip was measured.
+
+    So the boundary is: the interior air volume's own surface (``RoomVolume.stl``, whose floor,
+    ceiling and four walls carry the right areas), plus the surfaces of the solid obstacles inside
+    it, minus the cells that sit inside an opening's footprint - a window or door imposes a measured
+    influx, not a no-slip condition.
+
+    Nothing here reads a hardcoded plane or a bounding box: change the exported room and this follows.
+    The opening footprint is matched on the two in-plane axes (the thin axis of the opening's bounds
+    is its normal), so a window cut at a different height or width needs no code change either.
+    """
+    room = extract_room_domain(volume_pv)
+
+    def as_polydata(mesh: pv.DataSet) -> pv.PolyData:
+        """Cell normals and areas live on a PolyData surface; a body can arrive as a grid."""
+        return mesh if isinstance(mesh, pv.PolyData) else mesh.extract_surface()
+
+    surfaces: List[pv.PolyData] = [as_polydata(room)]
+    surfaces.extend(as_polydata(body) for body in obstacle_bodies if body.n_cells > 0)
+    merged = pv.merge(surfaces, merge_points=False) if surfaces else as_polydata(room)
+
+    return merged.extract_cells(np.arange(merged.n_cells)).extract_surface()
+
+
+def opening_footprints(
+    opening_bodies: Sequence[pv.PolyData],
+) -> List[Tuple[int, float, float, float, float]]:
+    """Each opening as (wall axis, in-plane axis 1 range, in-plane axis 2 range).
+
+    Sampled points that fall inside one of these get rejected, because a window or door imposes a
+    measured influx rather than a no-slip condition. The thin axis of an opening's own bounds is its
+    normal, so nothing about the wall it sits in has to be declared.
+    """
+    footprints: List[Tuple[int, float, float, float, float]] = []
+    for opening in opening_bodies:
+        if opening.n_cells == 0:
+            continue
+        x0, x1, y0, y1, z0, z1 = opening.bounds
+        spans = np.array([x1 - x0, y1 - y0, z1 - z0], dtype=np.float64)
+        wall_axis = int(np.argmin(spans))
+        in_plane = [axis for axis in range(3) if axis != wall_axis]
+        bounds = ((x0, x1), (y0, y1), (z0, z1))
+        first_low, first_high = bounds[in_plane[0]]
+        second_low, second_high = bounds[in_plane[1]]
+        footprints.append((wall_axis, first_low, first_high, second_low, second_high))
+    return footprints
 
 
 def exclude_obstacle_volumes(

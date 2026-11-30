@@ -436,6 +436,56 @@ the stage boundary), checkpoints keep climbing (`model_checkpoint_30000.pth`), a
 stage 1 only. Point `from_checkpoint` at a numbered checkpoint, never at a live run's `model_latest.pth`,
 which is rewritten every `snapshot_every` iterations.
 
+#### 1.11 Wall conditions (`points.walls_*`, `loss_weights.walls_*`, `phy_wall`)
+
+The single `mean(u² + v² + w²)` wall penalty was being paid on the wrong surfaces. In this export
+`RoomVolume_Walls.stl` carries 0.7 m² of floor and ceiling (the room's real planes are 138.6 m² each and
+live in `RoomVolume.stl`), closes the room from outside, and includes every obstacle face — so about 72 %
+of the wall points landed on surfaces that bound nothing the model is evaluated on, and effectively none
+on the floor. That is where the error was: at iteration 25 000 the floor's near-wall speed was 1.6× the
+interior, while the component *crossing* it already matched the room.
+
+Four changes, each a config key, all off by default (`walls_normal: null`, `phy_wall: 0.0`,
+`walls_refresh_every: 1` reproduce the previous behaviour exactly):
+
+| Knob | Effect |
+| --- | --- |
+| `loss_weights.walls_normal`, `loss_weights.walls_tangential` | the wall term splits into no-penetration and no-slip; `normal² + \|tangential\|²` is exactly the old sum, so equal weights change nothing |
+| `loss_weights.phy_wall` | momentum balance evaluated *at* the wall samples, so the shear layer has to be consistent with the pressure field instead of being paid for as a penalty and ignored |
+| `points.walls_refresh_every` | reuse the drawn wall batch for N iterations instead of a fresh uniform draw every step (the draw was the variance floor under the wall loss) |
+| `points.walls_face_min_share` | floor on a face's share of a batch, so a small face is not starved by area alone |
+
+The wall surface itself now comes from `geometry_utils.room_boundary_surface`: the interior air volume's
+own surface (1856 cells, 513.8 m² in this room — floor and ceiling are 54 % of it) plus the solid
+obstacles. Points that land inside an opening are rejected at sample time by `opening_footprints`
+(`15.9 m²` of footprint here), because a window imposes a measured influx and not a no-slip condition —
+rejecting *points* rather than dropping *cells* is what keeps the boundary's area independent of how
+coarsely a wall is tessellated. No plane, bounding box or cell index is hardcoded, so a re-exported room is
+followed automatically: `training/verify_wall_boundary.py` requires the six faces back, floors and ceilings
+as the two largest shares, an exact per-face area under translation, and areas × factor² under a uniform
+scale — measured 0.00 % deviation on both.
+
+```bash
+python training/verify_wall_boundary.py      # geometry guard: faces, areas, openings, re-scaled room
+```
+
+Measured on `model_checkpoint_25000.pth` with the new boundary, two 200-point draws:
+`Walls 0.1469 (normal 0.0119, tangential 0.1350)` and `Walls 0.0979 (normal 0.0037, tangential 0.0942)`.
+Penetration is already down to a few mm/s; the slip term is the whole problem, and the floor is now
+sampled — floor and ceiling receive 54 % of a batch by area, against roughly none before.
+
+A fine-tune with the new conditions, from the checkpoint the previous stage produced:
+
+```bash
+.venv/bin/python training/train_parametric_openings_finetune.py \
+  schedule.from_checkpoint=outputs/2026-11-30/parametric_openings_tanh_L6_W512/model_checkpoint_25000.pth \
+  schedule.iters=4000
+```
+
+`config_openings_finetune.yaml` already carries `walls_normal: 1.0`, `walls_tangential: 8.0`,
+`phy_wall: 1.0` and `walls_refresh_every: 500`; the base config keeps every one of them off, so
+`train_parametric_openings.py` trains as it did unless asked otherwise.
+
 #### 1.10 Reviewing a run (`scripts/`)
 
 Three read-only tools answer the three questions a run raises: *is it still learning?*, *is the field

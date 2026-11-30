@@ -66,6 +66,8 @@ from physicsnemo.utils.logging import PythonLogger
 from training.checkpoint_utils import save_training_checkpoint
 from training.geometry_utils import (
     extract_room_domain,
+    opening_footprints,
+    room_boundary_surface,
     split_walls_and_obstacles,
     exclude_obstacle_volumes,
     verify_flow_direction,
@@ -80,6 +82,7 @@ from training.openings_physics import (
     feature_scaling,
     relative_humidity_to_ratio_torch,
     resolve_probe_positions,
+    wall_velocity_residuals,
     window_boundary_residuals,
 )
 
@@ -349,6 +352,16 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     w_doors = float(cfg.loss_weights.doors)
     w_ic = float(cfg.loss_weights.ic)
     w_sealed = float(cfg.loss_weights.sealed)
+    # No-penetration and no-slip as separate numbers. None keeps the single `walls` weight, so a
+    # config written before the split trains exactly as it did.
+    normal_weight = cfg.loss_weights.get("walls_normal")
+    tangential_weight = cfg.loss_weights.get("walls_tangential")
+    w_walls_normal = w_walls if normal_weight is None else float(normal_weight)
+    w_walls_tangential = w_walls if tangential_weight is None else float(tangential_weight)
+    # Momentum balance evaluated at the wall points themselves; 0 keeps the old behaviour.
+    w_phy_wall = float(cfg.loss_weights.get("phy_wall") or 0.0)
+    walls_refresh_every = max(1, int(cfg.points.get("walls_refresh_every") or 1))
+    walls_face_min_share = float(cfg.points.get("walls_face_min_share") or 0.0)
 
     # ----------------------------------------------------------------- point counts
     pts_int = int(cfg.points.interior)
@@ -435,9 +448,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         for body in door_bodies
     ]
 
-    # Identify outer walls and any internal obstacle bodies (columns + furniture)
-    walls_pv, obstacle_bodies = split_walls_and_obstacles(walls_pv, geom_dir=GEOM_DIR)
-    mesh_walls = from_pyvista(walls_pv)
+    # Identify any internal obstacle bodies (columns + furniture), then build the surface a no-slip
+    # condition belongs on: the interior air volume's own boundary plus those obstacles, with the
+    # opening footprints cut out because a window or door imposes a measured influx instead.
+    _, obstacle_bodies = split_walls_and_obstacles(walls_pv, geom_dir=GEOM_DIR)
+    wall_boundary_pv = room_boundary_surface(volume_pv, obstacle_bodies)
+    # A window or door imposes a measured influx, so points sampled inside one are rejected rather
+    # than the whole cell being dropped: on a coarse wall one triangle contains a whole door.
+    wall_opening_footprints = opening_footprints([*window_bodies, *door_bodies])
+    mesh_walls = from_pyvista(wall_boundary_pv)
 
     bounds = volume_pv.bounds
     center = find_seated_breathing_center(volume_pv, breathing_height=breathing_height)
@@ -457,7 +476,50 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         log.info(f"  probe {probe_index}: ({probe_x:.3f}, {probe_y:.3f}, {probe_z:.3f})")
     probes_xyz = torch.tensor(probes, dtype=torch.float32, device=device)
 
-    walls_areas = torch.tensor(walls_pv.compute_cell_sizes().cell_data["Area"], dtype=torch.float32)
+    walls_areas = torch.tensor(
+        wall_boundary_pv.compute_cell_sizes().cell_data["Area"], dtype=torch.float32
+    )
+
+    # ------------------------------------------------------------------- wall face strata
+    # Two things went wrong with a single uniform draw over the whole wall area: it changed every
+    # step (a variance floor under the wall loss), and half of it landed on surfaces that do not
+    # bound the room at all - the exported shell closes the walls from outside, and the room's long
+    # walls sit 0.32 m inside the bounding box. Keep only cells whose normal points into the room,
+    # then read the face off that normal's dominant axis and sign (+x is the low-x wall), which is
+    # correct for a box and files an obstacle's faces with the wall they face.
+    wall_cell_centres = np.asarray(wall_boundary_pv.cell_centers().points, dtype=np.float64)
+    wall_cell_normals = np.asarray(wall_boundary_pv.cell_normals, dtype=np.float32)
+    wall_sample_cells = np.arange(len(wall_cell_centres))
+    dominant_axis = np.argmax(np.abs(wall_cell_normals[wall_sample_cells]), axis=1)
+    normal_sign = np.sign(
+        wall_cell_normals[wall_sample_cells][np.arange(len(wall_sample_cells)), dominant_axis]
+    )
+    wall_face_of_cell = 2 * dominant_axis + (normal_sign < 0).astype(np.int64)
+    wall_face_names = ("x-min", "x-max", "y-min", "y-max", "z-min", "z-max")
+    wall_cell_areas = np.asarray(walls_areas.numpy(), dtype=np.float64)[wall_sample_cells]
+    wall_face_areas = np.zeros(len(wall_face_names), dtype=np.float64)
+    for label in range(len(wall_face_names)):
+        wall_face_areas[label] = float(wall_cell_areas[wall_face_of_cell == label].sum())
+    total_wall_area = max(float(wall_face_areas.sum()), 1e-9)
+    shares = np.where(
+        wall_face_areas > 0,
+        np.maximum(wall_face_areas / total_wall_area, walls_face_min_share),
+        0.0,
+    )
+    wall_face_share = shares / max(float(shares.sum()), 1e-9)
+    wall_cells_by_face = [
+        torch.from_numpy(wall_sample_cells[wall_face_of_cell == label])
+        for label in range(len(wall_face_names))
+    ]
+    log.info(
+        f"Wall boundary: {len(wall_sample_cells)} cells, "
+        f"{float(wall_cell_areas.sum()):.1f} m2; faces: "
+        + ", ".join(
+            f"{name} {share * 100:.0f}% ({len(cells)})"
+            for name, share, cells in zip(wall_face_names, wall_face_share, wall_cells_by_face)
+            if share > 0
+        )
+    )
 
     layout = build_input_layout(num_windows, num_doors)
 
@@ -558,20 +620,93 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """The probes report RH; the balance is linear in W, so convert with their own temperature."""
         return relative_humidity_to_ratio_torch(probe_humidity, probe_temperature, pressure_pa)
 
-    def sample_boundary_30d(surface_mesh, areas, n_points, current_device):
-        """Points on a wall: no-slip only, so the opening parameters just carry the case."""
-        cell_indices = torch.multinomial(areas, n_points, replacement=True).to(current_device)
-        pts = sample_random_points_on_cells(surface_mesh, cell_indices).to(
-            device=current_device, dtype=torch.float32
+    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None}
+
+    def draw_wall_cells(n_points: int) -> torch.Tensor:
+        """Cell indices with a per-face quota, so no face is starved by area alone."""
+        counts = np.floor(wall_face_share * n_points).astype(np.int64)
+        counts[int(np.argmax(counts))] += n_points - int(counts.sum())
+        batches: List[torch.Tensor] = []
+        shortfall = 0
+        for label, count in enumerate(counts):
+            cells = wall_cells_by_face[label]
+            if count <= 0:
+                continue
+            if len(cells) == 0:
+                shortfall += int(count)
+                continue
+            batches.append(cells[torch.randint(0, len(cells), (int(count),))])
+        if shortfall:
+            largest = max(batches, key=len)
+            batches.append(largest[torch.randint(0, len(largest), (shortfall,))])
+        return torch.cat(batches)
+
+    def sample_walls(n_points: int, iteration: int):
+        """No-slip points on the real wall surface, with the normals the split needs.
+
+        Returns the coordinate and time leaves as well as the features: the wall batch now carries a
+        momentum residual of its own, and that differentiates the tensors the features came from.
+        The drawn points are reused for `points.walls_refresh_every` iterations so the term stops
+        being a fresh random estimate every step; the times are still redrawn, so coverage of the
+        horizon does not collapse.
+        """
+        key = iteration // walls_refresh_every
+        stale = (
+            wall_batch["key"] != key
+            or wall_batch["normals"] is None
+            or len(wall_batch["points"]) != n_points
         )
-        t = torch.rand(n_points, 1, device=current_device, dtype=torch.float32) * t_max
-        return assemble_features(
-            pts,
+        if stale:
+            cells = draw_wall_cells(n_points)
+            wall_batch["points"] = np.asarray(
+                sample_random_points_on_cells(mesh_walls, cells).detach().cpu().numpy(),
+                dtype=np.float32,
+            )
+            wall_batch["normals"] = wall_cell_normals[cells.detach().cpu().numpy()]
+            wall_batch["key"] = key
+        points = wall_batch["points"]
+        normals_np = wall_batch["normals"]
+        if wall_opening_footprints:
+            # Oversample and reject the points inside an opening, so the drawn batch is always the
+            # requested size and the openings never receive a no-slip condition.
+            for _ in range(4):
+                keep = np.ones(len(points), dtype=bool)
+                for wall_axis, low_a, high_a, low_b, high_b in wall_opening_footprints:
+                    in_plane = [axis for axis in range(3) if axis != wall_axis]
+                    on_wall = np.abs(normals_np[:, wall_axis]) > 0.9
+                    inside = (
+                        on_wall
+                        & (points[:, in_plane[0]] >= low_a)
+                        & (points[:, in_plane[0]] <= high_a)
+                        & (points[:, in_plane[1]] >= low_b)
+                        & (points[:, in_plane[1]] <= high_b)
+                    )
+                    keep &= ~inside
+                if keep.sum() >= n_points:
+                    points, normals_np = points[keep][:n_points], normals_np[keep][:n_points]
+                    wall_batch["points"], wall_batch["normals"] = points, normals_np
+                    break
+                extra = draw_wall_cells(int(n_points) + 32)
+                more = np.asarray(
+                    sample_random_points_on_cells(mesh_walls, extra).detach().cpu().numpy(),
+                    dtype=np.float32,
+                )
+                points = np.concatenate([points, more], axis=0)
+                normals_np = np.concatenate([normals_np, wall_cell_normals[extra.cpu().numpy()]])
+                wall_batch["points"], wall_batch["normals"] = points, normals_np
+            points = wall_batch["points"][:n_points]
+            normals_np = wall_batch["normals"][:n_points]
+        coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
+        normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
+        t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
+        features = assemble_features(
+            coords,
             t,
             sample_probe_values(n_points),
             sample_window_velocities(n_points),
             sample_door_velocities(n_points),
         )
+        return coords, t, features, normals
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
@@ -822,6 +957,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "loss_weights": {
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
                 "ic": w_ic, "sealed": w_sealed,
+                "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
+                "phy_wall": w_phy_wall,
             },
             "point_counts": {
                 "interior": pts_int, "walls": pts_walls, "windows_per_window": pts_win,
@@ -886,7 +1023,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "raw_sealed,lr\n"
+                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_phy_wall\n"
             )
 
     log.info(
@@ -897,8 +1034,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"{probe_humidity_min:.0f}-{probe_humidity_max:.0f} %RH)..."
     )
     log.info(
-        f"Loss weights: phy={w_phy:g}, walls={w_walls:g}, windows={w_windows:g}, "
+        f"Loss weights: phy={w_phy:g}, phy_wall={w_phy_wall:g}, walls={w_walls:g} "
+        f"(normal {w_walls_normal:g}, tangential {w_walls_tangential:g}), windows={w_windows:g}, "
         f"doors={w_doors:g}, ic={w_ic:g}, sealed={w_sealed:g} | "
+        f"wall batch refreshed every {walls_refresh_every} iter | "
         f"flat LR={lr:.2e} (no scheduler)"
     )
     log.info(
@@ -937,7 +1076,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         for i in range(start_iter, total_iters):
             optimizer.zero_grad()
 
-            inp_walls = sample_boundary_30d(mesh_walls, walls_areas, pts_walls, device)
+            wall_coords, wall_t, inp_walls, wall_normals = sample_walls(pts_walls, i)
             window_features, window_pts, window_target, window_velocity, window_co2 = sample_windows(
                 pts_win
             )
@@ -962,8 +1101,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + torch.mean(((out_ic[:, 6:7] - ic_humidity) / humidity_ref) ** 2)
             )
 
-            # 2. Walls: no slip
-            loss_walls = torch.mean(out_walls[:, 0:3] ** 2)
+            # 2. Walls: no penetration (normal) and no slip (tangential), kept separate. The
+            #    sum is the old penalty, so equal weights reproduce it exactly; splitting them lets
+            #    the optimiser pay for the failure it actually has instead of the one already solved.
+            wall_residuals = wall_velocity_residuals(out_walls, wall_normals)
+            loss_walls_normal = torch.mean(wall_residuals["normal"] ** 2)
+            loss_walls_tangential = torch.mean(torch.sum(wall_residuals["tangential"] ** 2, dim=1))
+            loss_walls = loss_walls_normal + loss_walls_tangential
 
             # 3. Windows: measured inflow, measured inlet air, both gated by the velocity itself
             window_res = window_boundary_residuals(
@@ -1013,11 +1157,46 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + torch.mean(res_dict["humidity"] ** 2)
             )
 
+            # 2b. Momentum balance AT the wall. Without it the network can pay the no-slip
+            #     penalty and keep a slip layer the interior equations never see - which is what a
+            #     0.18 m/s tangential residual along the floor looked like at iteration 25 000.
+            #     Ventilation is zero on a wall, so the humidity exchange term vanishes there.
+            if w_phy_wall > 0.0:
+                wall_physics = compute_mass_balance_residuals(
+                    coords=wall_coords,
+                    t=wall_t,
+                    out=out_walls,
+                    nu=nu,
+                    rho=rho,
+                    D=diffusivity,
+                    humidity_diffusivity=humidity_diffusivity,
+                    ventilation=torch.zeros_like(wall_t),
+                    outdoor_ratio=torch.zeros_like(wall_t),
+                    moisture_generation_kg_s=moisture_generation_kg_s,
+                    condensation_kg_s=condensation_kg_s,
+                    room_volume_m3=room_volume_m3,
+                    humidity_ref=humidity_ref,
+                    beta=beta,
+                    t_ambient=t_ambient,
+                    alpha=t_alpha,
+                    t_ref=t_ref_scale,
+                    c_ref=c_ref,
+                )
+                loss_phy_wall = (
+                    torch.mean(wall_physics["momentum_x"] ** 2)
+                    + torch.mean(wall_physics["momentum_y"] ** 2)
+                    + torch.mean(wall_physics["momentum_z"] ** 2)
+                )
+            else:
+                loss_phy_wall = torch.zeros((), device=device)
+
             # Weighted objective: the only thing that is optimized. The per-term formulas above
             # are the raw residuals, so the values logged below stay comparable across weightings.
             total_loss = (
                 w_phy * loss_phy
-                + w_walls * loss_walls
+                + w_phy_wall * loss_phy_wall
+                + w_walls_normal * loss_walls_normal
+                + w_walls_tangential * loss_walls_tangential
                 + w_windows * loss_windows
                 + w_doors * loss_doors
                 + w_ic * loss_ic
@@ -1035,11 +1214,16 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 with torch.no_grad():
                     r_phy = loss_phy.item()
                     r_walls = loss_walls.item()
+                    r_walls_normal = loss_walls_normal.item()
+                    r_walls_tangential = loss_walls_tangential.item()
+                    r_phy_wall = loss_phy_wall.item()
                     r_win = loss_windows.item()
                     r_doors = loss_doors.item()
                     r_ic = loss_ic.item()
                     r_sealed = loss_sealed.item()
-                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_sealed
+                raw_sum = (
+                    r_phy + r_phy_wall + r_walls + r_win + r_doors + r_ic + r_sealed
+                )
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -1047,7 +1231,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     with open(csv_path, "a") as fh:
                         fh.write(
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
-                            f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e}\n"
+                            f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
+                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_phy_wall:.8f}\n"
                         )
 
             if do_short:
@@ -1062,7 +1247,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 log.info(
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] | "
                     f"WLoss: {w_total:.5f} | RawSum: {raw_sum:.5f} | "
-                    f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, Walls={r_walls:.5f}, "
+                    f"raw Phy={r_phy:.5f}, WallMom={r_phy_wall:.5f}, IC={r_ic:.5f}, "
+                    f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
                     f"Elapsed: {format_duration(elapsed)} | "
@@ -1082,11 +1268,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] "
                     f"Weighted Total: {w_total:.5f} | Unweighted Sum: {raw_sum:.5f}\n"
                     f"  Raw (unweighted, comparable across weightings):\n"
-                    f"    Phy={r_phy:.5f}, IC={r_ic:.5f}, Walls={r_walls:.5f}, "
+                    f"    Phy={r_phy:.5f}, WallMom={r_phy_wall:.5f}, IC={r_ic:.5f}, "
+                    f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, "
+                    f"t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
                     f"    Phy={w_phy*r_phy:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
-                    f"Walls={w_walls*r_walls:.5f} (w={w_walls:g}), "
+                    f"Walls={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
+                    f"WallMom={w_phy_wall*r_phy_wall:.5f} (w={w_phy_wall:g}), "
                     f"Win={w_windows*r_win:.5f} (w={w_windows:g}), "
                     f"Doors={w_doors*r_doors:.5f} (w={w_doors:g}), "
                     f"Sealed={w_sealed*r_sealed:.5f} (w={w_sealed:g})\n"
