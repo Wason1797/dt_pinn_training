@@ -371,38 +371,66 @@ psql -c "select min(scd41_co2)/1e6, max(scd41_co2)/1e6,
 
 #### 1.9 Staged training and fine-tuning (`train_parametric_openings_finetune.py`)
 
-A copy of the openings trainer that books its iterations as **two stages** instead of one run, so the second
-half of the budget is spent on what the first half left behind. Same model, same physics, same checkpoints.
+A copy of the openings trainer that books its iterations as two stages: stage 1 trains from scratch for
+`schedule.base_fraction` of `max_iters`, stage 2 resumes that checkpoint and spends the remainder fine-tuning.
+Naming a checkpoint in `schedule.from_checkpoint` skips stage 1 and fine-tunes that file for `schedule.iters`
+iterations from wherever it stopped. Model, equations, layouts, feature scaling and checkpoint format are
+identical to §1.8.
 
 ```bash
-# From scratch: `schedule.base_fraction` of the budget trains everything, the rest fine-tunes it
+# From scratch: stage 1 trains 0 -> 30 000, stage 2 fine-tunes 30 000 -> 60 000
 .venv/bin/python training/train_parametric_openings_finetune.py max_iters=60000
 
-# Fine-tune a checkpoint you already have, starting wherever that file stopped
+# Fine-tune an existing checkpoint (stage 1 skipped)
 .venv/bin/python training/train_parametric_openings_finetune.py \
+  schedule.from_checkpoint=outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
+  schedule.iters=6000
+
+# Same, with only hidden layer 3 trainable
+.venv/bin/python training/train_parametric_openings_finetune.py \
+  schedule.mode=layers schedule.trainable_layers=[3] \
   schedule.from_checkpoint=outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
   schedule.iters=6000
 ```
 
-- **Stage 2 of the from-scratch plan** resumes the stage-1 checkpoint and runs to `max_iters` at
-  `schedule.lr`. Both stages share one output directory, one `loss_history.csv` and one set of
-  checkpoints; stage 2 logs to `launch_finetune.log` because `launch.log` belongs to stage 1 — the
-  logger deletes the file it is handed, so one name would wipe the first half's history.
-- **`schedule.mode: walls`** keeps the whole network trainable and re-weights the loss
-  (`schedule.loss_weights: {walls: 4.0}`). This is what the wall residual needs: at the 24 000 checkpoint of
-  the 2026-11-29 run it carried 52 % of the loss and had not moved since iteration 2 000 while the physics
-  and the initial condition were still improving.
-- **`schedule.mode: layers`** freezes everything except the hidden layers in
-  `schedule.trainable_layers: [3]` (indices `0 .. num_layers-1`, plus `final` for the output head), so one
-  layer can be probed without disturbing the rest. Whatever is frozen keeps its stage-1 weights exactly, and
-  the optimizer's parameter groups are unchanged, so a full run's state dict resumes without a shape
-  mismatch. Measured on the 24 000 checkpoint: **262 656 trainable / 1 074 695 frozen** parameters, and six
-  iterations later only `layers.3.*` differs from the source file, bit for bit.
-- **`schedule.lr`** is re-asserted after the resume (Adam's state dict carries the lr it was saved with),
-  and `schedule.loss_weights` is merged over `loss_weights`, so a fine-tune stage can change the balance
-  without a second config file.
-- **Every checkpoint still carries the full metadata** (`input_layout`, probes, `input_scale`, ranges,
-  `loss_weights`) — a fine-tuned file is served exactly like a freshly trained one.
+**Mechanism.** A fine-tune resumes the training loop; nothing is re-initialised.
+
+```python
+load_checkpoint_local(...)                    # weights, model_config check, Adam m1/m2/step, iteration
+for group in optimizer.param_groups:          # Adam's state dict carries the lr it was saved with
+    group["lr"] = schedule.lr
+for name, parameter in model.named_parameters():            # mode=layers only
+    parameter.requires_grad_(name.startswith("layers.3."))
+```
+
+The loop then runs `range(start_iter, target_iters)` with the base config's sampler, so every iteration still
+draws fresh probe values and window states. A stage changes three settings and nothing else:
+
+| Setting | Stage 1 | Stage 2 | Reason |
+| --- | --- | --- | --- |
+| `optimizer.lr` | `1e-3` | `2e-4` (`schedule.lr`) | Adam resumes with a settled `m̂/√v̂`, so the update is proportional to `lr`; a fifth of the training rate moves the converged terms without leaving their basin |
+| `loss_weights` | walls `1.0` | walls `4.0` (`schedule.loss_weights`) | the wall residual is the term that stopped improving: 0.264 at iteration 24 000, unchanged since iteration 2 000, 52 % of the total |
+| `requires_grad` | all 1 337 351 parameters | `layers.3.*` only (262 656 trainable, 1 074 695 frozen) | isolates one hidden layer so the rest of the network keeps its trained representation |
+
+**Freezing.** Weights are frozen *after* the checkpoint load: the optimizer's parameter groups must match the
+file before gradients are switched off, otherwise a full-network state dict cannot be resumed into a narrow
+fine-tune. The forward pass is unchanged and backprop still traverses the frozen layers to reach the trainable
+ones, but no `.grad` accumulates on them and Adam skips parameters whose grad is `None`. Verified per tensor:
+after six iterations only `layers.3.*` differed from the source file, every other tensor bit-identical.
+`trainable_layers` accepts hidden indices `0 .. num_layers-1` and the literal `final` for the output head; an
+invalid index raises before the model is built.
+
+**Limits.** Re-weighting redistributes error; it does not create a solution. If the wall boundary set is
+unsatisfiable as posed (no-slip competing with the inlet ramp on the same faces), `raw_walls` stays near 0.264
+while `raw_ic` and `raw_phy` rise — that pattern is the diagnosis. Judge a fine-tune by evaluating the field
+(compare channel ranges and the response to opening states against the source checkpoint), not by the loss
+curve.
+
+**Files.** Both stages write to one output directory: `loss_history.csv` is continuous (the `lr` column marks
+the stage boundary), checkpoints keep climbing (`model_checkpoint_30000.pth`), and stage 2 logs to
+`launch_finetune.log` — `PythonLogger.file_logging` deletes the file it is handed, so `launch.log` holds
+stage 1 only. Point `from_checkpoint` at a numbered checkpoint, never at a live run's `model_latest.pth`,
+which is rewritten every `snapshot_every` iterations.
 
 ### Resuming Training & Loading Checkpoints
 
