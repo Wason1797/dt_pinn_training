@@ -39,6 +39,10 @@ pinn_training/
 │   └── inference_openings.py       # Openings query: 9 probes + 6 window fluxes + 2 door fluxes
 ├── rendering/                      # Headless visualization & video rendering
 │   └── paraview_animate.py         # ParaView / pvpython batch animation renderer
+├── scripts/                        # Read-only review tools (section 1.10)
+│   ├── loss_trend.py               # Bucket loss_history.csv (one or more runs) and compare windows
+│   ├── eval_checkpoint.py          # Field check: channel ranges, input response, per-face speed
+│   └── verify_freeze.py            # Fine-tune audit: only the trained layers may differ from the source
 ├── outputs/                        # Checkpoints (.pth), snapshots (.vtu), and collections (.pvd)
 ├── config.yaml                     # Model architecture and scheduler config
 ├── config_multi_window_tanh.yaml   # Live config for the tunable-architecture trainer
@@ -431,6 +435,94 @@ the stage boundary), checkpoints keep climbing (`model_checkpoint_30000.pth`), a
 `launch_finetune.log` — `PythonLogger.file_logging` deletes the file it is handed, so `launch.log` holds
 stage 1 only. Point `from_checkpoint` at a numbered checkpoint, never at a live run's `model_latest.pth`,
 which is rewritten every `snapshot_every` iterations.
+
+#### 1.10 Reviewing a run (`scripts/`)
+
+Three read-only tools answer the three questions a run raises: *is it still learning?*, *is the field
+real?*, and *did the fine-tune touch what it was allowed to touch?* None of them write into a run
+directory, so they can be pointed at a live run.
+
+| Script | Question | Command |
+| --- | --- | --- |
+| `loss_trend.py` | Is the loss still descending, and which term carries it? | `python scripts/loss_trend.py RUN... --since 24000 --compare 22000:24000` |
+| `eval_checkpoint.py` | Does the field vary, respond to openings, and stay in range? | `python scripts/eval_checkpoint.py CHECKPOINT.pth [--resolution 16] [--json]` |
+| `verify_freeze.py` | Did a fine-tune move only the layers it was allowed to? | `python scripts/verify_freeze.py SOURCE.pth FINE_TUNED.pth --allowed layers.3.` |
+
+**Loss trend.** Buckets the raw (unweighted) terms of `loss_history.csv`, so the numbers stay comparable
+across runs and across `loss_weights`, and prints the lr so a stage boundary is visible in the same table.
+`--compare LO:HI` prints the reference window against the selected one.
+
+```bash
+python scripts/loss_trend.py \
+  outputs/2026-11-29/parametric_openings_tanh_L6_W512 \
+  outputs/2026-11-30/parametric_openings_tanh_L6_W512 \
+  --window 1000 --since 24000 --compare 22000:24000
+```
+
+```text
+                              sum      phy       ic    walls  windows    doors
+   reference 22000-23999   0.4998   0.0474   0.0419   0.2642   0.1217   0.0238   <- plateau of the first run
+     subject 24000-24590   0.4350   0.0429   0.0295   0.1849   0.1476   0.0296   <- walls fine-tune, lr 2e-4
+                  change  -0.0648  -0.0046  -0.0124  -0.0793  +0.0258  +0.0058
+```
+
+A resume writes its own directory and therefore its own CSV starting at the checkpoint's iteration, while
+the run it came from may have logged past that point. Pass the runs oldest-first: each later file takes
+over from its first iteration, and the superseded rows are reported. Reading the table: a bucket mean that
+stops moving is a plateau, not progress — the first run held 0.26 on `walls` from iteration 2 000 to
+24 000. The first ~40 iterations of a fine-tune carry a transient (the re-weighted gradient arriving with
+the restored Adam state), so compare settled buckets, not the boundary.
+
+**Field check.** Evaluates two scenarios that must differ — every window shut versus three open — on a grid
+inside the checkpoint's own `bounds`, and prints per-channel min/p50/max/sd, the mean absolute change
+between the scenarios, and mean speed on each room face versus the interior.
+
+```bash
+python scripts/eval_checkpoint.py outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth
+```
+
+```text
+  stuffy (windows shut)     co2_ppm 1712 .. 3107    temperature_c 19.3 .. 23.0
+  flushed (3 windows open)  co2_ppm  504 .. 2573    temperature_c 16.2 .. 23.0
+  input response            co2_ppm mean |delta| 842   temperature_c 0.65   v 0.135
+
+  mean |v| by region (m/s)      shut     open
+    x-min                       0.083    0.085      x-max 0.059  0.056
+    y-min                       0.131    0.132      y-max 0.063  0.265   <- windows and doors
+    z-min                       0.292    0.456      z-max 0.066  0.142   <- floor is faster than the room
+    interior                    0.193    0.337
+```
+
+Reading it: a mean response of zero means the model ignores its inputs (the failure mode of the 2026-11-28
+run); ranges outside `input_ranges` mean extrapolation; and a face that is *faster* than the interior is the
+no-slip condition failing in physical units. At iteration 24 000 the floor face carried 0.29–0.46 m/s against
+an interior of 0.19–0.34 — that is the same 0.264 the wall residual reports, which is why a walls fine-tune
+is aimed at it. `--json` prints the same numbers for scripting.
+
+**Fine-tune audit.** Compares a fine-tuned checkpoint with the one it was resumed from, tensor by tensor, and
+prints `PASS`/`FAIL` lines per check.
+
+```bash
+python scripts/verify_freeze.py \
+  outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth \
+  outputs/YYYY-MM-DD/<stage-2 run>/model_final.pth --allowed layers.3.
+```
+
+```text
+PASS both checkpoints hold the same tensors (14 vs 14)
+PASS the fine-tune ran forward (iteration 24000 -> 24002)
+PASS frozen tensors are bit-identical (12 tensors unchanged, largest frozen delta 0.0e+00)
+PASS the named layers did move (2 tensors changed: layers.3.linear.weight 1.248e-03; ...)
+```
+
+A freeze that silently does nothing and a resume that quietly re-initialised a layer both look like a good
+learning rate in the loss log; here they are a `FAIL` naming the tensor that moved. `--allowed` takes the
+prefixes that were meant to train: `layers.3.` for `mode: layers`, and every layer for `mode: walls`, where
+nothing is frozen —
+
+```bash
+--allowed layers.0.,layers.1.,layers.2.,layers.3.,layers.4.,layers.5.,final_layer.
+```
 
 ### Resuming Training & Loading Checkpoints
 
