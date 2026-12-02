@@ -3,73 +3,70 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Digital twin PINN — training process</title>
+<title>Digital twin PINN: how the model is trained</title>
 <style>
 :root{
-  --ink:#16202b; --muted:#5b6b7b; --line:#dfe5ec; --bg:#ffffff; --panel:#f6f8fb;
-  --accent:#0f766e; --accent-soft:#e6f4f1; --warn:#b45309; --warn-soft:#fdf4e7;
+  --ink:#16202b; --muted:#55636f; --line:#dde4eb; --bg:#fff; --panel:#f5f8fa;
+  --accent:#0f6b62; --accent-soft:#e7f3f1; --warn:#9a4b07; --warn-soft:#fdf4e9;
   --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
 }
 *{box-sizing:border-box}
 html{scroll-behavior:smooth}
 body{margin:0;background:var(--bg);color:var(--ink);
-  font:16px/1.62 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif;
-  -webkit-font-smoothing:antialiased}
-.wrap{max-width:1180px;margin:0 auto;padding:0 28px;display:grid;
-  grid-template-columns:230px minmax(0,1fr);gap:44px}
-nav{position:sticky;top:0;align-self:start;padding:28px 0;font-size:13.5px}
-nav .brand{font-weight:700;letter-spacing:.02em;margin-bottom:14px;font-size:14px}
-nav a{display:block;color:var(--muted);text-decoration:none;padding:4px 0 4px 10px;
+  font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:0 26px;display:grid;
+  grid-template-columns:236px minmax(0,1fr);gap:40px}
+nav{position:sticky;top:0;align-self:start;padding:26px 0;font-size:13px}
+nav .brand{font-weight:700;margin-bottom:12px;font-size:13.5px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0 3px 10px;
   border-left:2px solid transparent}
 nav a:hover{color:var(--accent);border-left-color:var(--accent)}
-main{padding:34px 0 90px;min-width:0}
-h1{font-size:30px;line-height:1.2;margin:0 0 6px;letter-spacing:-.015em}
-.sub{color:var(--muted);font-size:15px;margin:0 0 26px}
-h2{font-size:21px;margin:44px 0 10px;padding-top:6px;border-top:1px solid var(--line);
-  letter-spacing:-.01em}
-h3{font-size:16px;margin:26px 0 6px}
-p{margin:10px 0}
-ul,ol{margin:10px 0;padding-left:22px}
-li{margin:4px 0}
-code{font-family:var(--mono);font-size:.88em;background:var(--panel);
+main{padding:30px 0 90px;min-width:0}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:40px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:24px 0 6px}
+p{margin:9px 0}
+ul,ol{margin:9px 0;padding-left:22px}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);
   border:1px solid var(--line);border-radius:4px;padding:1px 4px}
 pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;
-  padding:12px 14px;overflow-x:auto;font-size:13px;line-height:1.5}
+  padding:12px 14px;overflow-x:auto;font-size:12.5px;line-height:1.5}
 pre code{background:none;border:0;padding:0}
-table{border-collapse:collapse;width:100%;margin:14px 0;font-size:14px}
-th,td{text-align:left;vertical-align:top;padding:7px 10px;border-bottom:1px solid var(--line)}
-th{font-weight:600;color:var(--muted);font-size:12.5px;text-transform:uppercase;
-  letter-spacing:.05em}
-td code{white-space:nowrap}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+caption{caption-side:top;text-align:left;color:var(--muted);font-size:12.5px;padding:0 0 6px}
+td.tight code{white-space:nowrap}
 .eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;
-  padding:14px 18px;margin:14px 0;font-family:"Iowan Old Style",Georgia,serif;
-  font-size:16.5px;line-height:2.1;overflow-x:auto}
-.eq .tag{display:block;font-family:var(--mono);font-size:11.5px;color:var(--muted);
+  padding:13px 16px;margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;
+  font-size:16px;line-height:2.05;overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
   letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
-.frac{display:inline-flex;flex-direction:column;vertical-align:.1em;text-align:center;
-  margin:0 .18em;font-size:.94em}
-.frac .num{padding:0 .32em;border-bottom:1px solid var(--ink)}
-.frac .den{padding:0 .32em}
+.frac{display:inline-flex;flex-direction:column;vertical-align:.12em;text-align:center;
+  margin:0 .16em;font-size:.94em}
+.frac .num{padding:0 .3em;border-bottom:1px solid var(--ink)}
+.frac .den{padding:0 .3em}
 .note{border-left:3px solid var(--accent);background:var(--accent-soft);
-  padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0;font-size:14.5px}
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
 .warn{border-left:3px solid var(--warn);background:var(--warn-soft);
-  padding:10px 14px;border-radius:0 6px 6px 0;margin:14px 0;font-size:14.5px}
-.fn{border:1px solid var(--line);border-radius:8px;padding:12px 15px;margin:12px 0;
-  background:#fff}
-.fn h4{margin:0;font-family:var(--mono);font-size:13.5px;font-weight:600;
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.fn{border:1px solid var(--line);border-radius:8px;padding:11px 14px;margin:10px 0}
+.fn h4{margin:0;font-family:var(--mono);font-size:13px;font-weight:600;
   color:var(--accent);word-break:break-word}
-.fn dl{display:grid;grid-template-columns:78px minmax(0,1fr);gap:2px 12px;
-  margin:8px 0 0;font-size:14px}
-.fn dt{color:var(--muted);font-size:12px;text-transform:uppercase;letter-spacing:.04em;
+.fn dl{display:grid;grid-template-columns:74px minmax(0,1fr);gap:2px 12px;
+  margin:7px 0 0;font-size:13.8px}
+.fn dt{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em;
   padding-top:3px}
 .fn dd{margin:0}
-.pipe{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:16px 0;font-size:13px}
+.pipe{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:14px 0;font-size:12.8px}
 .pipe span{background:var(--panel);border:1px solid var(--line);border-radius:999px;
-  padding:5px 12px}
+  padding:4px 11px}
 .pipe b{color:var(--muted);font-weight:400}
 @media (max-width:900px){
   .wrap{grid-template-columns:1fr;gap:0}
-  nav{position:static;border-bottom:1px solid var(--line);padding:16px 0}
+  nav{position:static;border-bottom:1px solid var(--line);padding:14px 0}
   nav a{display:inline-block;border-left:0;padding:2px 10px 2px 0}
 }
 @media print{nav{display:none}.wrap{grid-template-columns:1fr}}
@@ -79,277 +76,478 @@ td code{white-space:nowrap}
 <div class="wrap">
 <nav>
 <div class="brand">Training process</div>
-<a href="#overview">1. What is trained</a>
-<a href="#contract">2. Inputs, outputs, units</a>
-<a href="#equations">3. Governing equations</a>
+<a href="#terms">Terms</a>
+<a href="#overview">1. What the trainer trains</a>
+<a href="#contract">2. Inputs and outputs</a>
+<a href="#equations">3. Equations</a>
 <a href="#boundaries">4. Boundary and initial conditions</a>
-<a href="#loss">5. The loss function</a>
-<a href="#iteration">6. One training iteration</a>
+<a href="#loss">5. Loss terms</a>
+<a href="#iteration">6. One iteration</a>
 <a href="#functions">7. Function reference</a>
-<a href="#checkpoint">8. The checkpoint contract</a>
-<a href="#judging">9. Judging a run</a>
-<a href="#limits">10. Known limits</a>
+<a href="#checkpoint">8. Checkpoint contents</a>
+<a href="#judging">9. How to check a run</a>
+<a href="#limits">10. Limits</a>
 </nav>
 <main>
 
-<h1>Digital twin PINN — how the model is trained</h1>
-<p class="sub">A physics-informed neural network for one room: 39 measured inputs to 7 physical fields,
-trained against the Navier–Stokes equations, CO<sub>2</sub> dispersion, energy and moisture, then served by
-the digital-twin API.</p>
+<h1>How the digital twin model is trained</h1>
+<p class="sub">A physics-informed neural network for one room. The network reads 39 measured values and
+predicts 7 physical fields. The trainer fits the network to the equations of the air flow, the CO2
+transport, the heat transport and the moisture transport.</p>
 
-<h2 id="overview">1. What is trained</h2>
-<p>One fully-connected network is fitted to a single room. It is asked to answer, at any point and any time,
-what the air is doing there — using the sensor network's nine probes and six window plus two door fluxes as
-the only inputs:</p>
+<div class="note"><b>Style.</b> This document uses ASD-STE100 Simplified Technical English. The sentences are
+short. The text uses the active voice. One term has one meaning. Complex content is in a list or a
+table.</div>
+
+<h2 id="terms">Terms</h2>
+<table>
+<thead><tr><th>Term</th><th>Meaning in this document</th></tr></thead>
+<tbody>
+<tr><td><b>network</b></td><td>The multilayer perceptron that predicts the field. The network has 39 inputs and 7 outputs.</td></tr>
+<tr><td><b>trainer</b></td><td>The program <code>training/train_parametric_openings.py</code>. This program changes the weights of the network.</td></tr>
+<tr><td><b>checkpoint</b></td><td>One <code>.pth</code> file. The file contains the weights, the state of the optimiser and the metadata.</td></tr>
+<tr><td><b>residual</b></td><td>The value that an equation must set to zero. A large residual shows that the prediction does not obey the equation.</td></tr>
+<tr><td><b>loss term</b></td><td>The mean square of a residual. The trainer adds the loss terms to make one number.</td></tr>
+<tr><td><b>probe</b></td><td>One of the nine sensor points in the room. One probe is at the centre. Six probes are at the windows. Two probes are at the doors.</td></tr>
+<tr><td><b>opening</b></td><td>One window or one door.</td></tr>
+<tr><td><b>batch</b></td><td>The set of points that the trainer samples in one iteration.</td></tr>
+<tr><td><b>reading</b></td><td>One measured value from one probe.</td></tr>
+<tr><td><b>field</b></td><td>One physical quantity at all points of the room. The network predicts seven fields.</td></tr>
+</tbody></table>
+
+
+<h2 id="overview">1. What the trainer trains</h2>
+<p>The trainer fits one network to one room. The network answers this question: what does the air do at
+this point and at this time? The inputs are the readings of the sensor network and the flow through the
+openings.</p>
 
 <div class="eq"><span class="tag">the mapping</span>
-(<i>x</i>, <i>y</i>, <i>z</i>, <i>t</i>, 35 measured columns)
-&nbsp;⟶&nbsp;
+(<i>x</i>, <i>y</i>, <i>z</i>, <i>t</i>, and the measured columns of the six windows,
+the two doors and the centre probe, each named in Table&nbsp;1)
+&nbsp;&rarr;&nbsp;
 (<i>u</i>, <i>v</i>, <i>w</i>, <i>p</i>, CO<sub>2</sub>, <i>T</i>, <i>W</i>)
 </div>
 
-<p>39 inputs, 7 outputs. The served checkpoints are <b>6 hidden layers × 512 units, tanh</b>, no skip
-connections, no weight normalisation — 1 337 351 parameters, 16.1 MB per file once the Adam state is
-included. The training loop never optimises a loss on labelled field data: there is no ground truth for
-the interior. It minimises the residual of the governing equations at sampled points, plus the boundary
-and initial conditions the sensors actually measure.</p>
+<p>The 39 inputs have four groups. Section 2 lists all 39 names:</p>
+<ul>
+<li>4 columns for the position and the time: <code>x</code>, <code>y</code>, <code>z</code>, <code>t</code>.</li>
+<li>24 columns for the six windows. Each window has four columns: <code>velocity</code>, <code>co2</code>,
+<code>temperature</code> and <code>humidity</code>.</li>
+<li>8 columns for the two doors. Each door has four columns: <code>velocity</code>, <code>co2</code>,
+<code>temperature</code> and <code>humidity</code>.</li>
+<li>3 columns for the centre probe: <code>probe_0_co2</code>, <code>probe_0_temperature</code> and
+<code>probe_0_humidity</code>.</li>
+</ul>
+
+<p>The served checkpoints have six hidden layers. Each layer has 512 units and a hyperbolic tangent
+activation. The network has no skip connections and no weight normalisation. The checkpoint contains
+1 337 351 weights. One checkpoint file has a size of 16.1 MB, because the file also contains the state of
+the Adam optimiser.</p>
+
+<p>The trainer does not use labelled data for the field. No ground truth exists for the interior of the
+room. The trainer minimises the residual of the equations at sampled points. The trainer also obeys the
+boundary conditions and the initial conditions that the probes measure.</p>
 
 <div class="pipe">
-<span>39 inputs</span><b>→</b>
-<span>scale to [-1,1]</span><b>→</b>
-<span>MLP 6×512</span><b>→</b>
-<span>∂/∂x, ∇²</span><b>→</b>
-<span>5 equations</span><b>→</b>
-<span>8-term loss</span><b>→</b>
+<span>39 inputs</span><b>&rarr;</b>
+<span>scale to &minus;1 to 1</span><b>&rarr;</b>
+<span>network 6 &times; 512</span><b>&rarr;</b>
+<span>derivatives</span><b>&rarr;</b>
+<span>5 equations</span><b>&rarr;</b>
+<span>8 loss terms</span><b>&rarr;</b>
 <span>Adam step</span>
 </div>
 
-<p>The horizon is <code>t_max = 300 s</code>: the room's stations report every 60–67 s, so five minutes is
-about five samples ahead. Beyond that the network is extrapolating and the twin says so rather than
-answering.</p>
+<p>The horizon is 300 s. The stations of the room send one sample each 60 to 67 s. A horizon of 300 s is
+approximately five samples. Behind 300 s the network extrapolates. The digital twin refuses such a
+request or shows a warning.</p>
 
-<div class="note">Every quantity the network sees is <i>measured</i>, not assumed. A window's speed is
-sampled with a hard zero when closed; the CO<sub>2</sub> entering through it is that window's own probe
-reading; the ventilation rate is computed from the sampled window areas and speeds, not configured.</div>
+<div class="note">The network reads measured values only. The trainer sets the speed of a closed window to
+exactly 0 m/s. The CO2 that enters through a window is the reading of the probe of that window. The
+trainer calculates the air-change rate from the window areas, the sampled window speeds and the volume of
+the room. The trainer does not take the air-change rate from the configuration.</div>
 
 
-<h2 id="contract">2. Inputs, outputs, units</h2>
-<p>The column order lives in <code>training/openings_inputs.py::build_input_layout</code> and is copied into
-every checkpoint as <code>input_layout</code>. Nothing downstream uses a numeric index.</p>
+<h2 id="contract">2. Inputs and outputs</h2>
+<p>The function <code>build_input_layout</code> in <code>training/openings_inputs.py</code> defines the
+column order. The trainer copies this order into each checkpoint as <code>input_layout</code>. No program
+uses a numeric index for a column.</p>
 
-<table>
-<thead><tr><th>Group</th><th>Columns</th><th>Range</th><th>Note</th></tr></thead>
-<tbody>
-<tr><td>Geometry, time</td><td><code>x, y, z, t</code></td><td>room, 0–300 s</td>
-<td>scaled per feature</td></tr>
-<tr><td>Window through-flow</td><td><code>window_1..6_velocity</code></td><td>0–5 m/s</td>
-<td>0 means closed; air flows −Y into the room</td></tr>
-<tr><td>Window probes</td><td><code>window_1..6_{co2,temperature,humidity}</code></td>
-<td>388–3759 ppm, 15.9–30.6 °C, 15.4–63.9 %RH</td>
-<td>inlet condition <i>and</i> initial value — one column each</td></tr>
-<tr><td>Door through-flow</td><td><code>door_1..2_velocity</code></td><td>0–5 m/s</td>
-<td>always outlets, along −Y</td></tr>
-<tr><td>Door probes</td><td><code>door_1..2_{co2,temperature,humidity}</code></td><td>as above</td>
-<td>no concentration is imposed at an outlet</td></tr>
-<tr><td>Centre probe</td><td><code>probe_0_{co2,temperature,humidity}</code></td><td>as above</td>
-<td>the one probe that belongs to no opening</td></tr>
-</tbody></table>
-
-<p>Ranges are not guesses: they are the min/max of the room's own 549 339 stored samples over 456 days
-(<code>config_openings.yaml</code>).</p>
+<h3>2.1 The 39 input columns</h3>
+<p>Table 1 gives the name, the valid range and the meaning of each column. The ranges are not estimates.
+The trainer takes the coordinate ranges from the STL geometry of the room. The trainer takes the ranges of
+the probes from the record of the room: 549 339 samples over 456 days.</p>
 
 <table>
-<thead><tr><th>Output</th><th>Symbol</th><th>Unit</th><th>Comment</th></tr></thead>
+<caption>Table 1. The 39 input columns of the network, with the valid range of each column.</caption>
+<thead><tr><th>Column</th><th>Valid range</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td><code>u, v, w</code></td><td>u</td><td>m/s</td><td>Cartesian velocity</td></tr>
-<tr><td><code>p</code></td><td><i>p</i></td><td>Pa</td><td>relative pressure; the one field no sensor measures</td></tr>
-<tr><td><code>co2_ppm</code></td><td><i>c</i></td><td>ppm</td><td>the SCD41's unit, and the database's</td></tr>
-<tr><td><code>temperature_c</code></td><td><i>T</i></td><td>°C</td><td>drives the buoyancy term</td></tr>
-<tr><td><code>humidity_ratio</code></td><td><i>W</i></td><td>kg/kg</td><td>carried as a ratio, shown as %RH after conversion</td></tr>
+<tr><td class="tight"><code>x</code></td><td>0.0576 to 15.5294 m</td><td>Position along X, in metres. The value 0.0576 is the inner face of the west wall. The value 15.5294 is the inner face of the east wall.</td></tr>
+<tr><td class="tight"><code>y</code></td><td>&minus;0.0129 to 9.1552 m</td><td>Position along Y, in metres. The doors are at low Y and the windows at high Y. Positive air speed at a window points to high Y, so the air enters the room along &minus;Y.</td></tr>
+<tr><td class="tight"><code>z</code></td><td>&minus;0.0047 to 3.1311 m</td><td>Height above the floor, in metres. The lowest point of the exported geometry is &minus;0.0047 m and
+the ceiling is at 3.1311 m.</td></tr>
+<tr><td class="tight"><code>t</code></td><td>0 to 300 s</td><td>Time from the start of the prediction, in seconds. The horizon is 300 s because the stations send one sample each 60 to 67 s.</td></tr>
+<tr><td class="tight"><code>window_1_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 1. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_1_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 1 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_1_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 1 measures.</td></tr>
+<tr><td class="tight"><code>window_1_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 1 measures.</td></tr>
+<tr><td class="tight"><code>window_2_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 2. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_2_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 2 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_2_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 2 measures.</td></tr>
+<tr><td class="tight"><code>window_2_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 2 measures.</td></tr>
+<tr><td class="tight"><code>window_3_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 3. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_3_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 3 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_3_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 3 measures.</td></tr>
+<tr><td class="tight"><code>window_3_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 3 measures.</td></tr>
+<tr><td class="tight"><code>window_4_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 4. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_4_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 4 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_4_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 4 measures.</td></tr>
+<tr><td class="tight"><code>window_4_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 4 measures.</td></tr>
+<tr><td class="tight"><code>window_5_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 5. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_5_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 5 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_5_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 5 measures.</td></tr>
+<tr><td class="tight"><code>window_5_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 5 measures.</td></tr>
+<tr><td class="tight"><code>window_6_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that enters the room through window 6. The value 0 means the window is closed.</td></tr>
+<tr><td class="tight"><code>window_6_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of window 6 measures. This value is also the inlet condition of the window.</td></tr>
+<tr><td class="tight"><code>window_6_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of window 6 measures.</td></tr>
+<tr><td class="tight"><code>window_6_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of window 6 measures.</td></tr>
+<tr><td class="tight"><code>door_1_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that leaves the room through door 1. A door is always an outlet.</td></tr>
+<tr><td class="tight"><code>door_1_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of door 1 measures. The trainer does not set a value at an outlet.</td></tr>
+<tr><td class="tight"><code>door_1_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of door 1 measures.</td></tr>
+<tr><td class="tight"><code>door_1_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of door 1 measures.</td></tr>
+<tr><td class="tight"><code>door_2_velocity</code></td><td>0 to 5 m/s</td><td>Speed of the air that leaves the room through door 2. A door is always an outlet.</td></tr>
+<tr><td class="tight"><code>door_2_co2</code></td><td>388 to 3759 ppm</td><td>CO2 that the probe of door 2 measures. The trainer does not set a value at an outlet.</td></tr>
+<tr><td class="tight"><code>door_2_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature that the probe of door 2 measures.</td></tr>
+<tr><td class="tight"><code>door_2_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity that the probe of door 2 measures.</td></tr>
+<tr><td class="tight"><code>probe_0_co2</code></td><td>388 to 3759 ppm</td><td>CO2 at the centre probe. This probe belongs to no opening.</td></tr>
+<tr><td class="tight"><code>probe_0_temperature</code></td><td>15.9 to 30.6 &deg;C</td><td>Air temperature at the centre probe.</td></tr>
+<tr><td class="tight"><code>probe_0_humidity</code></td><td>15.4 to 63.9 % RH</td><td>Relative humidity at the centre probe.</td></tr>
 </tbody></table>
 
-<h3>Two scalings, both recorded in the checkpoint</h3>
-<p><b>Inputs</b> are mapped to roughly [-1, 1] column by column:</p>
-<div class="eq"><span class="tag">input scaling</span>
-<i>x̃</i> = <i>x</i>·<i>s</i> + <i>o</i>, &nbsp;&nbsp;
-<i>s</i> = <span class="frac"><span class="num">2</span><span class="den">high − low</span></span>, &nbsp;&nbsp;
-<i>o</i> = −<span class="frac"><span class="num">high + low</span><span class="den">high − low</span></span>
-</div>
-<p>Without it the first run collapsed to a constant field: raw metres, seconds, ppm and percent as separate
-inputs made every tanh layer saturate at initialisation, the physics residual sat identically at zero and no
-gradient survived. The transform is a constant, so the autograd derivatives used below are still the
-physical ones.</p>
+<p>Table 1 has 39 rows: 4 coordinate columns, 24 window columns, 8 door columns and 3 centre-probe
+columns. The room is 15.47 m wide, 9.17 m deep and 3.14 m high. These values come from the limits of the
+STL geometry.</p>
 
-<div class="eq"><span class="tag">output scaling (humidity only)</span>
-Ŵ = <i>W</i> / <code>humidity_output_scale</code> &nbsp;&nbsp;(0.01 kg/kg)
-</div>
-<p>7 g/kg sits three orders below what an untrained tanh MLP emits, so the raw channel starts ~250 σ away
-from its target and its initial-condition term alone reaches 10⁴ and swamps every other term. The network
-trains Ŵ; <code>forward()</code> multiplies it back before any residual is computed.</p>
+<h3>2.2 What a range means</h3>
+<p>A range is the interval in which the trainer sampled the value. The network learns the relation between
+the inputs and the field inside this interval. A value outside the interval is an extrapolation. The
+network can give a wrong answer for such a value, and no residual shows the error.</p>
 
+<p>The twin uses the ranges in two places. First, it compares each request with the ranges of the
+checkpoint. Second, it shows a warning when a request is outside a range. The ranges are also in the
+checkpoint under the key <code>input_ranges</code>.</p>
 
-<h2 id="equations">3. Governing equations</h2>
-<p>Five equations, evaluated at randomly drawn interior points. They are written in advective form (not
-conservative <i>div</i>(<b>u</b><i>c</i>)), and continuity is enforced as its own residual — so a compressible
-prediction is penalised there rather than hidden inside the concentration equation. There is no source term:
-nothing generates CO<sub>2</sub> or moisture, so the scalars transport and diffuse from what the probes
-measured at <i>t</i> = 0.</p>
+<h3>2.3 The 7 output columns</h3>
+<table>
+<caption>Table 2. The 7 output channels of the network.</caption>
+<thead><tr><th>Column</th><th>Symbol</th><th>Unit</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td class="tight"><code>u</code>, <code>v</code>, <code>w</code></td><td>u</td><td>m/s</td>
+<td>Air velocity along X, Y and Z.</td></tr>
+<tr><td class="tight"><code>p</code></td><td><i>p</i></td><td>Pa</td>
+<td>Relative pressure. This field is necessary for the momentum equation. No sensor measures it.</td></tr>
+<tr><td class="tight"><code>co2_ppm</code></td><td><i>c</i></td><td>ppm</td>
+<td>CO2 concentration. This unit is the unit of the SCD41 sensor and of the database.</td></tr>
+<tr><td class="tight"><code>temperature_c</code></td><td><i>T</i></td><td>&deg;C</td>
+<td>Air temperature. This field also drives the buoyancy term of the vertical momentum.</td></tr>
+<tr><td class="tight"><code>humidity_ratio</code></td><td><i>W</i></td><td>kg/kg</td>
+<td>Mass of water for each kilogram of dry air. The twin changes this value into relative humidity for
+the display.</td></tr>
+</tbody></table>
 
-<div class="eq"><span class="tag">1 · continuity</span>
-∂<i>u</i>/∂<i>x</i> + ∂<i>v</i>/∂<i>y</i> + ∂<i>w</i>/∂<i>z</i> = 0
-</div>
+<h3>2.4 Two scalings</h3>
+<p>The trainer scales the inputs. The trainer also scales one output. Both scalings are constants, and the
+checkpoint contains both scalings.</p>
 
-<div class="eq"><span class="tag">2 · momentum, x / y (incompressible Navier–Stokes)</span>
-∂<i>u</i>/∂<i>t</i> + <i>u</i> ∂<i>u</i>/∂<i>x</i> + <i>v</i> ∂<i>u</i>/∂<i>y</i> + <i>w</i> ∂<i>u</i>/∂<i>z</i>
-+ (1/ρ) ∂<i>p</i>/∂<i>x</i> − ν∇²<i>u</i> = 0<br>
-∂<i>v</i>/∂<i>t</i> + <i>u</i> ∂<i>v</i>/∂<i>x</i> + <i>v</i> ∂<i>v</i>/∂<i>y</i> + <i>w</i> ∂<i>v</i>/∂<i>z</i>
-+ (1/ρ) ∂<i>p</i>/∂<i>y</i> − ν∇²<i>v</i> = 0
-</div>
-
-<div class="eq"><span class="tag">3 · momentum, z — with Boussinesq buoyancy</span>
-∂<i>w</i>/∂<i>t</i> + <i>u</i> ∂<i>w</i>/∂<i>x</i> + <i>v</i> ∂<i>w</i>/∂<i>y</i> + <i>w</i> ∂<i>w</i>/∂<i>z</i>
-+ (1/ρ) ∂<i>p</i>/∂<i>z</i> − ν∇²<i>w</i> − β (<i>T</i> − <i>T</i><sub>amb</sub>) = 0
-</div>
-<p>Buoyancy acts on the vertical component only and is linearised about
-<i>T</i><sub>amb</sub> = 21 °C, with β = <i>g</i>/<i>T̄</i> = 9.81/294 ≈ 0.0334 m/s²/K — a 5 K anomaly
-lifts air at ~0.17 m/s². That is the only coupling from temperature back into the flow.</p>
-
-<div class="eq"><span class="tag">4 · CO₂ dispersion (advection–diffusion, ppm)</span>
-∂<i>c</i>/∂<i>t</i> + <i>u</i> ∂<i>c</i>/∂<i>x</i> + <i>v</i> ∂<i>c</i>/∂<i>y</i> + <i>w</i> ∂<i>c</i>/∂<i>z</i>
-− <i>D</i>∇²<i>c</i> = 0 &nbsp;&nbsp;&nbsp;⇢ residual divided by <i>c</i><sub>ref</sub> = 1000 ppm
+<div class="eq"><span class="tag">input scaling, one pair for each column</span>
+<i>x&#771;</i> = <i>x</i> &middot; <i>s</i> + <i>o</i>, &nbsp;&nbsp;
+<i>s</i> = <span class="frac"><span class="num">2</span><span class="den">high &minus; low</span></span>, &nbsp;&nbsp;
+<i>o</i> = &minus;<span class="frac"><span class="num">high + low</span><span class="den">high &minus; low</span></span>
 </div>
 
-<div class="eq"><span class="tag">5 · energy (temperature, °C)</span>
-∂<i>T</i>/∂<i>t</i> + <i>u</i> ∂<i>T</i>/∂<i>x</i> + <i>v</i> ∂<i>T</i>/∂<i>y</i> + <i>w</i> ∂<i>T</i>/∂<i>z</i>
-− α∇²<i>T</i> = 0 &nbsp;&nbsp;&nbsp;⇢ residual divided by <i>t</i><sub>ref</sub> = 5 K
+<p>Example for the column <code>x</code>. The range is 0.0576 m to 15.5294 m, so the width is 15.4718 m.
+The scale is <i>s</i> = 2 / 15.4718 = 0.12926 for each metre. The offset is <i>o</i> = &minus;1.00745. The value
+0.0576 m becomes &minus;1.000. The value 15.5294 m becomes +1.000. The value 7.7935 m, which is the centre
+of the room, becomes 0.000.</p>
+
+<p>The trainer needs this scaling. The raw inputs have very different sizes. The time is up to 300 s. The CO2 is up to 3759 ppm. The
+position is up to 15.5 m. In the first run without the scaling, each
+hyperbolic tangent layer saturated at initialisation. The network then gave one constant value for the
+whole room. The physics residual stayed at zero for all iterations, and no gradient remained.</p>
+
+<p>The scaling is a constant factor. Therefore the derivatives that the equations use are still the
+physical derivatives.</p>
+
+<div class="eq"><span class="tag">output scaling, humidity only</span>
+<i>W&#770;</i> = <i>W</i> / 0.01
 </div>
 
-<div class="eq"><span class="tag">6 · moisture (humidity ratio, kg/kg)</span>
-∂<i>W</i>/∂<i>t</i> + <b>u</b>·∇<i>W</i> − <i>D</i><sub>h</sub>∇²<i>W</i>
-= <span class="frac"><span class="num">ṁ<sub>gen</sub></span><span class="den">ρ<i>V</i></span></span>
-+ <span class="frac"><span class="num"><i>Q</i></span><span class="den"><i>V</i></span></span> (<i>W</i><sub>out</sub> − <i>W</i>)
-− <span class="frac"><span class="num">ṁ<sub>cond</sub></span><span class="den">ρ<i>V</i></span></span>
+<p>Example. A humidity ratio of 0.007 kg/kg becomes 0.700. The trainer needs this scaling because the
+ratio is approximately three orders of magnitude smaller than the values that an untrained network
+produces. Without the scaling, the initial-condition loss term has a value of approximately 10 000. That
+term then controls the training and hides all other terms.</p>
+
+<p>The function <code>forward</code> multiplies the humidity channel by 0.01 before it calculates a
+residual. The key <code>humidity_output_scale</code> in the checkpoint contains this factor. The twin uses
+the same factor.</p>
+
+
+<h2 id="equations">3. Equations</h2>
+<p>The trainer calculates five equations at each interior point. Each equation gives one residual. The
+trainer makes the residual small. The equations below use the advective form. The trainer does not use the
+conservative form of the CO2 equation.</p>
+
+<p>The trainer calculates continuity as a separate residual. For this reason, a prediction that does not
+conserve mass gets a penalty in the continuity term. The trainer does not hide this error in the CO2
+equation.</p>
+
+<table>
+<thead><tr><th>Symbol</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td><i>u</i>, <i>v</i>, <i>w</i></td><td>predicted</td><td>Air velocity along X, Y and Z, in m/s.</td></tr>
+<tr><td><i>p</i></td><td>predicted</td><td>Relative pressure, in Pa.</td></tr>
+<tr><td><i>c</i></td><td>predicted</td><td>CO2 concentration, in ppm.</td></tr>
+<tr><td><i>T</i></td><td>predicted</td><td>Air temperature, in &deg;C.</td></tr>
+<tr><td><i>W</i></td><td>predicted</td><td>Humidity ratio, in kg of water for each kg of dry air.</td></tr>
+<tr><td>&rho;</td><td>1.0 kg/m&sup3;</td><td>Air density. The trainer holds this value constant.</td></tr>
+<tr><td>&nu;</td><td>0.01 m&sup2;/s</td><td>Kinematic viscosity. This is an effective value, not the molecular value.</td></tr>
+<tr><td><i>D</i></td><td>0.005 m&sup2;/s</td><td>Diffusivity of CO2. Effective value.</td></tr>
+<tr><td>&alpha;</td><td>0.005 m&sup2;/s</td><td>Thermal diffusivity. Effective value.</td></tr>
+<tr><td><i>D</i><sub>h</sub></td><td>0.005 m&sup2;/s</td><td>Diffusivity of water vapour. Effective value.</td></tr>
+<tr><td>&beta;</td><td>0.0334 m/s&sup2;/K</td><td>Buoyancy coefficient. &beta; = <i>g</i> / <i>T&#772;</i> = 9.81 / 294.</td></tr>
+</tbody></table>
+
+<div class="eq"><span class="tag">1 &middot; continuity</span>
+&part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i> = 0
 </div>
-<p>The three references (<code>c_ref</code>, <code>t_ref_scale</code>, <code>humidity_ref</code>) do not
-change the physics — they put the three scalar residuals on the same scale as the velocity ones, so one
-weight is meaningful and none of them vanishes. With no occupants there is no generation and no
-condensation: <code>moisture_generation_kg_s = condensation_kg_s = 0</code>, and the balance is pure
-transport plus ventilation.</p>
+<p>The divergence of the velocity must be zero. Air cannot appear in the room and cannot disappear.</p>
 
-<h3>Derived quantities the residuals need</h3>
+<div class="eq"><span class="tag">2 &middot; momentum along X and Y</span>
+&part;<i>u</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>u</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>u</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>u</i>/&part;<i>z</i>
++ (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>x</i> &minus; &nu;&nabla;&sup2;<i>u</i> = 0<br>
+&part;<i>v</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>v</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>v</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>v</i>/&part;<i>z</i>
++ (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>y</i> &minus; &nu;&nabla;&sup2;<i>v</i> = 0
+</div>
+<p>The four terms are the acceleration in time, the transport by the flow, the pressure gradient and the
+friction. The friction term is the Laplacian of the velocity.</p>
 
-<div class="eq"><span class="tag">ventilation, per point</span>
-<i>Q</i>/<i>V</i> = <span class="frac"><span class="num">Σ<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub></span><span class="den"><i>V</i><sub>room</sub></span></span>
+<div class="eq"><span class="tag">3 &middot; momentum along Z, with buoyancy</span>
+&part;<i>w</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>w</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>w</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>w</i>/&part;<i>z</i>
++ (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>z</i> &minus; &nu;&nabla;&sup2;<i>w</i>
+&minus; &beta;&nbsp;(<i>T</i> &minus; <i>T</i><sub>amb</sub>) = 0
+</div>
+<p>Buoyancy acts on the vertical component only. The term is linear about the ambient temperature
+<i>T</i><sub>amb</sub> = 21 &deg;C. A temperature anomaly of 5 K lifts the air with an acceleration of
+approximately 0.17 m/s&sup2;. This term is the only effect of the temperature on the flow.</p>
+
+<div class="eq"><span class="tag">4 &middot; CO2 transport</span>
+&part;<i>c</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>c</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>c</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>c</i>/&part;<i>z</i>
+&minus; <i>D</i>&nabla;&sup2;<i>c</i> = 0
+&nbsp;&nbsp;&nbsp;&rarr; the residual is divided by <i>c</i><sub>ref</sub> = 1000 ppm
+</div>
+<p>The CO2 moves with the air and spreads by diffusion. The equation has no source term. No person adds CO2
+in this model. Therefore the CO2 field only moves and spreads from the values that the probes measured at
+time zero.</p>
+
+<div class="eq"><span class="tag">5 &middot; energy</span>
+&part;<i>T</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>T</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>T</i>/&part;<i>z</i>
+&minus; &alpha;&nabla;&sup2;<i>T</i> = 0
+&nbsp;&nbsp;&nbsp;&rarr; the residual is divided by <i>t</i><sub>ref</sub> = 5 K
+</div>
+<p>The heat moves with the air and spreads by conduction and by turbulence. The equation has no heat
+source. There is no radiator and no person that adds heat.</p>
+
+<div class="eq"><span class="tag">6 &middot; moisture</span>
+&part;<i>W</i>/&part;<i>t</i> + <b>u</b>&middot;&nabla;<i>W</i> &minus; <i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i>
+= <span class="frac"><span class="num">&#775;m<sub>gen</sub></span><span class="den">&rho;<i>V</i></span></span>
++ <span class="frac"><span class="num"><i>Q</i></span><span class="den"><i>V</i></span></span>&nbsp;(<i>W</i><sub>out</sub> &minus; <i>W</i>)
+&minus; <span class="frac"><span class="num">&#775;m<sub>cond</sub></span><span class="den">&rho;<i>V</i></span></span>
+</div>
+<p>The first term is the change in time. The second term is the transport by the flow. The third term is
+the diffusion. On the right side there are three terms: the generation of moisture, the exchange with the
+incoming air and the condensation.</p>
+
+<p>The trainer sets the generation and the condensation to zero, because the room has no measured source
+of water. Only the exchange with the incoming air remains. The exchange term uses the air-change rate
+<i>Q</i>/<i>V</i>. Section 3.1 gives this rate.</p>
+
+<p>The three reference values (<code>c_ref</code>, <code>t_ref_scale</code>, <code>humidity_ref</code>) do
+not change the physics. They put the three scalar residuals on the same scale as the velocity residuals.
+One weight is then sufficient for all terms, and no term becomes too small to see.</p>
+
+<h3>3.1 Values that the equations calculate</h3>
+
+<div class="eq"><span class="tag">air-change rate and inlet humidity, for each point</span>
+<i>Q</i>/<i>V</i> = <span class="frac"><span class="num">&Sigma;<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub></span><span class="den"><i>V</i><sub>room</sub></span></span>
 &nbsp;&nbsp;&nbsp;&nbsp;
-<i>W</i><sub>out</sub> = <span class="frac"><span class="num">Σ<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub> <i>W</i><sub>k</sub></span><span class="den">Σ<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub></span></span>
+<i>W</i><sub>out</sub> = <span class="frac"><span class="num">&Sigma;<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub> <i>W</i><sub>k</sub></span><span class="den">&Sigma;<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub></span></span>
 </div>
-<p>Air-change rate and supply-air humidity come from the sampled window areas, the drawn window speeds and
-the room's own volume — an open window ventilates the points near it, not the room average.</p>
+<p><i>A</i><sub>k</sub> is the area of window <i>k</i> and <i>V</i><sub>k</sub> is its sampled speed. The
+product is the flow through window <i>k</i> in m&sup3;/s. The sum of all window flows divided by the volume
+of the room gives the air-change rate. The rate has the unit 1/s.</p>
 
-<div class="eq"><span class="tag">inlet ramp</span>
-<i>v</i>(<i>t</i>) = −<i>V</i><sub>meas</sub> · tanh(3<i>t</i>/τ), &nbsp;&nbsp; τ = 2 s
+<p>The inlet humidity is the mean of the window probes, weighted by the flow of each window. For this
+reason, an open window has more effect than a closed window. The exchange is calculated for each point,
+not for the room as a whole.</p>
+
+<div class="eq"><span class="tag">inlet speed ramp</span>
+<i>v</i>(<i>t</i>) = &minus;<i>V</i><sub>meas</sub> &middot; tanh(3<i>t</i>/&tau;), &nbsp;&nbsp; &tau; = 2 s
 </div>
-<p>The ramp matches the real opening behaviour: a window opened now does not reach full speed instantly.
-A closed window is <i>V</i><sub>meas</sub> = 0, so the same expression pins the wall exactly and no state
-flag exists.</p>
+<p>A window does not reach its full speed immediately after a person opens it. The hyperbolic tangent
+ramps the speed from zero to <i>V</i><sub>meas</sub> in approximately 2 s. A closed window has
+<i>V</i><sub>meas</sub> = 0. The same equation then holds the wall at zero. The trainer does not need a
+flag for the state of the window.</p>
 
-<div class="eq"><span class="tag">CO₂ inlet gate</span>
+<div class="eq"><span class="tag">gate for the inlet CO2</span>
 <i>g</i> = <span class="frac"><span class="num"><i>V</i></span><span class="den"><i>V</i> + <i>V</i><sub>gate</sub></span></span>, &nbsp;&nbsp;
 <i>V</i><sub>gate</sub> = 0.1 m/s
 </div>
-<p><i>g</i> is exactly 0 at a closed window, 0.5 at 0.1 m/s and ~0.9 at 1 m/s. It weights the inlet CO<sub>2</sub>
-condition (open admits air) and its complement weights a zero-flux condition across the glass (sealed
-admits nothing) — one smooth pair instead of a conditional.</p>
+<p>The gate has the value 0 at a closed window. It has the value 0.5 at 0.1 m/s and approximately 0.9 at
+1 m/s. The gate multiplies the inlet condition for the CO2. For a closed window, the complementary value
+(1 &minus; <i>g</i>) multiplies the condition of no flow across the glass. One continuous pair of terms
+replaces a conditional branch.</p>
 
-<div class="eq"><span class="tag">RH ⟷ humidity ratio (Magnus–Tetens, P = 101 325 Pa)</span>
-<i>P</i><sub>ws</sub>(<i>T</i>) = 610.94 · exp(17.625 <i>T</i> / (<i>T</i> + 243.04))<br>
-<i>W</i> = 0.62198 · <span class="frac"><span class="num">(RH/100)·<i>P</i><sub>ws</sub></span><span class="den"><i>P</i> − (RH/100)·<i>P</i><sub>ws</sub></span></span>
+<div class="eq"><span class="tag">relative humidity and humidity ratio (Magnus-Tetens, P = 101 325 Pa)</span>
+<i>P</i><sub>ws</sub>(<i>T</i>) = 610.94 &middot; exp(17.625 <i>T</i> / (<i>T</i> + 243.04))<br>
+<i>W</i> = 0.62198 &middot; <span class="frac"><span class="num">(RH/100)&middot;<i>P</i><sub>ws</sub></span><span class="den"><i>P</i> &minus; (RH/100)&middot;<i>P</i><sub>ws</sub></span></span>
 &nbsp;&nbsp;&nbsp;&nbsp;
-RH = 100 · <span class="frac"><span class="num"><i>P</i>·<i>W</i></span><span class="den"><i>P</i><sub>ws</sub>(0.62198 + <i>W</i>)</span></span>
+RH = 100 &middot; <span class="frac"><span class="num"><i>P</i>&middot;<i>W</i></span><span class="den"><i>P</i><sub>ws</sub>(0.62198 + <i>W</i>)</span></span>
 </div>
-<p>The sensors report RH and the twin displays RH, but only <i>W</i> conserves mass linearly — so the field is
-<i>W</i>, the probes are converted on the way in, and the serving side converts the predicted <i>W</i> back
-using the predicted temperature.</p>
+<p>The sensors measure relative humidity. The twin displays relative humidity. The field uses the humidity
+ratio instead, because only the ratio obeys a linear conservation of mass. The trainer converts each probe
+reading with the temperature of that probe. The twin converts the predicted ratio back with the predicted
+temperature.</p>
 
-<div class="eq"><span class="tag">CO₂ units</span>
-1 ppm = <span class="frac"><span class="num">44.01</span><span class="den">0.02405</span></span> × 10<sup>−6</sup> g/m³ ≈ 1.83 × 10<sup>−3</sup> g/m³
+<div class="eq"><span class="tag">CO2 units</span>
+1 ppm = <span class="frac"><span class="num">44.01</span><span class="den">0.02405</span></span> &times; 10<sup>&minus;6</sup> g/m&sup3; = 1.83 &times; 10<sup>&minus;3</sup> g/m&sup3;
 </div>
+<p>The factor 44.01 is the molar mass of CO2 in grams for each mole. The factor 0.02405 is the molar volume
+in cubic metres for each mole at 20 &deg;C and 1 atm. The trainer uses this conversion only when a check
+compares a concentration with a mass-based source.</p>
 
 
 <h2 id="boundaries">4. Boundary and initial conditions</h2>
-<p>Every condition below is measured or geometric; none is a free parameter of the fit.</p>
+<p>Each condition below comes from a measurement or from the geometry. No condition is a free parameter of
+the fit.</p>
 
 <table>
-<thead><tr><th>Where</th><th>Condition</th><th>Loss term</th></tr></thead>
+<thead><tr><th>Where</th><th>Condition</th><th>What the condition means</th><th>Loss term</th></tr></thead>
 <tbody>
-<tr><td>Walls, floor, ceiling, obstacles</td><td>no penetration: <b>u</b>·<b>n</b> = 0</td><td><code>walls_normal</code></td></tr>
-<tr><td>Walls, floor, ceiling, obstacles</td><td>no slip: <b>u</b> − (<b>u</b>·<b>n</b>)<b>n</b> = 0</td><td><code>walls_tangential</code></td></tr>
-<tr><td>Windows, open</td><td><i>v</i> = −<i>V</i><sub>meas</sub>·tanh(3<i>t</i>/τ), <i>u</i> = <i>w</i> = 0,
-and <i>c</i> = the window's own probe</td><td><code>windows</code></td></tr>
-<tr><td>Windows, closed</td><td>the same expression with <i>V</i><sub>meas</sub> = 0, plus ∂<i>c</i>/∂<i>y</i> = 0</td>
-<td><code>windows</code> + <code>sealed</code></td></tr>
-<tr><td>Doors</td><td><i>v</i> = −<i>V</i><sub>meas</sub>·tanh(3<i>t</i>/τ), <i>u</i> = <i>w</i> = 0, <i>p</i> = 0;
-no concentration imposed</td><td><code>doors</code></td></tr>
-<tr><td><i>t</i> = 0, at the nine probes</td><td><b>u</b> = 0; <i>c</i>, <i>T</i> equal that probe's reading;
-<i>W</i> = W(RH, T)</td><td><code>ic</code></td></tr>
+<tr><td>Walls, floor, ceiling and obstacles</td>
+<td><b>u</b>&middot;<b>n</b> = 0</td>
+<td>Air cannot go through a solid surface. The component across the surface is zero.</td>
+<td><code>walls_normal</code></td></tr>
+<tr><td>Walls, floor, ceiling and obstacles</td>
+<td><b>u</b> &minus; (<b>u</b>&middot;<b>n</b>)<b>n</b> = 0</td>
+<td>Air cannot slide along a solid surface. The real air stops at the surface, because of friction.</td>
+<td><code>walls_tangential</code></td></tr>
+<tr><td>Window, open</td>
+<td><i>v</i> = &minus;<i>V</i><sub>meas</sub>&middot;tanh(3<i>t</i>/&tau;), <i>u</i> = <i>w</i> = 0,
+<i>c</i> = the reading of the probe of this window</td>
+<td>Air enters the room through the window along &minus;Y at the measured speed. The entering air has the
+CO2 that the probe of this window measures.</td>
+<td><code>windows</code></td></tr>
+<tr><td>Window, closed</td>
+<td>the same equation with <i>V</i><sub>meas</sub> = 0, and &part;<i>c</i>/&part;<i>y</i> = 0</td>
+<td>The glass stops the air. The CO2 cannot pass the glass, so the gradient across the glass is zero.</td>
+<td><code>windows</code> and <code>sealed</code></td></tr>
+<tr><td>Door</td>
+<td><i>v</i> = &minus;<i>V</i><sub>meas</sub>&middot;tanh(3<i>t</i>/&tau;), <i>u</i> = <i>w</i> = 0,
+<i>p</i> = 0</td>
+<td>Air leaves the room through the door along &minus;Y. The door does not push back on the room, so the
+relative pressure is zero. The trainer does not set a CO2 value at an outlet.</td>
+<td><code>doors</code></td></tr>
+<tr><td>Time zero, at the nine probes</td>
+<td><b>u</b> = 0, <i>c</i> and <i>T</i> equal the reading of that probe, <i>W</i> = W(RH, T)</td>
+<td>At time zero the air does not move. Each probe gives the CO2, the temperature and the relative humidity
+at its own position. The trainer converts the humidity to a ratio.</td>
+<td><code>ic</code></td></tr>
 </tbody></table>
 
-<p>The initial condition is <b>anchored directly at nine points</b> — no reconstruction, no interpolation
-kernel. Between them the network learns whatever structure the physics implies. The probes sit 33 cm below
-the ceiling and 70 cm inside each opening by default; <code>probes.explicit</code> takes measured
-<code>[x, y, z]</code> triples verbatim, so an exact sensor position never needs a code change (it does need
-a retrain — they are model inputs).</p>
+<p>The initial condition has an anchor at nine points. The trainer does not interpolate between the probes
+and does not use a reconstruction kernel. The network learns the structure between the probes from the
+equations.</p>
 
-<p>The wall surface is the air volume's own boundary plus the obstacles, with points inside an opening's
-footprint rejected at sample time: the exported shell STL carries almost no floor or ceiling area, so
-sampling no-slip on it put ~72 % of the batch on surfaces that bound nothing the model is evaluated on.</p>
+<p>A probe is 33 cm below the ceiling and 70 cm inside its opening. The key <code>probes.explicit</code> in
+the configuration takes nine measured positions in metres. The trainer uses such a list without a change to
+the code. A new position needs a new training run, because the position is an input of the network.</p>
+
+<p>The trainer does not put the no-slip condition on the exported wall file. In this export the floor and
+the ceiling of that file have an area of only 0.7 m&sup2;. The trainer builds the wall surface from the
+surface of the air volume and from the surfaces of the obstacles. The trainer removes each point that falls
+inside the area of an opening, because an opening carries a measured flow and not a no-slip condition.
+</p>
 
 
-<h2 id="loss">5. The loss function</h2>
-<p>Eight terms, each the mean square of a residual. The raw formulas are independent of the weights, which
-is why <code>loss_history.csv</code> stays comparable across runs and across weightings.</p>
+<h2 id="loss">5. Loss terms</h2>
+<p>A residual is the value that an equation must set to zero. A loss term is the mean square of a residual.
+The trainer adds the loss terms and gets one number. The trainer changes the weights of the network to make
+this number small.</p>
+
+<p>Each formula below is the raw formula. The formula does not contain a weight. For this reason, the file
+<code>loss_history.csv</code> lets you compare two runs with different weights.</p>
 
 <div class="eq"><span class="tag">initial condition</span>
-<i>L</i><sub>IC</sub> = mean‖<b>u</b>‖²
-+ mean((<i>c</i> − <i>c</i><sub>k</sub>)/<i>c</i><sub>ref</sub>)²
-+ mean((<i>T</i> − <i>T</i><sub>k</sub>)/5 K)²
-+ mean((<i>W</i> − <i>W</i><sub>k</sub>)/<i>W</i><sub>ref</sub>)²
+<i>L</i><sub>IC</sub> = mean&#8214;<b>u</b>&#8214;&sup2;
++ mean((<i>c</i> &minus; <i>c</i><sub>k</sub>)/<i>c</i><sub>ref</sub>)&sup2;
++ mean((<i>T</i> &minus; <i>T</i><sub>k</sub>)/5 K)&sup2;
++ mean((<i>W</i> &minus; <i>W</i><sub>k</sub>)/<i>W</i><sub>ref</sub>)&sup2;
 </div>
+<p>The subscript k is the index of a probe. At time zero the velocity must be zero. The CO2, the temperature
+and the humidity must agree with the reading of the probe at that position.</p>
 
-<div class="eq"><span class="tag">walls (split)</span>
-<i>L</i><sub>normal</sub> = mean((<b>u</b>·<b>n</b>)²) &nbsp;&nbsp;&nbsp;
-<i>L</i><sub>tangential</sub> = mean‖<b>u</b> − (<b>u</b>·<b>n</b>)<b>n</b>‖²<br>
-<i>L</i><sub>walls</sub> = <i>L</i><sub>normal</sub> + <i>L</i><sub>tangential</sub>
-&nbsp;&nbsp;<span style="font-family:var(--mono);font-size:12px;color:#5b6b7b">
-(= the old mean(u²+v²+w²) exactly)</span>
+<div class="eq"><span class="tag">walls, split into two terms</span>
+<i>L</i><sub>normal</sub> = mean((<b>u</b>&middot;<b>n</b>)&sup2;) &nbsp;&nbsp;&nbsp;
+<i>L</i><sub>tangential</sub> = mean&#8214;<b>u</b> &minus; (<b>u</b>&middot;<b>n</b>)<b>n</b>&#8214;&sup2;
 </div>
-<p>Penetration and slip are different failures: one is a physical impossibility, the other is boundary-layer
-truncation a half-metre cell cannot resolve. Splitting lets the optimiser pay for the half that can improve
-— the rebalanced run weights normal at 1.0 and tangential at 0, and reports the slip it cannot fix.</p>
+<p>The sum of these two terms is exactly the old wall term mean(<i>u</i>&sup2; + <i>v</i>&sup2; +
+<i>w</i>&sup2;). The trainer keeps the terms separate because they describe two different failures.</p>
+
+<p>The first failure is penetration. Air goes through a solid wall. This condition cannot be true in
+reality. The trainer must make this term small.</p>
+
+<p>The second failure is slip. Air slides along the wall. This condition is a result of the grid. One cell
+of the grid has a size of approximately 0.7 m, and a boundary layer has a thickness of a few millimetres.
+The grid cannot show such a thin layer. The fine-tune therefore weights this term with 0. The trainer still
+records the value of the term. In the measurement of 2026-11-30 the value did not change at any weight.</p>
 
 <div class="eq"><span class="tag">windows</span>
-<i>L</i><sub>windows</sub> = mean(<i>u</i>² + <i>w</i>²)
-+ mean((<i>v</i> + <i>v</i><sub>target</sub>)²)
-+ mean( <i>g</i> · ((<i>c</i> − <i>c</i><sub>in</sub>)/<i>c</i><sub>ref</sub>)² )<br>
-<i>L</i><sub>sealed</sub> = mean( (1 − <i>g</i>) · (∂<i>c</i>/∂<i>y</i> / <i>c</i><sub>ref</sub>)² )
+<i>L</i><sub>windows</sub> = mean(<i>u</i>&sup2; + <i>w</i>&sup2;)
++ mean((<i>v</i> + <i>v</i><sub>target</sub>)&sup2;)
++ mean( <i>g</i> &middot; ((<i>c</i> &minus; <i>c</i><sub>in</sub>)/<i>c</i><sub>ref</sub>)&sup2; )<br>
+<i>L</i><sub>sealed</sub> = mean( (1 &minus; <i>g</i>) &middot; (&part;<i>c</i>/&part;<i>y</i> / <i>c</i><sub>ref</sub>)&sup2; )
 </div>
+<p>The first term holds the cross-stream velocity at zero. The second term sets the inflow. The third term
+sets the CO2 of the entering air. The gate g from Section 3 makes this term zero at a closed window. The
+last term is the condition of a sealed window. It becomes active only when the window is closed.</p>
 
 <div class="eq"><span class="tag">doors</span>
-<i>L</i><sub>doors</sub> = mean(<i>u</i>² + <i>w</i>²)
-+ mean((<i>v</i> + <i>v</i><sub>target</sub>)²)
-+ mean((<i>p</i>/100)²)
+<i>L</i><sub>doors</sub> = mean(<i>u</i>&sup2; + <i>w</i>&sup2;)
++ mean((<i>v</i> + <i>v</i><sub>target</sub>)&sup2;)
++ mean((<i>p</i>/100)&sup2;)
 </div>
+<p>The first two terms set the outlet flow. The third term sets the relative pressure at the door to zero.
+The value 100 Pa in the denominator makes the pressure term comparable with the velocity terms. The trainer
+does not set a concentration at a door, because an outlet needs no fixed value.</p>
 
-<div class="eq"><span class="tag">PDE residuals</span>
-<i>L</i><sub>phy</sub> = Σ mean(<i>r</i>²) over the seven residuals: continuity, momentum x/y/z,
-CO<sub>2</sub> transport, energy, humidity
+<div class="eq"><span class="tag">the equations at interior points</span>
+<i>L</i><sub>phy</sub> = &Sigma; mean(<i>r</i>&sup2;) for the seven residuals:
+continuity, momentum along X, momentum along Y, momentum along Z, CO2 transport, energy and moisture
 </div>
+<p>The trainer evaluates these residuals at 8000 interior points in each iteration.</p>
 
-<div class="eq"><span class="tag">PDE residuals at the wall points (optional)</span>
-<i>L</i><sub>phy,wall</sub> = Σ mean(<i>r</i>²) over the three momentum residuals
+<div class="eq"><span class="tag">the equations at the wall points, optional</span>
+<i>L</i><sub>phy,wall</sub> = &Sigma; mean(<i>r</i>&sup2;) for the three momentum residuals
 </div>
+<p>This term stops the network from satisfying the wall condition and then keeping a slip layer in the
+interior equations. The base configuration sets the weight to 0, so this term is off by default.</p>
 
-<div class="eq"><span class="tag">objective</span>
+<div class="eq"><span class="tag">the objective</span>
 <i>L</i> =
 <i>w</i><sub>phy</sub><i>L</i><sub>phy</sub>
 + <i>w</i><sub>phy,wall</sub><i>L</i><sub>phy,wall</sub>
@@ -362,530 +560,554 @@ CO<sub>2</sub> transport, energy, humidity
 </div>
 
 <table>
-<thead><tr><th>Weight</th><th><code>config_openings.yaml</code> (base)</th><th><code>config_openings_finetune.yaml</code></th><th>Why</th></tr></thead>
+<thead><tr><th>Weight</th><th>Base run</th><th>Fine-tune</th><th>Reason for the value</th></tr></thead>
 <tbody>
-<tr><td><code>phy</code></td><td>1.0</td><td>1.0</td><td>the equations are the point</td></tr>
-<tr><td><code>phy_wall</code></td><td>0.0</td><td>0.0</td><td>off: the interior residuals only</td></tr>
-<tr><td><code>walls_normal</code></td><td>1.0 (= <code>walls</code>)</td><td>1.0</td><td>penetration is optimised</td></tr>
-<tr><td><code>walls_tangential</code></td><td>1.0 (= <code>walls</code>)</td><td>0.0</td><td>reported, not paid for — it does not move at any weight</td></tr>
-<tr><td><code>windows</code></td><td>1.0</td><td>3.0</td><td>holds the inlet condition against the wall term</td></tr>
-<tr><td><code>doors</code>, <code>ic</code>, <code>sealed</code></td><td>1.0</td><td>1.0</td><td>—</td></tr>
+<tr><td><code>phy</code></td><td>1.0</td><td>1.0</td><td>The equations are the purpose of the training.</td></tr>
+<tr><td><code>phy_wall</code></td><td>0.0</td><td>0.0</td><td>Off. The trainer uses the interior residuals only.</td></tr>
+<tr><td><code>walls_normal</code></td><td>1.0</td><td>1.0</td><td>The trainer optimises this term.</td></tr>
+<tr><td><code>walls_tangential</code></td><td>1.0</td><td>0.0</td><td>In the fine-tune the trainer records this term and does not optimise it.</td></tr>
+<tr><td><code>windows</code></td><td>1.0</td><td>3.0</td><td>The inlet condition must stay stronger than the wall term during the fine-tune.</td></tr>
+<tr><td><code>doors</code></td><td>1.0</td><td>1.0</td><td>No change in the fine-tune.</td></tr>
+<tr><td><code>ic</code></td><td>1.0</td><td>1.0</td><td>No change in the fine-tune.</td></tr>
+<tr><td><code>sealed</code></td><td>1.0</td><td>1.0</td><td>No change in the fine-tune.</td></tr>
 </tbody></table>
 
-<p>Adam, <b>flat learning rate</b> (1e-3 base, 2e-4 fine-tune), no scheduler: a decay schedule hid which term
-was actually stuck. The learning rate is re-asserted after a resume, because Adam's state dict carries the
-rate it was saved with.</p>
+<p>The trainer uses the Adam optimiser. The learning rate stays constant during a run: 0.001 for the base
+run and 0.0002 for the fine-tune. The trainer does not use a learning-rate scheduler. A schedule hid which
+term was not decreasing. After a resume, the trainer sets the configured learning rate again, because the
+state of Adam contains the rate of the saved run.</p>
 
 
-<h2 id="iteration">6. One training iteration</h2>
+<h2 id="iteration">6. One iteration</h2>
 <ol>
-<li><b>Draw five batches.</b> Wall points (per-face quota, cached for <code>walls_refresh_every</code>),
-window points (200 per window, each with its own flux and probe), door points, interior collocation points
-(8000, from a pre-filtered pool with obstacles removed), and 2000 initial-condition points at the nine probe
-positions. Every batch draws its own probe readings, so each case is a different room state.</li>
-<li><b>Build the features</b> (<code>assemble_features</code>) — 39 columns by name, then scaled. The same
-function serves the snapshots and the twin, so training and serving cannot disagree about the vector.</li>
-<li><b>Forward pass</b> (<code>forward</code>) — the MLP, then the humidity column multiplied back to kg/kg.</li>
-<li><b>Derivatives</b> — <code>_grad</code> and <code>_laplacian</code> at the interior points, differentiated
-in the raw coordinates.</li>
-<li><b>Residuals</b> — <code>compute_mass_balance_residuals</code> (7), <code>wall_velocity_residuals</code>,
-<code>window_boundary_residuals</code>, <code>door_boundary_residuals</code>, plus the initial-condition term.</li>
-<li><b>Weighted total, backward, Adam step.</b> One <code>optimizer.step()</code> per iteration; there is no
-scheduler step.</li>
-<li><b>Log</b> every 10 iterations (raw and weighted per term, speed, ETA) and append a row to
-<code>loss_history.csv</code>.</li>
-<li><b>Every 1000 iterations</b> — write two checkpoints (<code>model_checkpoint_NNNNN.pth</code> and
-<code>model_latest.pth</code>) and a five-slice ParaView snapshot at 35³ resolution with windows 1, 3 and 6
-open at 1.2 m/s, both doors at 0.5 m/s, probes at 700 ppm / 21 °C / 45 %RH.</li>
-<li><b>Ctrl+C</b> — the first interrupt finishes the current iteration, then writes
-<code>model_interrupted_NNNNN.pth</code>; the second aborts without saving.</li>
+<li><b>Sample five batches.</b> The trainer samples wall points, window points, door points, interior points
+and initial-condition points. Each case in a batch has its own probe readings. Each case is therefore a
+different state of the room.</li>
+<li><b>Build the features.</b> The function <code>assemble_features</code> fills the 39 columns by name and
+applies the scaling. The snapshots and the twin use the same function, so the input vector cannot differ
+between training and serving.</li>
+<li><b>Run the network.</b> The function <code>forward</code> runs the six layers and multiplies the
+humidity channel by 0.01.</li>
+<li><b>Calculate the derivatives.</b> The functions <code>_grad</code> and <code>_laplacian</code> give the
+first and the second derivatives at the interior points.</li>
+<li><b>Calculate the residuals.</b> <code>compute_mass_balance_residuals</code> gives seven residuals.
+<code>wall_velocity_residuals</code>, <code>window_boundary_residuals</code>,
+<code>door_boundary_residuals</code> and the initial condition give the other terms.</li>
+<li><b>Add the weighted terms.</b> The trainer makes one number, then calls <code>backward()</code> and
+<code>optimizer.step()</code>. The trainer makes one optimiser step for each iteration.</li>
+<li><b>Log every 10 iterations.</b> The log line gives the value of each raw term and each weighted term,
+the speed and the estimated remaining time. The trainer adds one row to <code>loss_history.csv</code>.</li>
+<li><b>Save every 1000 iterations.</b> The trainer writes <code>model_checkpoint_NNNNN.pth</code> and
+<code>model_latest.pth</code>. It also writes a snapshot with five time slices at a resolution of 35.
+The snapshot uses a fixed state of the room. Windows 1, 3 and 6 are open at 1.2 m/s, and the other
+windows are closed. Both doors have 0.5 m/s. Each probe has 700 ppm, 21 &deg;C and 45 % RH.</li>
+<li><b>Stop with Ctrl+C.</b> The first Ctrl+C lets the current iteration finish. The trainer then writes
+<code>model_interrupted_NNNNN.pth</code>. A second Ctrl+C stops the program without a save.</li>
 </ol>
 
-<div class="note">Checkpoints are written by <code>save_training_checkpoint</code>, which stores the model,
-the Adam state, the iteration and the metadata dict. That format is what the dashboard's upload validates and
-the twin loads — there is no second, serving-only format.</div>
+<div class="note">The trainer writes each checkpoint with <code>save_training_checkpoint</code>. A checkpoint
+contains the weights, the state of Adam, the iteration and the metadata. The upload page of the dashboard
+checks this format, and the twin loads this format. There is no second format for serving.</div>
 
 <h2 id="functions">7. Function reference</h2>
-<p>Every function in the training path, with its real signature. <code>pinn_training/</code> is the source
-repository; the digital twin serves what it writes.</p>
+<p>This section gives each function of the training path with its real signature. The source is the
+repository <code>pinn_training/</code>.</p>
 <h3>training/train_parametric_openings.py</h3>
-<p class="sub" style="margin:2px 0 8px">The trainer that produced the checkpoints the digital twin serves. Hydra entry point <code>room_trainer_openings</code>; everything else listed here is either a module helper or a closure defined inside it that the training loop calls every iteration.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program trained the checkpoints that the digital twin serves. The entry point is <code>room_trainer_openings</code>. The other functions are helpers, or closures that the training loop calls in each iteration.</p>
 <div class="fn">
 <h4>format_duration(seconds: float) -&gt; str</h4>
 <dl>
-<dt>Inputs</dt><dd>A duration in seconds (negative clamped to 0).</dd>
-<dt>Returns</dt><dd>A string such as <code>04m 12s</code> or <code>1h 03m 07s</code>.</dd>
-<dt>Does</dt><dd>Renders a duration for the progress and ETA lines of the log.</dd>
+<dt>Inputs</dt><dd>A duration in seconds. A value below zero becomes zero.</dd>
+<dt>Returns</dt><dd>A text such as <code>04m 12s</code>.</dd>
+<dt>Does</dt><dd>The function changes a duration into text for the log.</dd>
 </dl></div>
 <div class="fn">
 <h4>write_pvd_file(pvd_path: str, entries: list) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>Output path and a list of <code>(time, filename)</code> pairs.</dd>
-<dt>Returns</dt><dd>Nothing; writes a ParaView <code>.pvd</code> collection.</dd>
-<dt>Does</dt><dd>Wraps the five per-snapshot <code>.vtu</code> files into one time-scrubbable collection.</dd>
+<dt>Inputs</dt><dd>The path of the output file and a list of pairs (time, file name).</dd>
+<dt>Returns</dt><dd>None. The function writes a ParaView <code>.pvd</code> file.</dd>
+<dt>Does</dt><dd>The function collects the five <code>.vtu</code> time slices into one file that ParaView can animate.</dd>
 </dl></div>
 <div class="fn">
 <h4>load_checkpoint_local(checkpoint_path, model, optimizer=None, device=cpu, resume=False, expected_arch=None) -&gt; (int, dict)</h4>
 <dl>
-<dt>Inputs</dt><dd>Path, the freshly built model, optional optimizer, device, resume flag, and the architecture the config expects.</dd>
-<dt>Returns</dt><dd><code>(start_iteration, metadata)</code> — the saved iteration when <code>resume=True</code>, else 0.</dd>
-<dt>Does</dt><dd>Loads weights, checks <code>model_config</code> against the configured depth/width/activation and restores Adam state, so a resume cannot silently load a different network.</dd>
+<dt>Inputs</dt><dd>The path of the checkpoint, the network, the optimiser, the device, the resume flag and the architecture of the run.</dd>
+<dt>Returns</dt><dd>A pair (start_iteration, metadata). With <code>resume=True</code>, start_iteration is the saved iteration. With <code>resume=False</code>, it is 0.</dd>
+<dt>Does</dt><dd>The function loads the weights and the state of Adam. It stops with an error if the saved architecture is not the architecture of the run.</dd>
 </dl></div>
 <div class="fn">
 <h4>room_trainer_openings(cfg: DictConfig) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>The Hydra config (<code>config_openings.yaml</code>, every key overridable on the command line).</dd>
-<dt>Returns</dt><dd>Nothing; writes checkpoints, <code>loss_history.csv</code>, <code>launch.log</code> and <code>snapshots_iter_*/</code> into <code>outputs/&lt;date&gt;/parametric_openings_&lt;act&gt;_L&lt;n&gt;_W&lt;w&gt;/</code>.</dd>
-<dt>Does</dt><dd>Reads the STL geometry, resolves the nine probes, builds and scales the 39-column feature vector, assembles the eight loss terms, and runs the Adam loop that writes the checkpoints.</dd>
+<dt>Inputs</dt><dd>The Hydra configuration from <code>config_openings.yaml</code>. Each key can change on the command line.</dd>
+<dt>Returns</dt><dd>None. The function writes checkpoints, <code>loss_history.csv</code>, <code>launch.log</code> and <code>snapshots_iter_*</code> into the output directory.</dd>
+<dt>Does</dt><dd>The function trains one network. It reads the geometry, builds the input vector, calculates the loss terms and runs the Adam loop.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_window_velocities(n_points: int) -&gt; Tensor[n, 6]</h4>
 <dl>
-<dt>Inputs</dt><dd>Number of cases in the batch.</dd>
-<dt>Returns</dt><dd>Window through-flow speeds in m/s; a window is exactly <code>0.0</code> with probability <code>closed_probability</code>.</dd>
-<dt>Does</dt><dd>Draws the six window velocities, because a closed window is a zero speed rather than a flag.</dd>
+<dt>Inputs</dt><dd>The number of cases in the batch.</dd>
+<dt>Returns</dt><dd>Six window speeds for each case, in m/s.</dd>
+<dt>Does</dt><dd>The function draws the window speeds. A closed window gets the value 0.0.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_door_velocities(n_points: int) -&gt; Tensor[n, 2]</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size.</dd>
-<dt>Returns</dt><dd>Door outlet speeds in m/s, uniform in <code>[v_min, v_max]</code>.</dd>
-<dt>Does</dt><dd>Draws the two door velocities; doors are always outlets, so there is no closed state to sample.</dd>
+<dt>Inputs</dt><dd>The number of cases in the batch.</dd>
+<dt>Returns</dt><dd>Two door speeds for each case, in m/s.</dd>
+<dt>Does</dt><dd>The function draws the two outlet speeds from <code>v_min</code> to <code>v_max</code>. A door has no closed state.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_probe_values(n_points: int) -&gt; (Tensor[n,9], Tensor[n,9], Tensor[n,9])</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size.</dd>
-<dt>Returns</dt><dd>CO₂ (ppm), temperature (°C) and relative humidity (%) at the nine probes, in probe order.</dd>
-<dt>Does</dt><dd>Draws one reading per probe and reuses that single draw for both the inlet condition and the initial value of that probe.</dd>
+<dt>Inputs</dt><dd>The number of cases in the batch.</dd>
+<dt>Returns</dt><dd>The CO2 in ppm, the temperature in &deg;C and the relative humidity in percent at the nine probes.</dd>
+<dt>Does</dt><dd>The function draws one reading for each probe. The same reading becomes the inlet condition and the initial value of that probe.</dd>
 </dl></div>
 <div class="fn">
 <h4>assemble_features(coords, t, probes, window_velocity, door_velocity) -&gt; Tensor[n, 39]</h4>
 <dl>
-<dt>Inputs</dt><dd>Coordinates (m), time (s), the three probe blocks and the two opening velocity blocks.</dd>
-<dt>Returns</dt><dd>The <code>(n, 39)</code> network input, already scaled to roughly [-1, 1].</dd>
-<dt>Does</dt><dd>Fills the columns by <i>name</i> from <code>build_input_layout</code> and applies <code>feature * scale + offset</code>, so column order lives in one place.</dd>
+<dt>Inputs</dt><dd>The position in metres, the time in seconds, the three probe blocks and the two opening speed blocks.</dd>
+<dt>Returns</dt><dd>The 39 inputs of the network for each case. Each value is scaled to approximately &minus;1 to 1.</dd>
+<dt>Does</dt><dd>The function fills the columns by name. It then applies feature &times; scale + offset. For this reason, the layout function is the only place that defines the column order.</dd>
 </dl></div>
 <div class="fn">
 <h4>ventilation_of(window_velocity, probe_ratio) -&gt; (Tensor[n,1], Tensor[n,1])</h4>
 <dl>
-<dt>Inputs</dt><dd>Window speeds and the probes' humidity ratios.</dd>
-<dt>Returns</dt><dd>Air-change rate <code>Q/V</code> (1/s) and the humidity ratio of the air entering, per point.</dd>
-<dt>Does</dt><dd>Turns the measured window through-flow and the room volume into the ventilation terms of the moisture balance, flow-weighting the inlet air by each window's own probe.</dd>
+<dt>Inputs</dt><dd>The window speeds and the humidity ratio at the probes.</dd>
+<dt>Returns</dt><dd>The air-change rate <i>Q</i>/<i>V</i> in 1/s and the humidity ratio of the entering air, for each case.</dd>
+<dt>Does</dt><dd>The function divides the sum of the window flows by the room volume. It weights the inlet humidity by the flow of each window.</dd>
 </dl></div>
 <div class="fn">
 <h4>probe_humidity_ratio(probe_temperature, probe_humidity) -&gt; Tensor[n, 9]</h4>
 <dl>
-<dt>Inputs</dt><dd>Probe temperature (°C) and RH (%).</dd>
-<dt>Returns</dt><dd>Humidity ratio W (kg/kg) per probe.</dd>
-<dt>Does</dt><dd>Converts the sensors' RH into the mass-conserving variable the moisture equation is written in.</dd>
+<dt>Inputs</dt><dd>The temperature in &deg;C and the relative humidity in percent at the probes.</dd>
+<dt>Returns</dt><dd>The humidity ratio in kg/kg for each probe.</dd>
+<dt>Does</dt><dd>The function changes the measured relative humidity into the ratio that the moisture equation conserves.</dd>
 </dl></div>
 <div class="fn">
 <h4>draw_wall_cells(n_points: int) -&gt; LongTensor</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size.</dd>
-<dt>Returns</dt><dd>Wall cell indices, drawn with a per-face quota.</dd>
-<dt>Does</dt><dd>Splits a wall batch between the six faces by area with a minimum share, so no face is starved.</dd>
+<dt>Inputs</dt><dd>The number of points in the batch.</dd>
+<dt>Returns</dt><dd>Indices of wall cells. Each wall face has a share of the batch.</dd>
+<dt>Does</dt><dd>The function divides the batch between the six wall faces in relation to the area of each face. The key <code>walls_face_min_share</code> stops the starvation of a small face.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_walls(n_points: int, iteration: int) -&gt; (coords, t, features, normals)</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size and the current iteration (the cache key).</dd>
-<dt>Returns</dt><dd>Coordinate and time leaves, the scaled features and the surface normals.</dd>
-<dt>Does</dt><dd>Samples no-slip points on the real wall surface, rejecting points inside an opening footprint and reusing the draw for <code>walls_refresh_every</code> iterations.</dd>
+<dt>Inputs</dt><dd>The number of points and the current iteration, which is the key of the cache.</dd>
+<dt>Returns</dt><dd>The position, the time, the scaled features and the surface normals.</dd>
+<dt>Does</dt><dd>The function samples points on the wall surface and removes points that fall inside an opening. It reuses one batch for <code>walls_refresh_every</code> iterations.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_windows(n_points_per_window: int) -&gt; (features, points, target, velocity, inlet_co2)</h4>
 <dl>
-<dt>Inputs</dt><dd>Points to draw on each of the six windows.</dd>
-<dt>Returns</dt><dd>Features, one coordinate leaf for all windows, the ramped target velocity, the raw magnitudes and each point's own inlet CO₂.</dd>
-<dt>Does</dt><dd>Samples window surfaces and pairs every point with its own window's flux and probe reading.</dd>
+<dt>Inputs</dt><dd>The number of points on each of the six windows.</dd>
+<dt>Returns</dt><dd>The features, one position tensor for all windows, the ramped target speed, the sampled speed and the inlet CO2 of each point.</dd>
+<dt>Does</dt><dd>The function samples points on the windows and pairs each point with the flow and the probe reading of its own window.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_doors(n_points_per_door: int) -&gt; (features, target)</h4>
 <dl>
-<dt>Inputs</dt><dd>Points to draw on each door.</dd>
-<dt>Returns</dt><dd>Features and the ramped outlet target velocity.</dd>
-<dt>Does</dt><dd>Samples the two door surfaces; no concentration is imposed on an outlet.</dd>
+<dt>Inputs</dt><dd>The number of points on each door.</dd>
+<dt>Returns</dt><dd>The features and the ramped outlet speed.</dd>
+<dt>Does</dt><dd>The function samples points on the two doors. It does not set a concentration at an outlet.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_interior_30d(n_points: int) -&gt; (coords, t, features, ventilation, outdoor_ratio)</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size.</dd>
-<dt>Returns</dt><dd>Interior points, their times, the features, and the two per-point ventilation terms.</dd>
-<dt>Does</dt><dd>Draws collocation points from the pre-filtered interior pool (obstacles removed) for the PDE residuals.</dd>
+<dt>Inputs</dt><dd>The number of points in the batch.</dd>
+<dt>Returns</dt><dd>The position, the time, the features, the air-change rate and the inlet humidity ratio.</dd>
+<dt>Does</dt><dd>The function takes points from the interior pool for the residuals of the equations. The pool contains no point inside an obstacle.</dd>
 </dl></div>
 <div class="fn">
 <h4>sample_initial_condition_30d(n_points: int) -&gt; (features, co2_target, temperature_target, ratio_target)</h4>
 <dl>
-<dt>Inputs</dt><dd>Batch size.</dd>
-<dt>Returns</dt><dd>Feature vectors at <code>t = 0</code> and the three measured targets at each drawn probe position.</dd>
-<dt>Does</dt><dd>Builds the t=0 anchor set: the predicted field at a probe must equal that probe's reading, with no interpolation kernel.</dd>
+<dt>Inputs</dt><dd>The number of points in the batch.</dd>
+<dt>Returns</dt><dd>The features at time zero and the three target values at the probe positions.</dd>
+<dt>Does</dt><dd>The function builds the set for time zero. The predicted value at a probe must agree with the reading of that probe.</dd>
 </dl></div>
 <div class="fn">
 <h4>forward(features: Tensor) -&gt; Tensor[n, 7]</h4>
 <dl>
-<dt>Inputs</dt><dd>Scaled feature matrix.</dd>
-<dt>Returns</dt><dd>Seven channels <code>u, v, w, p, co2_ppm, temperature_c, humidity_ratio</code> in physical units.</dd>
-<dt>Does</dt><dd>Runs the MLP and multiplies the humidity column back by <code>humidity_output_scale</code>, since the network predicts W in scaled form.</dd>
+<dt>Inputs</dt><dd>The scaled input vector.</dd>
+<dt>Returns</dt><dd>The seven channels in physical units.</dd>
+<dt>Does</dt><dd>The function runs the network and multiplies the humidity channel by <code>humidity_output_scale</code>.</dd>
 </dl></div>
 <div class="fn">
 <h4>build_extra_meta() -&gt; dict</h4>
 <dl>
-<dt>Inputs</dt><dd>Nothing (reads the trainer's local configuration).</dd>
-<dt>Returns</dt><dd>The checkpoint metadata: layouts, bounds, probe positions, scaling pairs, physics constants, weights, point counts, <code>model_config</code>.</dd>
-<dt>Does</dt><dd>Collects everything the serving side needs to rebuild the same input vector, using plain Python types only.</dd>
+<dt>Inputs</dt><dd>None. The function reads the local configuration of the trainer.</dd>
+<dt>Returns</dt><dd>The metadata for the checkpoint: layouts, limits, probe positions, scaling pairs, physical constants, weights, point counts and <code>model_config</code>.</dd>
+<dt>Does</dt><dd>The function collects all values that the twin needs to build the same input vector. It uses basic Python types only.</dd>
 </dl></div>
 <div class="fn">
 <h4>handle_sigint(signum, frame) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>The signal handler arguments.</dd>
-<dt>Returns</dt><dd>Nothing.</dd>
-<dt>Does</dt><dd>Turns the first Ctrl+C into a flag the loop honours after the current iteration, and the second into an immediate abort.</dd>
+<dt>Inputs</dt><dd>The arguments of the signal handler.</dd>
+<dt>Returns</dt><dd>None.</dd>
+<dt>Does</dt><dd>The first Ctrl+C sets a flag, and the loop stops after the current iteration. A second Ctrl+C stops the program at once.</dd>
 </dl></div>
 <h3>training/openings_physics.py</h3>
-<p class="sub" style="margin:2px 0 8px">The equations and the unit contracts. Pure functions of tensors and numbers; nothing here reads a config or a file, which is why the residuals can be unit-tested.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This module contains the equations and the unit rules. Each function is a pure function of tensors or numbers. No function reads a configuration file, so each residual can have a unit test.</p>
 <div class="fn">
 <h4>ppm_to_g_per_m3(ppm: float) -&gt; float</h4>
 <dl>
-<dt>Inputs</dt><dd>A CO₂ concentration in ppm.</dd>
-<dt>Returns</dt><dd>g/m³, using 1 ppm ≈ 1.83e-3 g/m³.</dd>
-<dt>Does</dt><dd>Converts the sensor's volumetric mixing ratio to a mass concentration.</dd>
+<dt>Inputs</dt><dd>A CO2 concentration in ppm.</dd>
+<dt>Returns</dt><dd>The concentration in g/m&sup3;. The factor is 1.83 &times; 10<sup>&minus;3</sup> g/m&sup3; for each ppm.</dd>
+<dt>Does</dt><dd>The function changes the volumetric value of the sensor into a mass concentration.</dd>
 </dl></div>
 <div class="fn">
 <h4>g_per_m3_to_ppm(g_per_m3: float) -&gt; float</h4>
 <dl>
-<dt>Inputs</dt><dd>A mass concentration in g/m³.</dd>
-<dt>Returns</dt><dd>ppm — the exact inverse of <code>ppm_to_g_per_m3</code>.</dd>
-<dt>Does</dt><dd>Converts back, for checking a source term against a measured reading.</dd>
+<dt>Inputs</dt><dd>A mass concentration in g/m&sup3;.</dd>
+<dt>Returns</dt><dd>The concentration in ppm.</dd>
+<dt>Does</dt><dd>The function is the inverse of <code>ppm_to_g_per_m3</code>.</dd>
 </dl></div>
 <div class="fn">
 <h4>saturation_vapour_pressure_pa(temperature_c: float) -&gt; float</h4>
 <dl>
-<dt>Inputs</dt><dd>Temperature in °C.</dd>
-<dt>Returns</dt><dd>Saturation vapour pressure over water in Pa (Magnus–Tetens).</dd>
-<dt>Does</dt><dd>Provides the P<sub>ws</sub>(T) the two humidity conversions are built on.</dd>
+<dt>Inputs</dt><dd>The temperature in &deg;C.</dd>
+<dt>Returns</dt><dd>The saturation vapour pressure of water in Pa.</dd>
+<dt>Does</dt><dd>The function gives the value <i>P</i><sub>ws</sub>(<i>T</i>) with the Magnus-Tetens equation.</dd>
 </dl></div>
 <div class="fn">
 <h4>relative_humidity_to_ratio(rh_pct, temperature_c, pressure_pa=101325.0) -&gt; float</h4>
 <dl>
-<dt>Inputs</dt><dd>RH in %, temperature in °C, total pressure in Pa.</dd>
-<dt>Returns</dt><dd>Humidity ratio W in kg water per kg dry air.</dd>
-<dt>Does</dt><dd>Converts a probe reading into the field variable the moisture equation conserves.</dd>
+<dt>Inputs</dt><dd>The relative humidity in percent, the temperature in &deg;C and the pressure in Pa.</dd>
+<dt>Returns</dt><dd>The humidity ratio in kg of water for each kg of dry air.</dd>
+<dt>Does</dt><dd>The function changes a probe reading into the field variable that the moisture equation conserves.</dd>
 </dl></div>
 <div class="fn">
 <h4>ratio_to_relative_humidity(ratio, temperature_c, pressure_pa=101325.0) -&gt; float</h4>
 <dl>
-<dt>Inputs</dt><dd>W in kg/kg, temperature in °C, pressure in Pa.</dd>
-<dt>Returns</dt><dd>Relative humidity in %.</dd>
-<dt>Does</dt><dd>Inverts the conversion, which is what the twin does with the predicted W and T to show RH.</dd>
+<dt>Inputs</dt><dd>The humidity ratio in kg/kg, the temperature in &deg;C and the pressure in Pa.</dd>
+<dt>Returns</dt><dd>The relative humidity in percent.</dd>
+<dt>Does</dt><dd>The function changes a ratio into relative humidity. The twin uses this function for the display.</dd>
 </dl></div>
 <div class="fn">
 <h4>relative_humidity_to_ratio_torch(rh_pct, temperature_c, pressure_pa) -&gt; Tensor</h4>
 <dl>
-<dt>Inputs</dt><dd>Tensors of RH and temperature plus a scalar pressure.</dd>
-<dt>Returns</dt><dd>The humidity ratio, element-wise.</dd>
-<dt>Does</dt><dd>Tensor form used for the initial condition and the inlet air, differentiable with respect to temperature.</dd>
+<dt>Inputs</dt><dd>Two tensors for the relative humidity and the temperature, and one pressure value.</dd>
+<dt>Returns</dt><dd>The humidity ratio for each element.</dd>
+<dt>Does</dt><dd>The function is the tensor form of <code>relative_humidity_to_ratio</code> for the initial condition and the inlet air.</dd>
 </dl></div>
 <div class="fn">
 <h4>resolve_probe_positions(bounds, window_bodies, door_bodies, explicit=None, drop_from_roof=0.33, standoff=0.70) -&gt; tuple[tuple[float,float,float], ...]</h4>
 <dl>
-<dt>Inputs</dt><dd>Room bounds, the window and door bodies, and optionally nine explicit <code>[x,y,z]</code> triples.</dd>
-<dt>Returns</dt><dd>Nine positions in checkpoint order: centre, windows west→east, doors west→east.</dd>
-<dt>Does</dt><dd>Returns the sensor positions, validating that an explicit list has nine in-room points, because a wrong position silently corrupts a run.</dd>
+<dt>Inputs</dt><dd>The limits of the room, the window bodies, the door bodies and optionally nine positions in metres.</dd>
+<dt>Returns</dt><dd>The nine positions in the order of the checkpoint: the centre, the windows from west to east, the doors from west to east.</dd>
+<dt>Does</dt><dd>The function returns the positions of the probes. It checks that an explicit list has nine points inside the room.</dd>
 </dl></div>
 <div class="fn">
 <h4>feature_scaling(layout, bounds, t_max, probe_co2_ppm, probe_temperature_c, probe_humidity_pct, velocity) -&gt; (list[float], list[float])</h4>
 <dl>
-<dt>Inputs</dt><dd>The column names and the physical range of every quantity.</dd>
-<dt>Returns</dt><dd>One <code>(scale, offset)</code> pair per column, mapping each range onto [-1, 1].</dd>
-<dt>Does</dt><dd>Computes the input normalisation without which every tanh layer saturates at initialisation and the physics term stays identically zero.</dd>
+<dt>Inputs</dt><dd>The column names and the valid range of each quantity.</dd>
+<dt>Returns</dt><dd>One scale and one offset for each column.</dd>
+<dt>Does</dt><dd>The function calculates the input scaling that maps each range to approximately &minus;1 to 1.</dd>
 </dl></div>
 <div class="fn">
 <h4>_grad(outputs, inputs) -&gt; Tensor</h4>
 <dl>
-<dt>Inputs</dt><dd>A tensor and the leaf to differentiate against.</dd>
-<dt>Returns</dt><dd>∂outputs/∂inputs, graph retained.</dd>
-<dt>Does</dt><dd>One autograd derivative with <code>create_graph=True</code>, the primitive every PDE residual is built from.</dd>
+<dt>Inputs</dt><dd>A tensor and the leaf tensor for the derivative.</dd>
+<dt>Returns</dt><dd>The derivative of the output with respect to the input. The graph stays available.</dd>
+<dt>Does</dt><dd>The function makes one derivative and keeps the graph for the next derivative.</dd>
 </dl></div>
 <div class="fn">
 <h4>_laplacian(outputs, coords, ones) -&gt; Tensor</h4>
 <dl>
-<dt>Inputs</dt><dd>A scalar field, its coordinates and a ones tensor for the gradient output.</dd>
-<dt>Returns</dt><dd>∂²/∂x² + ∂²/∂y² + ∂²/∂z² of the field.</dd>
-<dt>Does</dt><dd>Second derivatives, differentiated in the raw coordinates so they stay physical despite the feature scaling.</dd>
+<dt>Inputs</dt><dd>A field, its position tensor and a tensor of ones.</dd>
+<dt>Returns</dt><dd>The sum of the second derivatives along X, Y and Z.</dd>
+<dt>Does</dt><dd>The function calculates the Laplacian in the raw coordinates, so the value stays physical although the inputs are scaled.</dd>
 </dl></div>
 <div class="fn">
 <h4>compute_mass_balance_residuals(coords, t, out, nu, rho, D, humidity_diffusivity, ventilation, outdoor_ratio, moisture_generation_kg_s, condensation_kg_s, room_volume_m3, humidity_ref, beta, t_ambient, alpha, t_ref, c_ref=1000.0) -&gt; dict[str, Tensor]</h4>
 <dl>
-<dt>Inputs</dt><dd>The coordinate and time leaves, the seven predicted channels and every physics constant the equations need.</dd>
-<dt>Returns</dt><dd>Seven residuals: <code>continuity</code>, <code>momentum_x/y/z</code>, <code>transport</code>, <code>energy</code>, <code>humidity</code> — the last three already divided by their reference scales.</dd>
-<dt>Does</dt><dd>Evaluates the whole PDE system, including Boussinesq buoyancy on the vertical momentum and the per-point ventilation exchange of moisture.</dd>
+<dt>Inputs</dt><dd>The position and time tensors, the seven predicted channels and each physical constant of the equations.</dd>
+<dt>Returns</dt><dd>Seven residuals: <code>continuity</code>, <code>momentum_x</code>, <code>momentum_y</code>, <code>momentum_z</code>, <code>transport</code>, <code>energy</code> and <code>humidity</code>. The last three are divided by their reference value.</dd>
+<dt>Does</dt><dd>The function calculates the five equations, with buoyancy on the vertical momentum and the ventilation exchange of the moisture.</dd>
 </dl></div>
 <div class="fn">
 <h4>wall_velocity_residuals(out, normals) -&gt; dict[str, Tensor]</h4>
 <dl>
-<dt>Inputs</dt><dd>The predictions and one unit normal per wall point.</dd>
-<dt>Returns</dt><dd><code>normal</code> (the speed crossing the surface) and <code>tangential</code> (the sliding vector).</dd>
-<dt>Does</dt><dd>Splits no-penetration from no-slip so the optimiser can be paid for the failure it actually has; the two squared sum to the old single penalty.</dd>
+<dt>Inputs</dt><dd>The predictions and one unit normal for each wall point.</dd>
+<dt>Returns</dt><dd>The value <code>normal</code> across the surface and the vector <code>tangential</code> along the surface.</dd>
+<dt>Does</dt><dd>The function divides the wall velocity into penetration and slip, so the trainer can weight each failure separately.</dd>
 </dl></div>
 <div class="fn">
 <h4>window_boundary_residuals(out, coords, velocity, target_velocity, inlet_co2, gate_velocity=0.1, c_ref=1000.0) -&gt; dict[str, Tensor]</h4>
 <dl>
-<dt>Inputs</dt><dd>The predictions, a coordinate leaf, the sampled magnitudes, the ramped targets and each point's inlet CO₂.</dd>
-<dt>Returns</dt><dd>Four terms: <code>tangential</code>, <code>normal</code>, <code>inlet_co2</code>, <code>sealed_co2</code>.</dd>
-<dt>Does</dt><dd>Expresses inflow and closed-window as one smooth pair gated by <code>V/(V+V<sub>gate</sub>)</code>, so there is no state flag to learn.</dd>
+<dt>Inputs</dt><dd>The predictions, a position tensor, the sampled speeds, the ramped targets and the inlet CO2 of each point.</dd>
+<dt>Returns</dt><dd>Four terms: <code>tangential</code>, <code>normal</code>, <code>inlet_co2</code> and <code>sealed_co2</code>.</dd>
+<dt>Does</dt><dd>The function describes the open window and the closed window with one pair of gated terms, so the trainer needs no state flag.</dd>
 </dl></div>
 <div class="fn">
 <h4>door_boundary_residuals(out, target_velocity) -&gt; dict[str, Tensor]</h4>
 <dl>
 <dt>Inputs</dt><dd>The predictions and the ramped outlet speeds.</dd>
-<dt>Returns</dt><dd><code>tangential</code>, <code>normal</code>, <code>outlet_pressure</code>.</dd>
-<dt>Does</dt><dd>Pins an outlet: air leaves along −Y at the measured speed and relative pressure is zero, with no concentration imposed.</dd>
+<dt>Returns</dt><dd>Three terms: <code>tangential</code>, <code>normal</code> and <code>outlet_pressure</code>.</dd>
+<dt>Does</dt><dd>The function sets the outlet condition: air leaves along &minus;Y at the measured speed and the relative pressure is zero.</dd>
 </dl></div>
 <h3>training/openings_inputs.py</h3>
-<p class="sub" style="margin:2px 0 8px">The layout contract. These lists are written into every checkpoint, and the serving code rebuilds its vectors by name, so the two repositories cannot disagree about a column index.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This module contains the contract for the input and output names. The trainer writes the lists into each checkpoint. The twin builds its vectors by name, so the two programs cannot disagree about a column index.</p>
 <div class="fn">
 <h4>build_input_layout(num_windows, num_doors) -&gt; list[str]</h4>
 <dl>
-<dt>Inputs</dt><dd>Opening counts (6 and 2 today).</dd>
-<dt>Returns</dt><dd>The 39 ordered feature names.</dd>
-<dt>Does</dt><dd>Produces <code>x, y, z, t</code> plus one column per window (velocity, CO₂, temperature, humidity), per door, and for the centre probe.</dd>
+<dt>Inputs</dt><dd>The number of windows and the number of doors. The current room has six and two.</dd>
+<dt>Returns</dt><dd>The 39 column names in order.</dd>
+<dt>Does</dt><dd>The function makes the list in this order. The first four columns are <code>x</code>, <code>y</code>, <code>z</code> and <code>t</code>. Then come four columns for each window and four columns for each door. The last three columns belong to the centre probe.</dd>
 </dl></div>
 <div class="fn">
 <h4>probe_names(layout, quantity='co2') -&gt; list[str]</h4>
 <dl>
-<dt>Inputs</dt><dd>The layout and one of <code>co2</code>, <code>temperature</code>, <code>humidity</code>.</dd>
-<dt>Returns</dt><dd>That quantity's nine columns in probe order (centre, windows, doors).</dd>
-<dt>Does</dt><dd>Keeps the probe ordering in one place instead of index arithmetic, and refuses an unknown quantity.</dd>
+<dt>Inputs</dt><dd>The layout and one of the quantities <code>co2</code>, <code>temperature</code> or <code>humidity</code>.</dd>
+<dt>Returns</dt><dd>The nine columns of that quantity in probe order: the centre, the windows and the doors.</dd>
+<dt>Does</dt><dd>The function keeps the probe order in one place and stops with an error for an unknown quantity.</dd>
 </dl></div>
 <div class="fn">
 <h4>opening_columns(layout, kind, quantity) -&gt; list[str]</h4>
 <dl>
-<dt>Inputs</dt><dd>The layout, <code>window</code> or <code>door</code>, and a quantity.</dd>
-<dt>Returns</dt><dd>Those openings' columns in opening order.</dd>
-<dt>Does</dt><dd>Selects e.g. all six window velocities without hardcoding positions.</dd>
+<dt>Inputs</dt><dd>The layout, <code>window</code> or <code>door</code>, and one quantity.</dd>
+<dt>Returns</dt><dd>The columns of those openings in opening order.</dd>
+<dt>Does</dt><dd>The function selects, for example, the six window speed columns without a numeric index.</dd>
 </dl></div>
 <div class="fn">
 <h4>build_output_layout() -&gt; list[str]</h4>
 <dl>
-<dt>Inputs</dt><dd>Nothing.</dd>
-<dt>Returns</dt><dd><code>['u','v','w','p','co2_ppm','temperature_c','humidity_ratio']</code>.</dd>
-<dt>Does</dt><dd>Names the seven predicted channels; pressure stays because the momentum equation is meaningless without it.</dd>
+<dt>Inputs</dt><dd>None.</dd>
+<dt>Returns</dt><dd>The seven channel names.</dd>
+<dt>Does</dt><dd>The function returns <code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, <code>co2_ppm</code>, <code>temperature_c</code> and <code>humidity_ratio</code>. The pressure stays because the momentum equation needs it.</dd>
 </dl></div>
 <h3>training/geometry_utils.py</h3>
-<p class="sub" style="margin:2px 0 8px">Geometry handling, deliberately free of hardcoded planes or bounding boxes: the trainer follows a re-exported room instead of being edited for it.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This module handles the geometry. It contains no fixed plane and no fixed bounding box. When the room gets a new export, the trainer follows the new geometry.</p>
 <div class="fn">
 <h4>extract_room_domain(volume_pv) -&gt; pv.PolyData</h4>
 <dl>
-<dt>Inputs</dt><dd>The <code>RoomVolume.stl</code> dataset.</dd>
+<dt>Inputs</dt><dd>The dataset of <code>RoomVolume.stl</code>.</dd>
 <dt>Returns</dt><dd>The surface of the room body.</dd>
-<dt>Does</dt><dd>Picks the primary body — the only one, or the largest bounding box in a multi-body export.</dd>
+<dt>Does</dt><dd>The function takes the only body, or the largest body of a multi-body export.</dd>
 </dl></div>
 <div class="fn">
 <h4>split_walls_and_obstacles(walls_pv, geom_dir=None) -&gt; (pv.PolyData, list[pv.PolyData])</h4>
 <dl>
-<dt>Inputs</dt><dd>The walls dataset and the geometry directory.</dd>
-<dt>Returns</dt><dd>The wall dataset and the list of internal obstacle bodies (columns, furniture).</dd>
-<dt>Does</dt><dd>Separates the outer shell from every obstacle, including optional external obstacle files.</dd>
+<dt>Inputs</dt><dd>The wall dataset and the directory of the geometry.</dd>
+<dt>Returns</dt><dd>The wall dataset and the list of internal obstacle bodies.</dd>
+<dt>Does</dt><dd>The function separates the outer wall from the columns, from the furniture and from any external obstacle file.</dd>
 </dl></div>
 <div class="fn">
 <h4>room_boundary_surface(volume_pv, obstacle_bodies) -&gt; pv.PolyData</h4>
 <dl>
-<dt>Inputs</dt><dd>The room volume and its obstacles.</dd>
-<dt>Returns</dt><dd>The merged surface a no-slip condition belongs on.</dd>
-<dt>Does</dt><dd>Builds the boundary from the air volume's own surface plus the obstacles, instead of the shell STL whose floor and ceiling carry almost no area.</dd>
+<dt>Inputs</dt><dd>The volume of the room and the obstacle bodies.</dd>
+<dt>Returns</dt><dd>The surface for the no-slip condition.</dd>
+<dt>Does</dt><dd>The function builds the surface from the air volume and the obstacles instead of the exported wall file.</dd>
 </dl></div>
 <div class="fn">
 <h4>opening_footprints(opening_bodies) -&gt; list[tuple[int, float, float, float, float]]</h4>
 <dl>
-<dt>Inputs</dt><dd>Window and door bodies.</dd>
-<dt>Returns</dt><dd>Per opening: the wall axis plus two in-plane ranges.</dd>
-<dt>Does</dt><dd>Describes each opening as a footprint so sampled wall points inside one can be rejected.</dd>
+<dt>Inputs</dt><dd>The bodies of the windows and the doors.</dd>
+<dt>Returns</dt><dd>One record for each opening: the axis of the wall and two ranges in the plane of the wall.</dd>
+<dt>Does</dt><dd>The function describes each opening as an area, so the trainer can remove wall points inside it.</dd>
 </dl></div>
 <div class="fn">
 <h4>exclude_obstacle_volumes(interior_pts, obstacle_bodies) -&gt; (np.ndarray, int)</h4>
 <dl>
-<dt>Inputs</dt><dd>Candidate interior points and the obstacle bodies.</dd>
-<dt>Returns</dt><dd>The points outside every obstacle and how many were removed.</dd>
-<dt>Does</dt><dd>Filters collocation points out of solid geometry, with a fast radial test for the slender columns and point-in-body otherwise.</dd>
+<dt>Inputs</dt><dd>The candidate interior points and the obstacle bodies.</dd>
+<dt>Returns</dt><dd>The points outside all obstacles and the number of removed points.</dd>
+<dt>Does</dt><dd>The function removes each point inside an obstacle, with a fast radial test for a column and a containment test for another shape.</dd>
 </dl></div>
 <div class="fn">
 <h4>verify_flow_direction(windows_pv, doors_pv) -&gt; bool</h4>
 <dl>
-<dt>Inputs</dt><dd>The window and door datasets.</dd>
-<dt>Returns</dt><dd>True, or raises <code>ValueError</code>.</dd>
-<dt>Does</dt><dd>Asserts the windows are upstream of the doors in Y, which is the direction every boundary condition assumes.</dd>
+<dt>Inputs</dt><dd>The datasets of the windows and the doors.</dd>
+<dt>Returns</dt><dd>True, or an error.</dd>
+<dt>Does</dt><dd>The function checks that the windows are upstream of the doors in Y, which is the direction of each boundary condition.</dd>
 </dl></div>
 <div class="fn">
 <h4>decompose_windows(windows_pv) -&gt; (list[pv.PolyData], int)</h4>
 <dl>
-<dt>Inputs</dt><dd>The windows dataset.</dd>
-<dt>Returns</dt><dd>The bodies sorted west→east and their count.</dd>
-<dt>Does</dt><dd>Splits the sash export into individual windows in a stable order.</dd>
+<dt>Inputs</dt><dd>The dataset of the windows.</dd>
+<dt>Returns</dt><dd>The window bodies from west to east and the number of bodies.</dd>
+<dt>Does</dt><dd>The function splits the export into single windows in a stable order.</dd>
 </dl></div>
 <div class="fn">
 <h4>select_windows(windows_pv, drop_from_ends=1) -&gt; list[pv.PolyData]</h4>
 <dl>
-<dt>Inputs</dt><dd>The windows dataset and how many bodies to drop at each end.</dd>
-<dt>Returns</dt><dd>The kept bodies, west→east.</dd>
-<dt>Does</dt><dd>Selects the six windows the model uses, refusing a drop that would leave none.</dd>
+<dt>Inputs</dt><dd>The dataset of the windows and the number of bodies to remove at each end.</dd>
+<dt>Returns</dt><dd>The kept window bodies from west to east.</dd>
+<dt>Does</dt><dd>The function selects the six windows of the model and stops with an error if the removal leaves no window.</dd>
 </dl></div>
 <div class="fn">
 <h4>split_doors(doors_pv) -&gt; list[pv.PolyData]</h4>
 <dl>
-<dt>Inputs</dt><dd>The doors dataset.</dd>
-<dt>Returns</dt><dd>The door bodies, west→east.</dd>
-<dt>Does</dt><dd>Gives the two doors a deterministic order for their columns.</dd>
+<dt>Inputs</dt><dd>The dataset of the doors.</dd>
+<dt>Returns</dt><dd>The two door bodies from west to east.</dd>
+<dt>Does</dt><dd>The function gives the doors a stable order for their columns.</dd>
 </dl></div>
 <div class="fn">
 <h4>find_seated_breathing_center(volume_pv, breathing_height=1.10) -&gt; (float, float, float)</h4>
 <dl>
-<dt>Inputs</dt><dd>The room volume and a height in metres.</dd>
-<dt>Returns</dt><dd>The room centre at that height.</dd>
-<dt>Does</dt><dd>Places the centre probe on the seated breathing plane rather than at mid-room height.</dd>
+<dt>Inputs</dt><dd>The volume of the room and a height in metres.</dd>
+<dt>Returns</dt><dd>The centre of the room at this height.</dd>
+<dt>Does</dt><dd>The function puts the centre probe at the height of a seated person, not at the middle height of the room.</dd>
 </dl></div>
 <h3>training/checkpoint_utils.py</h3>
-<p class="sub" style="margin:2px 0 8px">Save/load helpers shared by every trainer in the repository.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">These helpers save a checkpoint and load a checkpoint. Each trainer in the repository uses them.</p>
 <div class="fn">
 <h4>load_checkpoint_for_training(checkpoint_path, model, optimizer=None, scheduler=None, device=cpu, resume=False, expected_in_features=None, expected_out_features=None) -&gt; (int, dict)</h4>
 <dl>
-<dt>Inputs</dt><dd>Path, model, optional optimizer and scheduler, device, resume flag and expected dimensions.</dd>
-<dt>Returns</dt><dd><code>(start_iter, metadata)</code>.</dd>
-<dt>Does</dt><dd>Warm-starts (weights only, iteration 0) or resumes (weights, Adam, scheduler), refusing a dimension mismatch.</dd>
+<dt>Inputs</dt><dd>The path, the network, the optimiser, the scheduler, the device, the resume flag and the expected sizes.</dd>
+<dt>Returns</dt><dd>A pair (start_iter, metadata).</dd>
+<dt>Does</dt><dd>The function makes a warm start or a continuation. A warm start loads the weights only and starts at iteration 0. A continuation loads the weights, the optimiser state and the scheduler state.</dd>
 </dl></div>
 <div class="fn">
 <h4>save_training_checkpoint(save_path, iteration, model, optimizer=None, scheduler=None, extra_metadata=None) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>Destination, iteration counter, model, optional optimizer/scheduler and extra keys.</dd>
-<dt>Returns</dt><dd>Nothing; writes the <code>.pth</code>.</dd>
-<dt>Does</dt><dd>Writes one dict of weights, optimizer/scheduler state and metadata — the format the dashboard's upload validates and the twin loads.</dd>
+<dt>Inputs</dt><dd>The output path, the iteration, the network, the optimiser, the scheduler and the extra keys.</dd>
+<dt>Returns</dt><dd>None. The function writes the <code>.pth</code> file.</dd>
+<dt>Does</dt><dd>The function writes one dictionary with the weights, the states and the metadata. The upload page and the twin use this format.</dd>
 </dl></div>
 <h3>training/train_parametric_openings_finetune.py</h3>
-<p class="sub" style="margin:2px 0 8px">The same model and equations, booked as stages: train from scratch, then resume the produced checkpoint with a lower lr and re-weighted terms. It duplicates the samplers above verbatim inside <code>train_stage</code>, so only what the staging adds is listed.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program uses the same network and the same equations as the base trainer. It divides the training into stages: one stage from zero, then one stage from the checkpoint of the first stage. The sampling functions are copies of the functions above, inside <code>train_stage</code>. Only the functions of the stage logic are listed here.</p>
 <div class="fn">
 <h4>TrainStage(label, start_iters, target_iters, resume_from=None, lr=None, loss_weights={}, log_name='launch.log')</h4>
 <dl>
-<dt>Inputs</dt><dd>Dataclass fields for one booked stretch of training.</dd>
-<dt>Returns</dt><dd>A frozen stage record.</dd>
-<dt>Does</dt><dd>Describes where a stage stops, what it resumes from and how loud each loss term is.</dd>
+<dt>Inputs</dt><dd>The fields of the record: the label, the first iteration, the last iteration, the source checkpoint, the learning rate, the weights and the log file.</dd>
+<dt>Returns</dt><dd>A record of one stage. The record cannot change.</dd>
+<dt>Does</dt><dd>The record describes where a stage stops, which file it resumes and the weight of each loss term.</dd>
 </dl></div>
 <div class="fn">
 <h4>run_output_dir(cfg) -&gt; str</h4>
 <dl>
-<dt>Inputs</dt><dd>The run config.</dd>
-<dt>Returns</dt><dd>The run's output directory.</dd>
-<dt>Does</dt><dd>Computes the directory once so the stage driver and the trainer cannot disagree, pinning <code>run_date</code> across midnight.</dd>
+<dt>Inputs</dt><dd>The configuration of the run.</dd>
+<dt>Returns</dt><dd>The output directory of the run.</dd>
+<dt>Does</dt><dd>The function calculates the directory once, so the stage driver and the trainer use the same path. The key <code>run_date</code> keeps one directory when a run continues after midnight.</dd>
 </dl></div>
 <div class="fn">
 <h4>checkpoint_iteration(path) -&gt; int</h4>
 <dl>
-<dt>Inputs</dt><dd>A checkpoint path.</dd>
-<dt>Returns</dt><dd>The iteration stored in it.</dd>
-<dt>Does</dt><dd>Reads a checkpoint's iteration so the next stage can be booked from where it stopped.</dd>
+<dt>Inputs</dt><dd>The path of a checkpoint.</dd>
+<dt>Returns</dt><dd>The iteration in the checkpoint.</dd>
+<dt>Does</dt><dd>The function reads the iteration, so the next stage can start at that value.</dd>
 </dl></div>
 <div class="fn">
 <h4>plan_stages(cfg) -&gt; list[TrainStage]</h4>
 <dl>
-<dt>Inputs</dt><dd>The config's <code>schedule</code> block.</dd>
-<dt>Returns</dt><dd>One fine-tune stage, or a base stage plus a fine-tune stage.</dd>
-<dt>Does</dt><dd>Turns <code>base_fraction</code>/<code>from_checkpoint</code> into the concrete stage list, validating that each stage has at least one iteration.</dd>
+<dt>Inputs</dt><dd>The block <code>schedule</code> of the configuration.</dd>
+<dt>Returns</dt><dd>One stage for a fine-tune, or two stages for a run from zero.</dd>
+<dt>Does</dt><dd>The function makes the stage list from <code>base_fraction</code> or <code>from_checkpoint</code> and checks that each stage has at least one iteration.</dd>
 </dl></div>
 <div class="fn">
 <h4>describe_stage(stage, start) -&gt; str</h4>
 <dl>
-<dt>Inputs</dt><dd>A stage and the iteration it starts at.</dd>
-<dt>Returns</dt><dd>A one-line description.</dd>
-<dt>Does</dt><dd>Logs what the stage is about to do, including its lr and weights.</dd>
+<dt>Inputs</dt><dd>A stage and its first iteration.</dd>
+<dt>Returns</dt><dd>One line of text.</dd>
+<dt>Does</dt><dd>The function gives the log line: the range of iterations, the source checkpoint, the learning rate and the weights.</dd>
 </dl></div>
 <div class="fn">
 <h4>train_stage(cfg, stage) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>The config and one booked stage.</dd>
-<dt>Returns</dt><dd>Nothing; writes checkpoints, snapshots and logs into the run directory.</dd>
-<dt>Does</dt><dd>Runs the loop for that stage's iteration range, resuming weights and Adam state when the stage names a checkpoint.</dd>
+<dt>Inputs</dt><dd>The configuration and one stage.</dd>
+<dt>Returns</dt><dd>None. The function writes checkpoints, snapshots and logs into the directory of the run.</dd>
+<dt>Does</dt><dd>The function runs the loop for the range of the stage. It resumes the weights and the state of Adam when the stage names a checkpoint.</dd>
 </dl></div>
 <div class="fn">
 <h4>main(cfg) -&gt; None</h4>
 <dl>
-<dt>Inputs</dt><dd>The Hydra config (<code>config_openings_finetune.yaml</code>).</dd>
-<dt>Returns</dt><dd>Nothing.</dd>
-<dt>Does</dt><dd>Plans the stages and runs them in order, one after the other.</dd>
+<dt>Inputs</dt><dd>The Hydra configuration from <code>config_openings_finetune.yaml</code>.</dd>
+<dt>Returns</dt><dd>None.</dd>
+<dt>Does</dt><dd>The function plans the stages and runs each stage in sequence.</dd>
 </dl></div>
 
-<h2 id="checkpoint">8. The checkpoint contract</h2>
-<p>One dict, written by <code>torch.save</code>. Metadata is plain Python types only — never a
-<code>DictConfig</code>, or every future loader would depend on OmegaConf.</p>
+<h2 id="checkpoint">8. Checkpoint contents</h2>
+<p>A checkpoint is one dictionary that <code>torch.save</code> writes. The metadata contains basic Python
+types only. The trainer does not write an OmegaConf object into a checkpoint, because each future reader
+would then need OmegaConf.</p>
 
 <table>
 <thead><tr><th>Key</th><th>Content</th></tr></thead>
 <tbody>
-<tr><td><code>iteration</code></td><td>how far the run got</td></tr>
-<tr><td><code>model_state_dict</code></td><td>weights (~1.1 M parameters for 6×512)</td></tr>
-<tr><td><code>optimizer_state_dict</code></td><td>Adam moments and step</td></tr>
-<tr><td><code>scheduler_state_dict</code></td><td><code>None</code> — there is no scheduler</td></tr>
-<tr><td><code>model_config</code></td><td><code>in_features, out_features, num_layers, layer_size, activation, skip_connections, weight_norm</code></td></tr>
-<tr><td><code>input_layout</code>, <code>output_layout</code></td><td>the 39 column names and the 7 channel names</td></tr>
-<tr><td><code>input_scale</code>, <code>input_offset</code></td><td>the per-column scaling pairs</td></tr>
-<tr><td><code>humidity_output_scale</code></td><td>0.01 — undo the output scaling</td></tr>
-<tr><td><code>bounds</code>, <code>center</code>, <code>t_max</code></td><td>room extents, room centre, horizon</td></tr>
-<tr><td><code>probe_positions</code>, <code>probe_source</code></td><td>the nine points and whether they were explicit or derived</td></tr>
-<tr><td><code>window_centers</code>, <code>window_bounds</code>, <code>door_centers</code>, <code>door_bounds</code></td><td>opening geometry</td></tr>
-<tr><td><code>num_windows</code>, <code>num_doors</code>, <code>dropped_window_bodies</code></td><td>6, 2, 2</td></tr>
-<tr><td><code>beta</code>, <code>t_ambient</code>, <code>t_alpha</code>, <code>t_ref_scale</code>, <code>c_ref</code>,
-<code>humidity_ref_kg_per_kg</code>, <code>humidity_diffusivity</code>, <code>pressure_pa</code>,
-<code>moisture_generation_kg_s</code>, <code>condensation_kg_s</code>, <code>room_volume_m3</code></td>
-<td>the physics constants the residuals were built with</td></tr>
-<tr><td><code>input_ranges</code></td><td>what each input is valid for — the twin warns instead of extrapolating silently</td></tr>
-<tr><td><code>loss_weights</code>, <code>point_counts</code>, <code>flat_lr</code>, <code>closed_probability</code>, <code>gate_velocity</code>, <code>tau_ramp</code></td>
-<td>the recipe the run used, for reproducing or comparing it</td></tr>
+<tr><td><code>iteration</code></td><td>The number of the last finished iteration.</td></tr>
+<tr><td><code>model_state_dict</code></td><td>The weights. The served network has 1 337 351 of them.</td></tr>
+<tr><td><code>optimizer_state_dict</code></td><td>The state of Adam: two moments for each weight and the step counter.</td></tr>
+<tr><td><code>scheduler_state_dict</code></td><td><code>None</code>. The trainer uses no scheduler.</td></tr>
+<tr><td><code>model_config</code></td><td>The size and the form of the network: <code>in_features</code>,
+<code>out_features</code>, <code>num_layers</code>, <code>layer_size</code>, <code>activation</code>,
+<code>skip_connections</code>, <code>weight_norm</code>.</td></tr>
+<tr><td><code>input_layout</code></td><td>The 39 column names in order. Section 2 gives the names.</td></tr>
+<tr><td><code>output_layout</code></td><td>The 7 channel names in order.</td></tr>
+<tr><td><code>input_scale</code>, <code>input_offset</code></td><td>One scale and one offset for each column.</td></tr>
+<tr><td><code>humidity_output_scale</code></td><td>0.01. The twin divides the humidity channel by this value.</td></tr>
+<tr><td><code>bounds</code>, <code>center</code>, <code>t_max</code></td><td>The limits of the room, the
+centre of the room and the horizon of 300 s.</td></tr>
+<tr><td><code>probe_positions</code>, <code>probe_source</code></td><td>The nine positions and the value
+<code>explicit</code> or <code>derived</code>.</td></tr>
+<tr><td><code>window_centers</code>, <code>window_bounds</code>, <code>door_centers</code>, <code>door_bounds</code></td>
+<td>The geometry of the openings. The twin uses these values to draw the markers and to place the probes.</td></tr>
+<tr><td><code>num_windows</code>, <code>num_doors</code>, <code>dropped_window_bodies</code></td>
+<td>6, 2 and 2. The trainer does not use the two outermost window bodies.</td></tr>
+<tr><td><code>beta</code>, <code>t_ambient</code>, <code>t_alpha</code>, <code>t_ref_scale</code>,
+<code>c_ref</code>, <code>humidity_ref_kg_per_kg</code>, <code>humidity_diffusivity</code>,
+<code>pressure_pa</code>, <code>moisture_generation_kg_s</code>, <code>condensation_kg_s</code>,
+<code>room_volume_m3</code></td>
+<td>The physical constants that the trainer used for the residuals.</td></tr>
+<tr><td><code>input_ranges</code></td><td>The valid range of each input. The twin compares a request with
+these ranges.</td></tr>
+<tr><td><code>loss_weights</code>, <code>point_counts</code>, <code>flat_lr</code>,
+<code>closed_probability</code>, <code>gate_velocity</code>, <code>tau_ramp</code></td>
+<td>The recipe of the run. These values let you reproduce the run or compare it with another run.</td></tr>
 </tbody></table>
 
-<p>Because the layout, the scaling and the probe order travel inside the file, the serving code
-(<code>digital_twin/model/pinn_model.py</code>) rebuilds the input vector by name and applies the identical
-transform. A checkpoint with an unknown <code>output_layout</code> channel is loaded and the channel is
-reported, not silently dropped.</p>
+<p>The layout, the scaling pairs and the probe order are inside the file. For this reason, the twin
+(<code>digital_twin/model/pinn_model.py</code>) rebuilds the input vector by name and applies the same
+transform. If a checkpoint has a channel in <code>output_layout</code> that the twin does not know, the twin
+loads the checkpoint and reports the channel. The twin does not drop the channel without a message.</p>
 
 
-<h2 id="judging">9. Judging a run</h2>
-<p>A loss curve alone does not tell you whether the field is real. Three read-only scripts answer the three
-questions a run raises, and none of them write into a run directory.</p>
+<h2 id="judging">9. How to check a run</h2>
+<p>A loss curve alone does not show whether the field is correct. Three read-only scripts answer the three
+questions of a run. None of these scripts writes into the directory of the run.</p>
 
 <table>
 <thead><tr><th>Question</th><th>Script</th></tr></thead>
 <tbody>
-<tr><td>Is it still learning, and which term carries the loss?</td>
+<tr><td>Does the loss decrease, and which term controls the value?</td>
 <td><code>python scripts/loss_trend.py RUN... --since 24000 --compare 22000:24000</code></td></tr>
-<tr><td>Does the field vary, respond to the openings, and stay in range?</td>
+<tr><td>Does the field change, does it answer the openings, and does it stay in range?</td>
 <td><code>python scripts/eval_checkpoint.py CHECKPOINT.pth --resolution 16</code></td></tr>
-<tr><td>Did a fine-tune move only what it was allowed to?</td>
+<tr><td>Did the fine-tune change only the tensors that it was permitted to change?</td>
 <td><code>python scripts/verify_freeze.py SOURCE.pth FINE.pth --allowed layers.3.</code></td></tr>
 </tbody></table>
 
-<p>Two readings matter most. A <b>zero input response</b> means the network ignores its inputs — that is the
-2026-11-28 failure mode, and it looks like a healthy loss. A face whose mean speed is <i>higher</i> than the
-interior means the no-slip condition is failing in physical units, which is what the wall residual reports as
-tangential slip.</p>
+<p>Two results need your attention. The first result is a response of zero to a change of the inputs. A
+response of zero means that the network ignores its inputs. This failure occurred in the run of
+2026-11-28, and the loss looked correct at that time.</p>
 
-<p>Before a long run, the geometry and residual guard:</p>
+<p>The second result is a wall face with a mean speed that is higher than the mean speed of the interior.
+Such a value shows that the no-slip condition fails in physical units. The wall residual reports the same
+failure as a tangential term.</p>
+
+<p>Before a long run, start the guard for the geometry and the residuals:</p>
 <pre><code>.venv/bin/python training/verify_openings_setup.py</code></pre>
 
 
-<h2 id="limits">10. Known limits</h2>
+<h2 id="limits">10. Limits</h2>
 <ul>
-<li><b>Boundary layer.</b> With ~0.7 m cells the tangential wall residual does not improve at any weight
-(measured: 0.12 regardless). It is reported, not optimised.</li>
-<li><b>No source terms.</b> Occupancy is not predicted and nothing generates CO<sub>2</sub> or moisture, so a
-room that fills with people is only captured through what the probes measure at <i>t</i> = 0.</li>
-<li><b>Five minutes.</b> Beyond <code>t_max</code> the network extrapolates; the API refuses rather than
-answering.</li>
-<li><b>Nine points is all the initial condition has.</b> The field between them is inferred from the physics,
-not observed.</li>
-<li><b>Effective diffusivities.</b> ν, D, α and D<sub>h</sub> are ~0.005–0.01 m²/s, two orders above air's
-molecular values, so a coarse grid can resolve transport at all. They are model constants, not measurements.</li>
-<li><b>The trainer's module docstring is stale.</b> It still describes an occupancy output and the
-conservative CO<sub>2</sub> form; the code below <code>openings_physics.py</code> and this document describe
-what actually runs.</li>
+<li><b>Boundary layer.</b> One cell of the grid has a size of approximately 0.7 m. The tangential wall
+residual did not decrease at any weight. The measured value stayed at 0.12. The trainer records this term
+and does not optimise it.</li>
+<li><b>No source terms.</b> The network does not predict a number of persons. Nothing adds CO2 and nothing
+adds water. The model sees a room that fills with persons only through the values that the probes measure
+at time zero.</li>
+<li><b>Five minutes.</b> Behind 300 s the network extrapolates. The application programming interface
+refuses such a request.</li>
+<li><b>Nine points are the whole initial condition.</b> The field between the probes comes from the
+equations, not from a measurement.</li>
+<li><b>Effective diffusivities.</b> The values of &nu;, <i>D</i>, &alpha; and <i>D</i><sub>h</sub> are
+between 0.005 and 0.01 m&sup2;/s. These values are approximately two orders of magnitude above the
+molecular values of air. The trainer uses them because a coarse grid cannot resolve the transport with the
+molecular values. These values are constants of the model, not measurements.</li>
+<li><b>The module docstring of the trainer is out of date.</b> The docstring still describes an occupancy
+output and the conservative form of the CO2 equation. The code and this document describe the advective
+form and the seven channels.</li>
 </ul>
 
 </main>
