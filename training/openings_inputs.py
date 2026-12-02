@@ -23,8 +23,14 @@ PROBE_COUNT = 9
 PROBE_QUANTITIES = ("co2", "temperature", "humidity")
 
 
-def build_input_layout(num_windows: int, num_doors: int) -> List[str]:
+def build_input_layout(
+    num_windows: int, num_doors: int, with_occupants: bool = False
+) -> List[str]:
     """Return the ordered feature names for the openings model.
+
+    ``with_occupants`` appends ``n_people`` as the last column: the count the model is asked about,
+    0-60. It is last so a 39-column checkpoint's names stay a prefix of a 40-column one, and a diff of
+    the two layouts stays readable.
 
     ``x, y, z, t`` plus 35 measured columns:
 
@@ -49,6 +55,8 @@ def build_input_layout(num_windows: int, num_doors: int) -> List[str]:
             layout += [f"door_{index}_velocity" for index in range(1, num_doors + 1)]
         layout += [f"door_{index}_{quantity}" for index in range(1, num_doors + 1)]
     layout += [f"probe_0_{quantity}" for quantity in PROBE_QUANTITIES]
+    if with_occupants:
+        layout.append("n_people")
     return layout
 
 

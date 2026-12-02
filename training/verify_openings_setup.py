@@ -185,6 +185,15 @@ def check_layout() -> None:
         f"{len(layout) - 4} measurement columns",
     )
 
+    wide = build_input_layout(num_windows=6, num_doors=2, with_occupants=True)
+    check("the occupancy layout is 40 columns", len(wide) == 40, str(len(wide)))
+    check("n_people is the last column", wide[-1] == "n_people", wide[-1])
+    check(
+        "the occupancy layout is the base layout plus one column",
+        wide[:-1] == layout,
+        str(wide[-2:]),
+    )
+
     co2_probes = probe_names(layout, "co2")
     temperature_probes = probe_names(layout, "temperature")
     humidity_probes = probe_names(layout, "humidity")
@@ -389,6 +398,42 @@ def check_feature_scaling() -> None:
     )
     check("one scale per feature", len(scale) == len(layout) == len(offset), str(len(scale)))
 
+    # The occupancy layout adds n_people, which needs its own range and otherwise must fail loudly.
+    wide = build_input_layout(num_windows=6, num_doors=2, with_occupants=True)
+    wide_scale, wide_offset = feature_scaling(
+        wide,
+        room_bounds(),
+        t_max=300.0,
+        probe_co2_ppm=(388.0, 3759.0),
+        probe_temperature_c=(15.9, 30.6),
+        probe_humidity_pct=(15.4, 63.9),
+        velocity=(0.0, 5.0),
+        max_people=60.0,
+    )
+    people_index = wide.index("n_people")
+    check(
+        "0 people maps to -1",
+        abs(0.0 * wide_scale[people_index] + wide_offset[people_index] + 1.0) < 1e-9,
+    )
+    check(
+        "60 people maps to +1",
+        abs(60.0 * wide_scale[people_index] + wide_offset[people_index] - 1.0) < 1e-9,
+    )
+    try:
+        feature_scaling(
+            wide,
+            room_bounds(),
+            t_max=300.0,
+            probe_co2_ppm=(388.0, 3759.0),
+            probe_temperature_c=(15.9, 30.6),
+            probe_humidity_pct=(15.4, 63.9),
+            velocity=(0.0, 5.0),
+        )
+    except ValueError:
+        check("a layout with n_people and no range fails", True)
+    else:
+        check("a layout with n_people and no range fails", False, "no ValueError")
+
     x_min, x_max, y_min, y_max, z_min, z_max = room_bounds()
     high = {
         "x": x_max,
@@ -449,6 +494,183 @@ def check_feature_scaling() -> None:
     )
 
 
+def check_people_sources() -> None:
+    """A count must become the three rates, and the residual must react to each of them."""
+    import torch
+
+    from training.openings_physics import compute_mass_balance_residuals
+    from training.openings_sources import gaussian_source_shape, people_sources, zone_source
+
+    x_min, x_max, y_min, y_max, z_min, z_max = room_bounds()
+    volume = (x_max - x_min) * (y_max - y_min) * (z_max - z_min)
+    check("the room volume is 444.8 m3", abs(volume - 444.8) < 1.0, f"{volume:.1f}")
+
+    counts = torch.tensor([[0.0], [5.0], [30.0], [60.0]])
+    rates = people_sources(counts, 444.8)
+    check(
+        "CO2 per person is 0.0123 ppm/s in this room",
+        abs(float(rates.co2_ppm_s[1]) / 5.0 - 0.01228) < 1e-4,
+        f"{float(rates.co2_ppm_s[1]) / 5.0:.5f} ppm/s",
+    )
+    check(
+        "heat per person is 1.4e-4 K/s in this room",
+        abs(float(rates.temperature_k_s[1]) / 5.0 - 1.398e-4) < 2e-6,
+        f"{float(rates.temperature_k_s[1]) / 5.0:.2e} K/s",
+    )
+    check(
+        "thirty people add 111 ppm in 300 s",
+        abs(float(rates.co2_ppm_s[2]) * 300.0 - 110.6) < 1.0,
+        f"{float(rates.co2_ppm_s[2]) * 300.0:.1f} ppm",
+    )
+    check("no people means no source", float(rates.co2_ppm_s[0]) == 0.0)
+
+    centre = (7.79, 4.57, 1.10)
+    grid = torch.stack(
+        torch.meshgrid(
+            torch.linspace(x_min + 0.01, x_max - 0.01, 40),
+            torch.linspace(y_min + 0.01, y_max - 0.01, 30),
+            torch.linspace(z_min + 0.01, z_max - 0.01, 20),
+            indexing="ij",
+        ),
+        dim=-1,
+    ).reshape(-1, 3)
+    normaliser = float(gaussian_source_shape(grid, centre, 2.5).mean())
+    check("the zone shape has a positive mean", normaliser > 0.0, f"{normaliser:.3e}")
+    field = zone_source(
+        grid, centre, 2.5, rates.co2_ppm_s[2].expand(grid.shape[0], 1), normaliser
+    )
+    check(
+        "the field averages to the rate",
+        abs(float(field.mean()) - float(rates.co2_ppm_s[2])) < 0.01 * float(rates.co2_ppm_s[2]),
+        f"{float(field.mean()):.4f} ppm/s",
+    )
+
+    coords = torch.rand(64, 3, dtype=torch.float32) * torch.tensor([15.5, 9.1, 3.1])
+    coords.requires_grad_(True)
+    t = (torch.rand(64, 1, dtype=torch.float32) * 300.0).requires_grad_(True)
+    out = torch.cat(
+        [
+            0.2 * torch.sin(coords[:, 1:2]) + 0.0 * t,
+            -0.4 + 0.0 * t,
+            0.1 * torch.cos(coords[:, 2:3]) + 0.0 * t,
+            0.0 * t,
+            800.0 + 100.0 * torch.sin(coords[:, 0:1] / 3.0) + 0.5 * t,
+            21.0 + 0.2 * torch.sin(coords[:, 0:1] / 4.0) + 0.0 * t,
+            0.007 + 0.0 * t,
+        ],
+        dim=1,
+    )
+    shared = dict(
+        coords=coords,
+        t=t,
+        out=out,
+        nu=0.01,
+        rho=1.0,
+        D=0.005,
+        humidity_diffusivity=0.005,
+        ventilation=torch.zeros(64, 1),
+        outdoor_ratio=torch.zeros(64, 1),
+        moisture_generation_kg_s=0.0,
+        condensation_kg_s=0.0,
+        room_volume_m3=444.8,
+        humidity_ref=0.002,
+        beta=0.0334,
+        t_ambient=21.0,
+        alpha=0.005,
+        t_ref=5.0,
+        c_ref=1000.0,
+    )
+    base = compute_mass_balance_residuals(**shared)
+    co2_driven = compute_mass_balance_residuals(
+        **shared,
+        co2_source_ppm_s=zone_source(
+            coords, centre, 2.5, rates.co2_ppm_s[2], normaliser
+        ),
+    )
+    temperature_driven = compute_mass_balance_residuals(
+        **shared,
+        temperature_source_k_s=zone_source(
+            coords, centre, 2.5, rates.temperature_k_s[2], normaliser
+        ),
+    )
+    moisture_driven = compute_mass_balance_residuals(
+        **{**shared, "moisture_generation_kg_s": rates.moisture_kg_s[2]}
+    )
+    check(
+        "a CO2 source changes the transport residual",
+        float(torch.max(torch.abs(co2_driven["transport"] - base["transport"])).detach()) > 1e-4,
+    )
+    check(
+        "a temperature source changes the energy residual",
+        float(torch.max(torch.abs(temperature_driven["energy"] - base["energy"])).detach()) > 1e-5,
+    )
+    check(
+        "moisture generation changes the humidity residual",
+        float(torch.max(torch.abs(moisture_driven["humidity"] - base["humidity"])).detach()) > 1e-5,
+    )
+
+
+def check_window_sampling() -> None:
+    """The draws must hit their stated probabilities, and the reweighting must favour rare states."""
+    import torch
+
+    from training.openings_sampling import WindowHistogram, WindowSampling
+
+    sampler = WindowSampling(
+        num_windows=6,
+        closed_probability=0.4,
+        hot_threshold=25,
+        hot_all_closed_probability=0.5,
+        bucket_width=10,
+        fine_tune_cap=10.0,
+    )
+    torch.manual_seed(0)
+    draw = 20000
+
+    cool = sampler.draw(torch.full((draw, 1), 10.0))
+    rate = float((sampler.open_windows(cool) == 0).float().mean())
+    check(
+        "a small room has every window shut at 0.4**6",
+        abs(rate - 0.4**6) < 0.002,
+        f"{rate:.4f} vs {0.4**6:.4f}",
+    )
+
+    hot = sampler.draw(torch.full((draw, 1), 30.0))
+    hot_rate = float((sampler.open_windows(hot) == 0).float().mean())
+    expected = 0.5 + 0.5 * 0.4**6
+    check(
+        "a full room is shut more often",
+        abs(hot_rate - expected) < 0.02,
+        f"{hot_rate:.3f} vs {expected:.3f}",
+    )
+
+    histogram = WindowHistogram(bucket_width=10)
+    histogram.counts[(2, 0)] = 1000  # 20-29 people, every window shut
+    histogram.counts[(2, 6)] = 1  # 20-29 people, every window open
+    weights = histogram.weights(num_states=7, cap=10.0)
+    ratio = float(weights[2, 6]) / float(weights[2, 0])
+    check("the rare state weighs more", ratio > 5.0, f"{ratio:.2f}x")
+    check("the weight ratio is capped at fine_tune_cap", ratio <= 10.0 * 1.0001, f"{ratio:.2f}x")
+
+    weighted = sampler.draw(torch.full((draw, 1), 25.0), weights=weights)
+    weighted_rate = float((sampler.open_windows(weighted) == 6).float().mean())
+    base_rate = 0.6**6
+    check(
+        "the reweighted draw picks the rare state more often",
+        weighted_rate > 2.0 * base_rate,
+        f"{weighted_rate:.3f} vs {base_rate:.3f}",
+    )
+    counts = sampler.open_windows(weighted)
+    check("every state stays between 0 and 6", int(counts.min()) >= 0 and int(counts.max()) <= 6)
+
+    path = Path("/tmp/sampling_histogram_check.csv")
+    if path.exists():
+        path.unlink()
+    histogram.write_csv(str(path), iteration=1000, stage="base")
+    back = WindowHistogram.read_csv(str(path), stage="base")
+    check("the histogram round-trips", back.counts == histogram.counts, str(len(back.counts)))
+
+
 def main() -> None:
     check_geometry()
     check_probes()
@@ -456,6 +678,8 @@ def main() -> None:
     check_physics()
     check_layout()
     check_residual_magnitude()
+    check_people_sources()
+    check_window_sampling()
     check_feature_scaling()
     print("\nAll openings-model setup checks passed.")
 

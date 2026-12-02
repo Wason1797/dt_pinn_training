@@ -153,6 +153,7 @@ def feature_scaling(
     probe_temperature_c: Tuple[float, float],
     probe_humidity_pct: Tuple[float, float],
     velocity: Tuple[float, float],
+    max_people: float = 0.0,
 ) -> Tuple[List[float], List[float]]:
     """Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.
 
@@ -171,6 +172,9 @@ def feature_scaling(
         "y": (float(bounds[2]), float(bounds[3])),
         "z": (float(bounds[4]), float(bounds[5])),
         "t": (0.0, float(t_max)),
+        # Present only for the occupancy model; the empty range makes a layout that names the column
+        # without passing `max_people` fail below instead of dividing by zero.
+        "n_people": (0.0, float(max_people)),
     }
 
     scales: List[float] = []
@@ -227,7 +231,7 @@ def compute_mass_balance_residuals(
     humidity_diffusivity: float,
     ventilation: torch.Tensor,
     outdoor_ratio: torch.Tensor,
-    moisture_generation_kg_s: float,
+    moisture_generation_kg_s: torch.Tensor | float,
     condensation_kg_s: float,
     room_volume_m3: float,
     humidity_ref: float,
@@ -236,6 +240,8 @@ def compute_mass_balance_residuals(
     alpha: float,
     t_ref: float,
     c_ref: float = 1000.0,
+    co2_source_ppm_s: torch.Tensor | float = 0.0,
+    temperature_source_k_s: torch.Tensor | float = 0.0,
 ) -> Dict[str, torch.Tensor]:
     """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
 
@@ -314,16 +320,19 @@ def compute_mass_balance_residuals(
         - beta * (temperature - t_ambient)
     )
 
-    # 5. CO2 dispersion, advective form and no source: Dc/Dt - D lap(c) = 0
-    res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c) / c_ref
+    # 5. CO2 dispersion, advective form. `co2_source_ppm_s` is what the people exhale at each point,
+    #    in ppm/s; it is zero by default, which reproduces the sourceless equation exactly.
+    res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c - co2_source_ppm_s) / c_ref
 
-    # 6. Energy: DT/Dt - alpha lap(T) = 0
+    # 6. Energy: DT/Dt - alpha lap(T) = 0, plus the sensible heat of the people as
+    #    `temperature_source_k_s`, in K/s at each point (zero by default).
     res_energy = (
         temperature_t
         + u * temperature_x
         + v * temperature_y
         + w * temperature_z
         - alpha * laplace_temperature
+        - temperature_source_k_s
     ) / t_ref
 
     # 7. Humidity ratio balance (kg/kg), the room's moisture mass balance:
