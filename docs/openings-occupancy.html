@@ -1,0 +1,689 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The occupancy openings model: CO2 and heat from the people</title>
+<style>
+:root{
+  --ink:#16202b; --muted:#55636f; --line:#dde4eb; --bg:#fff; --panel:#f5f8fa;
+  --accent:#0f6b62; --accent-soft:#e7f3f1; --warn:#9a4b07; --warn-soft:#fdf4e9;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:0 26px;display:grid;
+  grid-template-columns:236px minmax(0,1fr);gap:40px}
+nav{position:sticky;top:0;align-self:start;padding:26px 0;font-size:13px}
+nav .brand{font-weight:700;margin-bottom:12px;font-size:13.5px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0 3px 10px;
+  border-left:2px solid transparent}
+nav a:hover{color:var(--accent);border-left-color:var(--accent)}
+main{padding:30px 0 90px;min-width:0}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:40px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:24px 0 6px}
+p{margin:9px 0}
+ul,ol{margin:9px 0;padding-left:22px}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);
+  border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:12px 14px;overflow-x:auto;font-size:12.5px;line-height:1.5}
+pre code{background:none;border:0;padding:0}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+caption{caption-side:top;text-align:left;color:var(--muted);font-size:12.5px;padding:0 0 6px}
+td.tight code{white-space:nowrap}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:13px 16px;margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;
+  font-size:16px;line-height:2.05;overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+  letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.warn{border-left:3px solid var(--warn);background:var(--warn-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.fn{border:1px solid var(--line);border-radius:8px;padding:11px 14px;margin:10px 0}
+.fn h4{margin:0;font-family:var(--mono);font-size:13px;font-weight:600;
+  color:var(--accent);word-break:break-word}
+.fn dl{display:grid;grid-template-columns:74px minmax(0,1fr);gap:2px 12px;
+  margin:7px 0 0;font-size:13.8px}
+.fn dt{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em;
+  padding-top:3px}
+.fn dd{margin:0}
+.pipe{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:14px 0;font-size:12.8px}
+.pipe span{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:4px 11px}
+.pipe b{color:var(--muted);font-weight:400}
+@media (max-width:900px){
+  .wrap{grid-template-columns:1fr;gap:0}
+  nav{position:static;border-bottom:1px solid var(--line);padding:14px 0}
+  nav a{display:inline-block;border-left:0;padding:2px 10px 2px 0}
+}
+@media print{nav{display:none}.wrap{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+<div class="brand">Occupancy model</div>
+<a href="#terms">Terms</a>
+<a href="#model">1. What this model is</a>
+<a href="#people">2. The people</a>
+<a href="#equations">3. The equations</a>
+<a href="#sampling">4. Sampling the window states</a>
+<a href="#iteration">5. One iteration</a>
+<a href="#functions">6. Function reference</a>
+<a href="#checkpoint">7. Checkpoint contents</a>
+<a href="#serving">8. Serving</a>
+<a href="#limits">9. Limits</a>
+<a href="training.html">The base training document</a>
+</nav>
+<main>
+
+<h1>The occupancy openings model</h1>
+<p class="sub">A second openings model. The people in the room are an input, and their CO2, heat and
+water vapour are source terms. Trainer: <code>training/train_parametric_openings_occupancy.py</code>.
+Config: <code>config_openings_occupancy.yaml</code>.</p>
+
+<div class="note">
+<strong>One sentence.</strong> The base openings model learns how air, CO2, heat and vapour move in the
+room. This model also learns how much CO2 and heat the people add, because the count is given to the
+network as the 40th input.
+</div>
+
+<h2 id="terms">Terms</h2>
+<table>
+<caption>Table 1. The words this document uses.</caption>
+<thead><tr><th>Term</th><th>Meaning here</th></tr></thead>
+<tbody>
+<tr><td>Occupant</td><td>One person in the room. The model does not predict where a person sits. It
+receives only the number of people.</td></tr>
+<tr><td>Source rate</td><td>The amount that the people add in one second. Three rates exist, one for
+CO2, one for sensible heat and one for water vapour.</td></tr>
+<tr><td>Zone</td><td>The volume where the sources are placed. It is a Gaussian around the seated
+breathing centre of the room.</td></tr>
+<tr><td>Residual</td><td>The amount by which a prediction fails an equation. It is zero when the
+prediction is a solution. The loss is the mean square of the residuals.</td></tr>
+<tr><td>Open-window count</td><td>How many of the six windows are open, from 0 to 6. Which windows
+are open is a separate draw.</td></tr>
+<tr><td>Bucket</td><td>A group of people counts. The buckets are 0-9, 10-19, 20-29 and so on.</td></tr>
+<tr><td>Base stage</td><td>Iterations 0 to 30 000, learning rate 1e-3.</td></tr>
+<tr><td>Fine-tune stage</td><td>Iterations 30 000 to 60 000, learning rate 2e-4. It reweights the
+window states that the base stage saw too rarely.</td></tr>
+<tr><td>Histogram</td><td>A file of counts. It says how many cases of each bucket and each
+open-window count the run drew.</td></tr>
+</tbody>
+</table>
+
+<h2 id="model">1. What this model is</h2>
+
+<p>The model is a fully connected network. It maps 40 numbers to 7 numbers. The 40 numbers describe
+one point in the room at one time. The 7 numbers are the state of the air at that point.</p>
+
+<div class="eq">
+<span class="tag">Mapping</span>
+(x, y, z, t, 35 measured columns, n people) &nbsp;&rarr;&nbsp; (u, v, w, p, CO2, T, W)
+</div>
+
+<table>
+<caption>Table 2. The 40 input columns, in the order of <code>input_layout</code>.</caption>
+<thead><tr><th>Count</th><th>Columns</th><th>Unit</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>4</td><td class="tight"><code>x</code>, <code>y</code>, <code>z</code>, <code>t</code></td>
+<td>m, m, m, s</td><td>The point and the time</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_velocity</code> … <code>window_6_velocity</code></td>
+<td>m/s</td><td>The window state and a speed draw</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_co2</code> … <code>window_6_co2</code></td>
+<td>ppm</td><td>Outdoor air</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_temperature</code> … <code>window_6_temperature</code></td>
+<td>°C</td><td>Outdoor air</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_humidity</code> … <code>window_6_humidity</code></td>
+<td>%RH</td><td>Outdoor air</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_velocity</code>, <code>door_2_velocity</code></td>
+<td>m/s</td><td>Internal transfer</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_co2</code>, <code>door_2_co2</code></td>
+<td>ppm</td><td>Neighbouring room</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_temperature</code>, <code>door_2_temperature</code></td>
+<td>°C</td><td>Neighbouring room</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_humidity</code>, <code>door_2_humidity</code></td>
+<td>%RH</td><td>Neighbouring room</td></tr>
+<tr><td>3</td><td class="tight"><code>probe_0_co2</code>, <code>probe_0_temperature</code>,
+<code>probe_0_humidity</code></td><td>ppm, °C, %RH</td><td>The sensor at the centre</td></tr>
+<tr><td>1</td><td class="tight"><code>n_people</code></td><td>people</td><td>The user, or a draw during
+training from 0 to 60</td></tr>
+</tbody>
+</table>
+
+<table>
+<caption>Table 3. The 7 output channels.</caption>
+<thead><tr><th>Channel</th><th>Unit</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td class="tight"><code>u</code>, <code>v</code>, <code>w</code></td><td>m/s</td>
+<td>Air velocity along x, y and z</td></tr>
+<tr><td class="tight"><code>p</code></td><td>Pa</td><td>Pressure, minus the hydrostatic part</td></tr>
+<tr><td class="tight"><code>co2_ppm</code></td><td>ppm</td><td>CO2 concentration</td></tr>
+<tr><td class="tight"><code>temperature_c</code></td><td>°C</td><td>Air temperature</td></tr>
+<tr><td class="tight"><code>humidity_ratio</code></td><td>kg/kg</td><td>Water vapour per kg of dry air</td></tr>
+</tbody>
+</table>
+
+<p>The trainable part has six hidden layers of 412 units with the tanh activation, and 870 563
+parameters at the settings in the config file. The layer width is <code>arch.layer_size</code>. The
+number of inputs changes with the model, so the first layer of the occupancy model has 40 rows
+instead of 39.</p>
+
+<p class="warn">The file format does not change. <code>save_training_checkpoint()</code> writes the same
+dictionary. The layout gains one name, and the metadata gains the people block. A loader reads both
+models with the same code.</p>
+
+<h2 id="people">2. The people</h2>
+
+<p>Light seated work is about 1.2 met. That is 58 W of heat for each person, 75 W for a person that
+moves a little. The model uses 75 W, and a CO2 output of about 18 litres per hour. The three rates
+follow from these numbers and from the room volume.</p>
+
+<table>
+<caption>Table 4. What one person adds, in the units of each equation.</caption>
+<thead><tr><th>Quantity</th><th>Per person, per second</th><th>Derivation</th></tr></thead>
+<tbody>
+<tr><td>CO2</td><td class="tight">0.010 g/s = 0.0123 ppm/s</td>
+<td>18 L/h at 24.05 L/mol is 7.47e-4 mol/s, times 44.01 g/mol</td></tr>
+<tr><td>Sensible heat</td><td class="tight">75 W = 1.398e-4 K/s</td>
+<td>75 W divided by 1.2 kg/m³, 1005 J/(kg&nbsp;K) and 444.8 m³</td></tr>
+<tr><td>Water vapour</td><td class="tight">2.44e-5 kg/s</td><td>About 55 W of latent heat at 2.45 MJ/kg</td></tr>
+</tbody>
+</table>
+
+<p>The room volume matters for all three. One gram per second of CO2 raises this room by 1.229 ppm in
+one second. One ppm is 1.83e-3 g/m³, and the room holds 444.8 m³ of air. The same rate in a
+smaller room raises the concentration faster.</p>
+
+<table>
+<caption>Table 5. The rates for a room of several people, and what 300 s of it gives.</caption>
+<thead><tr><th>People</th><th>CO2 rate (ppm/s)</th><th>CO2 after 300 s (ppm)</th>
+<th>Heat rate (K/s)</th><th>Temperature after 300 s (K)</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0.0000</td><td>0.0</td><td>0.000e+00</td><td>0.000</td></tr>
+<tr><td>5</td><td>0.0614</td><td>18.4</td><td>6.99e-4</td><td>0.210</td></tr>
+<tr><td>15</td><td>0.1843</td><td>55.3</td><td>2.10e-3</td><td>0.629</td></tr>
+<tr><td>30</td><td>0.3686</td><td>110.6</td><td>4.19e-3</td><td>1.258</td></tr>
+<tr><td>60</td><td>0.7371</td><td>221.1</td><td>8.39e-3</td><td>2.517</td></tr>
+</tbody>
+</table>
+
+<p class="note">These numbers assume that no air leaves the room. A room with open windows removes the
+CO2 as fast as the people add it. With three windows at 1.0 m/s the time constant is 29 s. Thirty
+people then settle at about 0.369 &times; 29 = 10.7 ppm above the outdoor value. The model learns this
+balance from the equations. The trainer does not add it by hand.</p>
+
+<h3>The shape of the source</h3>
+
+<p>The people do not fill the room. They sit near the middle, at the height of a seated person. The
+source is therefore one Gaussian at that point, and not a constant over the whole volume.</p>
+
+<div class="eq">
+<span class="tag">Zone shape</span>
+S(x) = R &middot; g(x) / mean(g)
+&nbsp;&nbsp;with&nbsp;&nbsp;
+g(x) = exp(&minus;|x &minus; x<sub>c</sub>|&sup2; / 2&sigma;&sup2;)
+</div>
+
+<p>R is the rate from Table 4, multiplied by the number of people. The centre x<sub>c</sub> is
+<code>(7.79, 4.57, 1.10)</code> m, from <code>find_seated_breathing_center()</code>. The width
+&sigma; is <code>source_sigma_m</code>, 2.5 m by default. The mean runs over a fixed grid of the room,
+so the volume average of S(x) equals R. The total that the people add is then exactly the rate, and
+the width only sets where it appears.</p>
+
+<h2 id="equations">3. The equations</h2>
+
+<p>The model learns five equations at the same time. Each equation gives a residual. The training
+minimises the mean square of all residuals, together with the boundary and the initial conditions.
+Section 3 of the base document explains the terms in full. This section shows only what the people
+change.</p>
+
+<div class="eq">
+<span class="tag">1. Continuity</span>
+&nabla;&middot;u = 0
+</div>
+
+<div class="eq">
+<span class="tag">2. Momentum, with Boussinesq buoyancy</span>
+(u&middot;&nabla;)u + (1/&rho;)&nabla;p &minus; &nu;&nabla;&sup2;u &minus; &beta;(T &minus; T<sub>0</sub>)e<sub>z</sub> = 0
+</div>
+
+<div class="eq">
+<span class="tag">3. CO2, with the people as a source</span>
+&part;c/&part;t + u&middot;&nabla;c &minus; D&nabla;&sup2;c = S<sub>c</sub>(x)
+</div>
+
+<div class="eq">
+<span class="tag">4. Energy, with the sensible heat of the people</span>
+&part;T/&part;t + u&middot;&nabla;T &minus; &alpha;&nabla;&sup2;T = S<sub>T</sub>(x)
+</div>
+
+<div class="eq">
+<span class="tag">5. Water vapour</span>
+&part;W/&part;t + u&middot;&nabla;W &minus; D<sub>h</sub>&nabla;&sup2;W = m<sub>gen</sub>/(&rho;V) + (Q/V)(W<sub>out</sub> &minus; W)
+</div>
+
+<table>
+<caption>Table 6. The terms of equations 3 to 5.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;c/&part;t</td><td>Change of CO2 at a fixed point</td>
+<td>The concentration rises when the air brings in more CO2 than it takes away</td></tr>
+<tr><td class="tight">u&middot;&nabla;c</td><td>Transport of CO2 by the air</td>
+<td>Open windows carry CO2 to the walls and out of the room</td></tr>
+<tr><td class="tight">D&nabla;&sup2;c</td><td>Spread of CO2 by molecular diffusion</td>
+<td>Small in air. It keeps the field smooth</td></tr>
+<tr><td class="tight">S<sub>c</sub>(x)</td><td>CO2 from the people, in ppm/s</td>
+<td>The source that this model adds. It is zero for a room with no people</td></tr>
+<tr><td class="tight">S<sub>T</sub>(x)</td><td>Sensible heat from the people, in K/s</td>
+<td>Warm air above the seated zone, and the buoyancy that follows from it</td></tr>
+<tr><td class="tight">m<sub>gen</sub>/(&rho;V)</td><td>Water vapour from the people</td>
+<td>Isotropic. The vapour is spread over the whole room, not placed in the zone</td></tr>
+<tr><td class="tight">Q/V</td><td>Air changes per second</td>
+<td>Arithmetic from the window areas and speeds. The network does not predict it</td></tr>
+</tbody>
+</table>
+
+<p>The energy equation gets the same zone as the CO2 equation. The vapour does not, because the
+moisture balance in the code works with one number for the room. That is a deliberate simplification.
+The vapour is the smallest of the three effects, and the room average is enough for it.</p>
+
+<h3>Worked example: 30 people in a closed room</h3>
+
+<p>Take the case that motivated the model. Thirty people sit in the room. All six windows are shut, so
+Q is zero and the CO2 equation has only the source and the transport.</p>
+
+<table>
+<caption>Table 7. The closed room with 30 people.</caption>
+<thead><tr><th>Time</th><th>CO2 added</th><th>Temperature added</th><th>Comment</th></tr></thead>
+<tbody>
+<tr><td>0 s</td><td>0 ppm</td><td>0 K</td><td>The initial condition</td></tr>
+<tr><td>60 s</td><td>22.1 ppm</td><td>0.25 K</td><td>Below the sensor noise of the SCD41</td></tr>
+<tr><td>240 s</td><td>88.5 ppm</td><td>1.01 K</td><td>Clearly above the noise</td></tr>
+<tr><td>300 s</td><td>110.6 ppm</td><td>1.26 K</td><td>The end of the training horizon</td></tr>
+</tbody>
+</table>
+
+<p>The SCD41 sensor has an accuracy of 30 ppm plus 3 % of the reading. A rise of 22 ppm in one minute
+is not measurable. A rise of 111 ppm in five minutes is. This is why the horizon of the model is
+300 s, and why the closed room with many people is the case that matters.</p>
+
+<h2 id="sampling">4. Sampling the window states</h2>
+
+<p>Training draws fresh window states for every batch. The state is the number of open windows. The draw picks the number of open windows first. It then picks that many windows at random, because
+the position of the windows does not matter much for the flow.</p>
+
+<table>
+<caption>Table 8. The base stage, with each window shut independently at 0.4.</caption>
+<thead><tr><th>Open windows</th><th>Share of cases</th><th>Why it matters</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0.41 %</td><td>The closed room. One case in 244</td></tr>
+<tr><td>1</td><td>3.69 %</td><td>Weak ventilation</td></tr>
+<tr><td>2</td><td>13.82 %</td><td>Common</td></tr>
+<tr><td>3</td><td>27.65 %</td><td>Most common single count</td></tr>
+<tr><td>4</td><td>31.10 %</td><td>Most common</td></tr>
+<tr><td>5</td><td>18.66 %</td><td>Strong ventilation</td></tr>
+<tr><td>6</td><td>4.67 %</td><td>Every window open</td></tr>
+</tbody>
+</table>
+
+<p>The independent draw covers the middle well and the ends badly. The closed room happens in 0.41 % of
+the cases, which is too rare for the case of interest. The fine-tune stage therefore reads the
+histogram of the base stage and gives each count a weight of <code>1/(count + 1)</code>. A count that
+the base stage saw rarely gets a larger weight. The ratio between the largest and the smallest weight
+is capped at <code>sampling.fine_tune_cap</code>, 10 by default. One rare count therefore cannot
+fill a whole batch.</p>
+
+<h3>The hot rule</h3>
+
+<p>A case with more than <code>hot_people_threshold</code> people, 25 by default, is forced fully shut
+with probability <code>hot_all_closed_probability</code>, 0.5 by default. Below the threshold the draw
+is not changed. The rule applies in both stages, because a full room without ventilation is the case
+that the model must get right.</p>
+
+<p>On a batch of 20 000 cases with 30 people, 50.3 % of the draws come out fully shut. The expected
+share is 0.5 + 0.5 &times; 0.4<sup>6</sup> = 50.03 %. The guard
+<code>training/verify_openings_setup.py</code> checks this number, and the same check exists for the
+independent draw at low occupancy.</p>
+
+<h3>The histogram file</h3>
+
+<p>Every snapshot writes <code>sampling_histogram.csv</code> in the run directory. Each row is one
+snapshot, one people bucket and one open-window count.</p>
+
+<pre><code>stage,iteration,people_bucket,open_windows,count,proportion
+base,0,2,0,37,0.040217
+base,0,2,1,5,0.005435
+base,0,2,2,19,0.020652</code></pre>
+
+<p>The fine-tune stage reads the last block of the <code>base</code> stage. It does not read its own
+blocks, so the reweighting stays fixed for the whole fine-tune. A run that starts from an outside
+checkpoint has no base block and falls back to the independent draw. The log line says which case
+happened.</p>
+
+<h2 id="iteration">5. One iteration</h2>
+
+<p>Each iteration draws fresh points and computes the loss on them. The order is the same as the base
+trainer, with the people added in two places.</p>
+
+<div class="pipe">
+<span><b>1</b> Draw n_people per case</span>
+<span><b>2</b> Draw the window state from the sampler</span>
+<span><b>3</b> Build the 40 features</span>
+<span><b>4</b> Forward pass</span>
+<span><b>5</b> Evaluate the five residuals with the sources</span>
+<span><b>6</b> Backward and step</span>
+</div>
+
+<ol>
+<li><code>sample_people()</code> draws one integer from 0 to 60 for each case.</li>
+<li><code>sample_window_velocities(n_points, people)</code> calls the sampler. It records the state in
+the histogram and gives each open window a speed from 0 to 5 m/s.</li>
+<li><code>assemble_features()</code> fills every column by name and divides by the scale of the
+checkpoint. The last column is <code>n_people</code> divided by 60.</li>
+<li><code>forward()</code> gives the 7 channels.</li>
+<li><code>people_sources()</code> turns the count into three rates.
+<code>zone_source()</code> turns each rate into a field on the interior points.
+<code>compute_mass_balance_residuals()</code> subtracts the three sources from the residuals.</li>
+<li>The optimiser steps. The loss weights are the same as the base model, <code>phy=1</code>,
+<code>walls=1</code>, <code>windows=3</code>, <code>doors=1</code>, <code>ic=1</code>,
+<code>sealed=1</code>.</li>
+</ol>
+
+<p class="note">The sources enter only the residuals, never the loss weights. A model that ignores the people pays in the CO2 and energy residual. A model that adds the wrong
+amount pays in the same place.</p>
+
+<h2 id="functions">6. Function reference</h2>
+
+<h3>training/openings_sources.py</h3>
+
+<div class="fn">
+<h4>people_sources(occupants, room_volume_m3)</h4>
+<dl>
+<dt>Input</dt><dd>An <code>(n, 1)</code> tensor of counts and the room volume in m³.</dd>
+<dt>Returns</dt><dd>A <code>PeopleRates</code> dataclass with three <code>(n, 1)</code> tensors:
+<code>co2_ppm_s</code>, <code>temperature_k_s</code> and <code>humidity_kg_s</code>.</dd>
+<dt>Does</dt><dd>Multiplies the three per-person constants by the count and divides by the room.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>gaussian_source_shape(coords, center, sigma_m)</h4>
+<dl>
+<dt>Input</dt><dd>An <code>(n, 3)</code> tensor of positions, the centre and the width in m.</dd>
+<dt>Returns</dt><dd>An <code>(n, 1)</code> tensor, the unnormalised shape.</dd>
+<dt>Does</dt><dd>Computes exp(&minus;r²/2&sigma;²), which is 1 at the centre and small far away.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>zone_source(coords, center, sigma_m, rate, normaliser)</h4>
+<dl>
+<dt>Input</dt><dd>The positions, the centre, the width, the rate and the mean of the shape over the
+room.</dd>
+<dt>Returns</dt><dd>An <code>(n, 1)</code> tensor of the source in the unit of the rate.</dd>
+<dt>Does</dt><dd>Gives the shape a room average that equals the rate, so the total that the people add
+is exact.</dd>
+</dl>
+</div>
+
+<h3>training/openings_sampling.py</h3>
+
+<div class="fn">
+<h4>WindowSampling.draw(people, weights=None)</h4>
+<dl>
+<dt>Input</dt><dd>The counts and, in the fine-tune stage, a table of probabilities over the
+open-window counts for each bucket.</dd>
+<dt>Returns</dt><dd>An <code>(n, w)</code> tensor of shut flags, 1 for shut and 0 for open.</dd>
+<dt>Does</dt><dd>Draws each window independently without weights, or draws the count from the bucket
+row and the positions by rank with weights. Applies the hot rule in both cases.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>WindowSampling.open_windows(flags)</h4>
+<dl>
+<dt>Input</dt><dd>The shut flags.</dd>
+<dt>Returns</dt><dd>An <code>(n,)</code> integer tensor.</dd>
+<dt>Does</dt><dd>Counts the open windows in each case.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>WindowHistogram.record(people, flags)</h4>
+<dl>
+<dt>Input</dt><dd>The counts and the flags of one batch.</dd>
+<dt>Returns</dt><dd>None. The counts change in place.</dd>
+<dt>Does</dt><dd>Adds one to the cell of (bucket, open count) for each case.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>WindowHistogram.weights(num_states, cap)</h4>
+<dl>
+<dt>Input</dt><dd>7 states and the cap on the ratio.</dd>
+<dt>Returns</dt><dd>A <code>(buckets, 7)</code> table that sums to 1 in each row.</dd>
+<dt>Does</dt><dd>Weights each state by 1/(count + 1), caps the largest weight at cap times the
+smallest, and gives a state that was never seen the smallest weight.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>WindowHistogram.write_csv(path, iteration, stage)</h4>
+<dl>
+<dt>Input</dt><dd>The file path, the iteration and the stage name.</dd>
+<dt>Returns</dt><dd>None.</dd>
+<dt>Does</dt><dd>Appends one block of rows with the cumulative counts of the stage.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>WindowHistogram.read_csv(path, stage)</h4>
+<dl>
+<dt>Input</dt><dd>The file path and the stage name.</dd>
+<dt>Returns</dt><dd>A histogram with the counts of the last block of that stage.</dd>
+<dt>Does</dt><dd>Skips every other stage, so the fine-tune never reads its own numbers.</dd>
+</dl>
+</div>
+
+<h3>training/train_parametric_openings_occupancy.py</h3>
+
+<div class="fn">
+<h4>run_output_dir(cfg)</h4>
+<dl>
+<dt>Input</dt><dd>The Hydra config.</dd>
+<dt>Returns</dt><dd>The run directory, which both stages share.</dd>
+<dt>Does</dt><dd>Builds <code>outputs/&lt;date&gt;/parametric_openings_occupancy_tanh_L6_W412</code>
+from the config.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>train_stage(cfg, stage)</h4>
+<dl>
+<dt>Input</dt><dd>The config and one stage label.</dd>
+<dt>Returns</dt><dd>The final checkpoint path.</dd>
+<dt>Does</dt><dd>Loads the geometry, builds the samplers, trains the stage and writes the snapshots,
+the histogram and the metadata.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>sample_people(n_points)</h4>
+<dl>
+<dt>Input</dt><dd>The batch size.</dd>
+<dt>Returns</dt><dd>An <code>(n, 1)</code> float tensor of integers from
+<code>people.min</code> to <code>people.max</code>.</dd>
+<dt>Does</dt><dd>Draws the count for each case, uniformly.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>sample_window_velocities(n_points, people)</h4>
+<dl>
+<dt>Input</dt><dd>The batch size and the counts.</dd>
+<dt>Returns</dt><dd>An <code>(n, 6)</code> tensor of speeds, 0 for a shut window.</dd>
+<dt>Does</dt><dd>Asks the sampler for the state, records it in the histogram and draws the speed of
+each open window.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>assemble_features(coords, t, probes, window_velocity, door_velocity, people)</h4>
+<dl>
+<dt>Input</dt><dd>The positions, the time, the probe values, the window speeds, the door speeds and
+the counts.</dd>
+<dt>Returns</dt><dd>An <code>(n, 40)</code> tensor, scaled.</dd>
+<dt>Does</dt><dd>Fills each column by name in the order of the layout and applies the scale and the
+offset of the checkpoint.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>sample_interior_30d(n_points)</h4>
+<dl>
+<dt>Input</dt><dd>The batch size.</dd>
+<dt>Returns</dt><dd>The positions, the times, the features, the ventilation, the outdoor ratio and the
+counts.</dd>
+<dt>Does</dt><dd>Draws interior points for the physics loss. The counts are returned because the
+residuals need the same people as the features.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>sample_walls(n_points, iteration)</h4>
+<dl>
+<dt>Input</dt><dd>The batch size and the iteration, which selects the wall batch.</dd>
+<dt>Returns</dt><dd>The positions, the times, the features and the normals.</dd>
+<dt>Does</dt><dd>Draws wall points, each with its own case and therefore its own people count.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>build_extra_meta()</h4>
+<dl>
+<dt>Input</dt><dd>None.</dd>
+<dt>Returns</dt><dd>A dictionary of plain Python types.</dd>
+<dt>Does</dt><dd>Writes the layout, <code>n_people_range</code>, the people constants, the source
+centre and width, the sampler settings and the input ranges into the checkpoint.</dd>
+</dl>
+</div>
+
+<h3>Changed functions in the shared modules</h3>
+
+<div class="fn">
+<h4>build_input_layout(num_windows, num_doors, with_occupants=False)</h4>
+<dl>
+<dt>Input</dt><dd>The number of windows and doors, and a flag.</dd>
+<dt>Returns</dt><dd>A list of 39 names, or 40 with <code>n_people</code> last.</dd>
+<dt>Does</dt><dd>Keeps the 39 names as a prefix of the 40, so a diff of the two layouts stays
+readable.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>compute_mass_balance_residuals(..., co2_source_ppm_s=0.0, temperature_source_k_s=0.0)</h4>
+<dl>
+<dt>Input</dt><dd>The same arguments as before, plus two source fields.</dd>
+<dt>Returns</dt><dd>The same dictionary of residuals.</dd>
+<dt>Does</dt><dd>Subtracts each source from its residual. The defaults are zero, so the base model is
+unchanged.</dd>
+</dl>
+</div>
+
+<div class="fn">
+<h4>feature_scaling(..., max_people=0.0)</h4>
+<dl>
+<dt>Input</dt><dd>The layout and the ranges of the other inputs, plus the largest count.</dd>
+<dt>Returns</dt><dd>The scale and the offset lists.</dd>
+<dt>Does</dt><dd>Maps 0 people to &minus;1 and the largest count to +1. A layout that names
+<code>n_people</code> without a range raises <code>ValueError</code>, instead of dividing by zero.</dd>
+</dl>
+</div>
+
+<h2 id="checkpoint">7. Checkpoint contents</h2>
+
+<p>The checkpoint is the dictionary that <code>save_training_checkpoint()</code> already writes. The
+occupancy model adds keys to the metadata and changes no key of the state dictionary.</p>
+
+<table>
+<caption>Table 9. The metadata keys that matter for serving.</caption>
+<thead><tr><th>Key</th><th>Value in the occupancy model</th><th>Read by</th></tr></thead>
+<tbody>
+<tr><td class="tight">input_layout</td><td>40 names, <code>n_people</code> last</td>
+<td>The twin, to order the features</td></tr>
+<tr><td class="tight">output_layout</td><td>7 names, the same as the base model</td><td>The twin</td></tr>
+<tr><td class="tight">model_family</td><td><code>openings_occupancy</code></td><td>Nothing yet. It
+labels the file</td></tr>
+<tr><td class="tight">input_ranges.n_people</td><td><code>[0, 60]</code></td><td>The twin, to refuse a
+count outside the range</td></tr>
+<tr><td class="tight">people</td><td>The three per-person constants</td><td>The document and a future
+audit</td></tr>
+<tr><td class="tight">source_center</td><td>The seated breathing centre in m</td><td>Nothing. It is
+written for reproducibility</td></tr>
+<tr><td class="tight">source_sigma_m</td><td>2.5</td><td>Nothing, for the same reason</td></tr>
+<tr><td class="tight">sampling</td><td>The sampler settings</td><td>Nothing, for the same reason</td></tr>
+</tbody>
+</table>
+
+<p><code>torch.load(..., weights_only=True)</code> reads the file. The model loader in the server does
+not need a new class, because the layout decides the first layer and the probe names.</p>
+
+<h2 id="serving">8. Serving</h2>
+
+<p>The twin fills 39 of the 40 columns from the newest station samples. The probes give the CO2, the
+temperature and the humidity. The windows and the doors give their speeds. The count is the only
+initial condition that no sensor supplies, so the user gives it.</p>
+
+<table>
+<caption>Table 10. The request field.</caption>
+<thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Range</th></tr></thead>
+<tbody>
+<tr><td class="tight">occupants</td><td>integer</td><td>30</td><td>0 to 60. The served model's own
+range is checked too</td></tr>
+</tbody>
+</table>
+
+<pre><code>POST /predict
+{"time": 300, "resolution": 20, "occupants": 30, "windows": [{"velocity": 0}, ...]}</code></pre>
+
+<p>A count outside the range of the served model answers 422 with the range in the message. The
+<code>/predict/series</code> and <code>/predict/curves</code> endpoints carry the same field, so the
+timeline describes the same scenario as the static prediction.</p>
+
+<p class="note">A 39-input checkpoint has no <code>n_people</code> column. The twin sends the field
+anyway, and the loader ignores it. The 3D view disables the People field when the selected model has
+no such input, so the user sees why the number has no effect.</p>
+
+<h2 id="limits">9. Limits</h2>
+
+<ul>
+<li>The room has no wall heat loss. A closed room with 30 people heats by 1.26 K in 300 s and would
+keep heating. The 300 s horizon keeps the model inside the range where this is acceptable.</li>
+<li>One count per request. The model cannot place people in different parts of the room, and it
+cannot change the count during the 300 s.</li>
+<li>The CO2 source uses a Gaussian around one centre. A room with two groups of people is
+represented by their total, not by two zones.</li>
+<li>The vapour source is uniform over the room. It is the smallest of the three effects.</li>
+<li>The per-person rates are constants. A person that runs adds more heat, and the model has no input
+for the activity level.</li>
+<li>The window positions are drawn at random within a count. Two windows at the west end are not the
+same flow as two at the east end. The probes partly tell the network which case it sees, and the
+count is what the CO2 budget needs.</li>
+<li>The model is only as good as the base model that it starts from. A fine-tune of a weak checkpoint
+stays weak.</li>
+</ul>
+
+</main>
+</div>
+</body>
+</html>

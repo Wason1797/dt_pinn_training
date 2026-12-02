@@ -6,6 +6,9 @@ Physics-Informed Neural Network (PINN) framework for simulating 3D room airflow 
 equations, every loss term, the checkpoint contract and a reference for every function with its inputs and
 outputs. It is one self-contained file: open it in a browser, no server or build step.
 
+**The occupancy model has its own document: [docs/openings-occupancy.html](docs/openings-occupancy.html)** —
+the people as an input, the three source rates, the window-state sampling and the fine-tune reweighting.
+
 ---
 
 ## 📁 Repository Structure
@@ -49,11 +52,13 @@ pinn_training/
 │   └── verify_freeze.py            # Fine-tune audit: only the trained layers may differ from the source
 ├── outputs/                        # Checkpoints (.pth), snapshots (.vtu), and collections (.pvd)
 ├── docs/
-│   └── training.html               # Self-contained document: equations, losses, function reference
+│   ├── training.html               # Self-contained document: equations, losses, function reference
+│   └── openings-occupancy.html     # The 40-input model: the people, the sources, the sampling
 ├── config.yaml                     # Model architecture and scheduler config
 ├── config_multi_window_tanh.yaml   # Live config for the tunable-architecture trainer
 ├── config_openings.yaml            # Live config for the openings trainer (probes, ranges, gate)
 ├── config_openings_finetune.yaml   # Stage schedule for the staged openings trainer (base_fraction, modes, lr)
+├── config_openings_occupancy.yaml  # The 40-input model: people range, source width, window sampling
 └── README.md
 ```
 
