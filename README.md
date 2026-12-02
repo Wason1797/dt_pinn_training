@@ -2,6 +2,10 @@
 
 Physics-Informed Neural Network (PINN) framework for simulating 3D room airflow and pollutant dispersion inside complex geometries using NVIDIA PhysicsNeMo, PyTorch, and ParaView.
 
+**The training process is documented in [docs/training.html](docs/training.html)** — the governing
+equations, every loss term, the checkpoint contract and a reference for every function with its inputs and
+outputs. It is one self-contained file: open it in a browser, no server or build step.
+
 ---
 
 ## 📁 Repository Structure
@@ -44,6 +48,8 @@ pinn_training/
 │   ├── eval_checkpoint.py          # Field check: channel ranges, input response, per-face speed
 │   └── verify_freeze.py            # Fine-tune audit: only the trained layers may differ from the source
 ├── outputs/                        # Checkpoints (.pth), snapshots (.vtu), and collections (.pvd)
+├── docs/
+│   └── training.html               # Self-contained document: equations, losses, function reference
 ├── config.yaml                     # Model architecture and scheduler config
 ├── config_multi_window_tanh.yaml   # Live config for the tunable-architecture trainer
 ├── config_openings.yaml            # Live config for the openings trainer (probes, ranges, gate)
