@@ -1,21 +1,28 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""39D openings-aware 3D room Navier-Stokes + CO2 dispersion + energy + humidity PINN.
+"""39D openings-aware 3D room PINN: Boussinesq flow, CO2 dispersion, energy and humidity.
 
 Maps, in raw physical units:
 
     (x, y, z, t,
-     probe_0..probe_door_2 CO2 (centre, 6 windows, 2 doors),
-     W_1..W_6 each (velocity, co2),
-     D_1..D_2 each (velocity))
-        -> (u, v, w, p, c [ppm], N [people/m3])
+     window_1..6  each (velocity, co2, temperature, humidity),
+     door_1..2    each (velocity, co2, temperature, humidity),
+     probe_0         (co2, temperature, humidity))
+        -> (u, v, w, p, c [ppm], T [degC], W [kg/kg])
 
-The CO2 equation is the conservation form dc/dt + div(u c) - D lap(c) - N*kappa = 0
-(training/openings_physics.py). Occupancy N is an OUTPUT: mass balance infers the head count from
-the measured concentrations, so nothing has to measure people. The horizon is 300 s because the
-sensor network reports every 60 s, and the initial condition is anchored directly at the nine
-probe points - no reconstruction, no interpolation kernel in the trainer.
+The CO2 equation is the advective form dc/dt + u.grad(c) - D lap(c) = 0
+(training/openings_physics.py), not the conservative div(u c) form, and it has no source term:
+occupancy is not predicted, so nothing generates CO2 and the scalar only transports and diffuses
+from what the probes measured at t = 0. Continuity is its own residual, so a compressible
+prediction is penalised there instead of being hidden inside the concentration equation.
+
+Temperature drives Boussinesq buoyancy on the vertical momentum only, and humidity is carried as
+the ratio W (kg water per kg dry air) because only W conserves mass linearly; the probes report RH
+and are converted on the way in. Ventilation Q/V is measured from the window areas and the sampled
+speeds, not configured. The horizon is 300 s because the sensor network reports every 60-67 s, and
+the initial condition is anchored directly at the nine probe points - no reconstruction, no
+interpolation kernel in the trainer.
 
 Ordered feature names go into every checkpoint as `input_layout` / `output_layout`; that metadata,
 not a literal index, is what the inference client trusts (training/openings_inputs.py).
