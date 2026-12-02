@@ -317,10 +317,55 @@ equation.</p>
 <tr><td>&beta;</td><td>0.0334 m/s&sup2;/K</td><td>Buoyancy coefficient. &beta; = <i>g</i> / <i>T&#772;</i> = 9.81 / 294.</td></tr>
 </tbody></table>
 
+<h3 id="residual">3.1 What a residual is</h3>
+<p>An equation describes a balance between terms. The trainer moves each term to the left side. The balance
+then reads "expression = 0" at each point of the room.</p>
+
+<p>The trainer puts the predicted field into this expression. The result is the residual. A residual of
+zero means that the prediction obeys the equation at that point. A large residual means that the
+prediction breaks the equation at that point.</p>
+
+<div class="eq"><span class="tag">example: the continuity residual</span>
+<i>r</i> = &part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i>
+&nbsp;&nbsp;<span style="font-family:var(--mono);font-size:12px;color:#55636f">unit: 1/s</span>
+</div>
+
+<p>A residual of 0 1/s means that the predicted flow keeps the mass at this point. A residual of
+0.3 1/s means that the predicted flow expands by 30 percent in one second at this point. Air then appears
+from nothing, and the continuity equation forbids this.</p>
+
+<p>A residual is not an error against a measurement. It is a measure of how much the prediction breaks a
+physical law. No sensor can measure this value.</p>
+
+<p>The trainer gets the derivatives from automatic differentiation of the network. It does not use a grid of
+points and it does not use finite differences. The value is therefore exact for the predicted field,
+although the field itself is only an approximation of the real air.</p>
+
+<p>One residual belongs to one point, and one point is not sufficient. The trainer samples thousands of
+points in each iteration. It then makes the mean of the squared residual small. That mean square is a loss
+term (Section 5).</p>
+
+<p>Three residuals are divided by a reference value. The CO2 residual is divided by <i>c</i><sub>ref</sub>.
+The energy residual is divided by <i>t</i><sub>ref</sub>. The moisture residual is divided by
+<code>humidity_ref</code>. Their size then compares with the size of the velocity terms. The momentum
+residuals stay in m/s&sup2;.</p>
+
+<h3 id="eq-set">3.2 The equations</h3>
+<p>Each equation below has a table of its terms. The table gives the meaning of the term and its effect on
+the air.</p>
+
 <div class="eq"><span class="tag">1 &middot; continuity</span>
 &part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i> = 0
 </div>
 <p>The divergence of the velocity must be zero. Air cannot appear in the room and cannot disappear.</p>
+<table>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>u</i>/&part;<i>x</i></td><td>Change of <i>u</i> along X</td><td>The air stretches or compresses along X.</td></tr>
+<tr><td class="tight">&part;<i>v</i>/&part;<i>y</i></td><td>Change of <i>v</i> along Y</td><td>The air stretches or compresses along Y.</td></tr>
+<tr><td class="tight">&part;<i>w</i>/&part;<i>z</i></td><td>Change of <i>w</i> along Z</td><td>The air stretches or compresses along Z.</td></tr>
+<tr><td class="tight">sum = 0</td><td>The three changes must cancel</td><td>If the sum is not zero, air appears or disappears at this point.</td></tr>
+</tbody></table>
 
 <div class="eq"><span class="tag">2 &middot; momentum along X and Y</span>
 &part;<i>u</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>u</i>/&part;<i>x</i> +
@@ -342,6 +387,15 @@ friction. The friction term is the Laplacian of the velocity.</p>
 <p>Buoyancy acts on the vertical component only. The term is linear about the ambient temperature
 <i>T</i><sub>amb</sub> = 21 &deg;C. A temperature anomaly of 5 K lifts the air with an acceleration of
 approximately 0.17 m/s&sup2;. This term is the only effect of the temperature on the flow.</p>
+<table>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>u</i>/&part;<i>t</i></td><td>Change of the velocity in time</td><td>Inertia. The air speeds up or slows down.</td></tr>
+<tr><td class="tight"><i>u</i>&part;<i>u</i>/&part;<i>x</i> + <i>v</i>&part;<i>u</i>/&part;<i>y</i> + <i>w</i>&part;<i>u</i>/&part;<i>z</i></td><td>The flow carries the velocity</td><td>Fast air pulls slow air with it. The momentum moves with the air.</td></tr>
+<tr><td class="tight">(1/&rho;)&part;<i>p</i>/&part;<i>x</i></td><td>Pressure gradient for each unit of density</td><td>Force from high pressure to low pressure. It pushes the air.</td></tr>
+<tr><td class="tight">&minus;&nu;&nabla;&sup2;<i>u</i></td><td>Friction between neighbouring layers</td><td>Viscosity smooths a difference of speed. A fast layer slows near a slow layer.</td></tr>
+<tr><td class="tight">&minus;&beta;(<i>T</i> &minus; <i>T</i><sub>amb</sub>)</td><td>Buoyancy from the temperature difference (Z only)</td><td>Warm air is lighter and rises. Cold air is heavier and sinks.</td></tr>
+</tbody></table>
 
 <div class="eq"><span class="tag">4 &middot; CO2 transport</span>
 &part;<i>c</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>c</i>/&part;<i>x</i> +
@@ -352,6 +406,14 @@ approximately 0.17 m/s&sup2;. This term is the only effect of the temperature on
 <p>The CO2 moves with the air and spreads by diffusion. The equation has no source term. No person adds CO2
 in this model. Therefore the CO2 field only moves and spreads from the values that the probes measured at
 time zero.</p>
+<table>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>c</i>/&part;<i>t</i></td><td>Change of the concentration in time</td><td>The CO2 rises or falls at this point.</td></tr>
+<tr><td class="tight"><i>u</i>&part;<i>c</i>/&part;<i>x</i> + <i>v</i>&part;<i>c</i>/&part;<i>y</i> + <i>w</i>&part;<i>c</i>/&part;<i>z</i></td><td>The flow carries the CO2</td><td>The air moves the CO2 through the room.</td></tr>
+<tr><td class="tight">&minus;<i>D</i>&nabla;&sup2;<i>c</i></td><td>Diffusion</td><td>CO2 spreads from high concentration to low concentration.</td></tr>
+<tr><td class="tight">right side = 0</td><td>No source and no sink</td><td>Nothing adds or removes CO2. The field only moves and spreads.</td></tr>
+</tbody></table>
 
 <div class="eq"><span class="tag">5 &middot; energy</span>
 &part;<i>T</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>T</i>/&part;<i>x</i> +
@@ -361,6 +423,14 @@ time zero.</p>
 </div>
 <p>The heat moves with the air and spreads by conduction and by turbulence. The equation has no heat
 source. There is no radiator and no person that adds heat.</p>
+<table>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>T</i>/&part;<i>t</i></td><td>Change of the temperature in time</td><td>The air warms or cools at this point.</td></tr>
+<tr><td class="tight"><i>u</i>&part;<i>T</i>/&part;<i>x</i> + <i>v</i>&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&part;<i>T</i>/&part;<i>z</i></td><td>The flow carries the heat</td><td>The air moves the temperature through the room.</td></tr>
+<tr><td class="tight">&minus;&alpha;&nabla;&sup2;<i>T</i></td><td>Diffusion and conduction</td><td>The temperature spreads and evens out. A cold window cools the air near it.</td></tr>
+<tr><td class="tight">right side = 0</td><td>No heat source</td><td>No radiator and no person adds heat.</td></tr>
+</tbody></table>
 
 <div class="eq"><span class="tag">6 &middot; moisture</span>
 &part;<i>W</i>/&part;<i>t</i> + <b>u</b>&middot;&nabla;<i>W</i> &minus; <i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i>
@@ -371,16 +441,26 @@ source. There is no radiator and no person that adds heat.</p>
 <p>The first term is the change in time. The second term is the transport by the flow. The third term is
 the diffusion. On the right side there are three terms: the generation of moisture, the exchange with the
 incoming air and the condensation.</p>
+<table>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>W</i>/&part;<i>t</i></td><td>Change of the moisture in time</td><td>The water content rises or falls at this point.</td></tr>
+<tr><td class="tight"><b>u</b>&middot;&nabla;<i>W</i></td><td>The flow carries the water vapour</td><td>The air moves the moisture through the room.</td></tr>
+<tr><td class="tight">&minus;<i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i></td><td>Diffusion of the vapour</td><td>The moisture spreads and evens out.</td></tr>
+<tr><td class="tight">&#775;m<sub>gen</sub>/(&rho;<i>V</i>)</td><td>Generation for each unit of volume</td><td>Water that persons add. The trainer sets this term to 0.</td></tr>
+<tr><td class="tight">(<i>Q</i>/<i>V</i>)(<i>W</i><sub>out</sub> &minus; <i>W</i>)</td><td>Exchange with the incoming air</td><td>Outside air replaces room air. The ratio moves toward the value of the incoming air.</td></tr>
+<tr><td class="tight">&minus;&#775;m<sub>cond</sub>/(&rho;<i>V</i>)</td><td>Condensation</td><td>Water that leaves the air as liquid. The trainer sets this term to 0.</td></tr>
+</tbody></table>
 
 <p>The trainer sets the generation and the condensation to zero, because the room has no measured source
 of water. Only the exchange with the incoming air remains. The exchange term uses the air-change rate
-<i>Q</i>/<i>V</i>. Section 3.1 gives this rate.</p>
+<i>Q</i>/<i>V</i>. Section 3.3 gives this rate.</p>
 
 <p>The three reference values (<code>c_ref</code>, <code>t_ref_scale</code>, <code>humidity_ref</code>) do
 not change the physics. They put the three scalar residuals on the same scale as the velocity residuals.
 One weight is then sufficient for all terms, and no term becomes too small to see.</p>
 
-<h3>3.1 Values that the equations calculate</h3>
+<h3>3.3 Values that the equations calculate</h3>
 
 <div class="eq"><span class="tag">air-change rate and inlet humidity, for each point</span>
 <i>Q</i>/<i>V</i> = <span class="frac"><span class="num">&Sigma;<sub>k</sub> <i>A</i><sub>k</sub> <i>V</i><sub>k</sub></span><span class="den"><i>V</i><sub>room</sub></span></span>
