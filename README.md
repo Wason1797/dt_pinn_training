@@ -509,7 +509,7 @@ directory, so they can be pointed at a live run.
 | Script | Question | Command |
 | --- | --- | --- |
 | `loss_trend.py` | Is the loss still descending, and which term carries it? | `python scripts/loss_trend.py RUN... --since 24000 --compare 22000:24000` |
-| `eval_checkpoint.py` | Does the field vary, respond to openings, and stay in range? | `python scripts/eval_checkpoint.py CHECKPOINT.pth [--resolution 16] [--json]` |
+| `eval_checkpoint.py` | Does the field vary, respond to openings, and stay in range? | `python scripts/eval_checkpoint.py CHECKPOINT.pth [--resolution 16] [--occupants 30] [--json]` |
 | `verify_freeze.py` | Did a fine-tune move only the layers it was allowed to? | `python scripts/verify_freeze.py SOURCE.pth FINE_TUNED.pth --allowed layers.3.` |
 
 **Loss trend.** Buckets the raw (unweighted) terms of `loss_history.csv`, so the numbers stay comparable
@@ -543,6 +543,9 @@ between the scenarios, and mean speed on each room face versus the interior.
 
 ```bash
 python scripts/eval_checkpoint.py outputs/2026-11-29/parametric_openings_tanh_L6_W512/model_checkpoint_24000.pth
+# For the 40-input family, name the people in the room (default 30). The count is the only column
+# that no sensor supplies, so the tool refuses to guess it silently for a checkpoint that takes it.
+python scripts/eval_checkpoint.py outputs/<date>/parametric_openings_occupancy_tanh_L6_W412/model_checkpoint_30000.pth --occupants 30
 ```
 
 ```text

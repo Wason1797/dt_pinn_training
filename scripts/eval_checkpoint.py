@@ -137,6 +137,12 @@ def main() -> int:
     parser.add_argument("--stuffy-co2", type=float, default=2000.0, help="ppm for the shut scenario")
     parser.add_argument("--flushed-co2", type=float, default=420.0, help="ppm for the open scenario")
     parser.add_argument("--face-band", type=float, default=0.25, help="face band in metres (0.25)")
+    parser.add_argument(
+        "--occupants",
+        type=float,
+        default=None,
+        help="people in the room, for a checkpoint that takes n_people (30 when it does)",
+    )
     parser.add_argument("--json", action="store_true", help="also print the results as JSON")
     args = parser.parse_args()
 
@@ -152,11 +158,16 @@ def main() -> int:
     windows = int(metadata.get("num_windows", 6))
     doors = int(metadata.get("num_doors", 2))
     scaling = scaling_from(metadata, layout)
+    # Only an occupancy checkpoint names n_people; default it to the case of interest and say so.
+    occupants = args.occupants if args.occupants is not None else 30.0
+    if "n_people" not in layout:
+        occupants = None
 
     print(
         f"{args.checkpoint}\n"
         f"  iteration {metadata.get('iteration')} | {len(layout)} inputs -> {len(channels)} outputs "
         f"| grid {args.resolution}^3 at t={t_eval:g} s | device {device}"
+        + ("" if occupants is None else f" | {occupants:g} people")
     )
 
     points = build_grid(bounds, args.resolution)
@@ -166,11 +177,22 @@ def main() -> int:
     ]
 
     fields: List[np.ndarray] = []
-    results: Dict[str, object] = {"checkpoint": args.checkpoint, "iteration": metadata.get("iteration")}
+    results: Dict[str, object] = {
+        "checkpoint": args.checkpoint,
+        "iteration": metadata.get("iteration"),
+        "occupants": occupants,
+    }
     for plan in plans:
         print(f"\n  {plan.label}: {plan.description}")
         features = build_features(
-            points, t_eval, plan.probes, plan.windows, plan.doors, layout, scaling=scaling
+            points,
+            t_eval,
+            plan.probes,
+            plan.windows,
+            plan.doors,
+            layout,
+            scaling=scaling,
+            people=occupants,
         )
         field = predict_in_batches(model, features, device)
         fields.append(field)

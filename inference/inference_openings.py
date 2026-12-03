@@ -147,6 +147,7 @@ def build_features(
     door_velocity: np.ndarray,
     layout: List[str],
     scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
 ) -> np.ndarray:
     """Assemble the model input BY NAME, in the checkpoint's declared order, then scale it.
 
@@ -174,6 +175,14 @@ def build_features(
             )
         for index, name in enumerate(names):
             columns[name] = np.full((n, 1), values[index], dtype=np.float32)
+    # The occupancy model's one column that no sensor supplies: the count is a scenario parameter.
+    if "n_people" in layout:
+        if people is None:
+            raise ValueError(
+                "the checkpoint takes n_people but no people count was given "
+                "(pass people= or eval_checkpoint's --occupants)"
+            )
+        columns["n_people"] = np.full((n, 1), float(people), dtype=np.float32)
     missing = {name for name in layout if name not in columns} - {
         f"window_{k + 1}_velocity" for k in range(len(window_velocity))
     } - {f"door_{k + 1}_velocity" for k in range(len(door_velocity))}
