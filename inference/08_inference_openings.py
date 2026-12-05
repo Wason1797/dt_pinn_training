@@ -3,7 +3,7 @@
 
 """Inference and visualization exporter for the 39D openings PINN.
 
-Companion to training/train_parametric_openings.py. Evaluates a trained model:
+Companion to training/08_train_parametric_openings.py. Evaluates a trained model:
 
     (x, y, z, t, 6 windows x (velocity, co2, temperature, humidity),
      2 doors x (velocity, co2, temperature, humidity), centre probe x (co2, temperature, humidity))

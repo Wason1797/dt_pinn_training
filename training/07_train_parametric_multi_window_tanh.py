@@ -3,7 +3,7 @@
 
 """13D Parametric 3D Room Navier-Stokes + CO2 PINN training with a tunable architecture.
 
-Same physics, geometry, sampling and exports as train_parametric_multi_window.py, but with:
+Same physics, geometry, sampling and exports as 06_train_parametric_multi_window.py, but with:
   - a configurable network: arch.num_layers / arch.layer_size / arch.activation
     (defaults: 6 hidden layers x 256, Tanh - the activation from the AIQ notebook)
   - a FLAT learning rate: this script constructs no lr_scheduler at all
@@ -812,7 +812,7 @@ def room_trainer_multi_window_tanh(cfg: DictConfig) -> None:
         log.info(
             f"Training stopped by user after iteration {interrupted_at} "
             f"({format_duration(elapsed)} this session). Saved {interrupted_path}\n"
-            f"  Resume with: .venv/bin/python training/train_parametric_multi_window_tanh.py "
+            f"  Resume with: .venv/bin/python training/07_train_parametric_multi_window_tanh.py "
             f"resume={os.path.join(output_dir, 'model_latest.pth')}"
         )
         return

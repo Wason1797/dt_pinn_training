@@ -1234,7 +1234,7 @@ def room_trainer_openings(cfg: DictConfig) -> None:
         log.info(
             f"Training stopped by user after iteration {interrupted_at} "
             f"({format_duration(elapsed)} this session). Saved {interrupted_path}\n"
-            f"  Resume with: .venv/bin/python training/train_parametric_openings.py "
+            f"  Resume with: .venv/bin/python training/08_train_parametric_openings.py "
             f"resume={os.path.join(output_dir, 'model_latest.pth')}"
         )
         return

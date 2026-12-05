@@ -95,16 +95,12 @@ td.tight code{white-space:nowrap}
 predicts 7 physical fields. The trainer fits the network to the equations of the air flow, the CO2
 transport, the heat transport and the moisture transport.</p>
 
-<div class="note"><b>Style.</b> This document uses ASD-STE100 Simplified Technical English. The sentences are
-short. The text uses the active voice. One term has one meaning. Complex content is in a list or a
-table.</div>
-
 <h2 id="terms">Terms</h2>
 <table>
 <thead><tr><th>Term</th><th>Meaning in this document</th></tr></thead>
 <tbody>
 <tr><td><b>network</b></td><td>The multilayer perceptron that predicts the field. The network has 39 inputs and 7 outputs.</td></tr>
-<tr><td><b>trainer</b></td><td>The program <code>training/train_parametric_openings.py</code>. This program changes the weights of the network.</td></tr>
+<tr><td><b>trainer</b></td><td>The program <code>training/08_train_parametric_openings.py</code>. This program changes the weights of the network.</td></tr>
 <tr><td><b>checkpoint</b></td><td>One <code>.pth</code> file. The file contains the weights, the state of the optimiser and the metadata.</td></tr>
 <tr><td><b>residual</b></td><td>The value that an equation must set to zero. A large residual shows that the prediction does not obey the equation.</td></tr>
 <tr><td><b>loss term</b></td><td>The mean square of a residual. The trainer adds the loss terms to make one number.</td></tr>
@@ -692,7 +688,7 @@ checks this format, and the twin loads this format. There is no second format fo
 <h2 id="functions">7. Function reference</h2>
 <p>This section gives each function of the training path with its real signature. The source is the
 repository <code>pinn_training/</code>.</p>
-<h3>training/train_parametric_openings.py</h3>
+<h3>training/08_train_parametric_openings.py</h3>
 <p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program trained the checkpoints that the digital twin serves. The entry point is <code>room_trainer_openings</code>. The other functions are helpers, or closures that the training loop calls in each iteration.</p>
 <div class="fn">
 <h4>format_duration(seconds: float) -&gt; str</h4>
@@ -1045,7 +1041,7 @@ repository <code>pinn_training/</code>.</p>
 <dt>Returns</dt><dd>None. The function writes the <code>.pth</code> file.</dd>
 <dt>Does</dt><dd>The function writes one dictionary with the weights, the states and the metadata. The upload page and the twin use this format.</dd>
 </dl></div>
-<h3>training/train_parametric_openings_finetune.py</h3>
+<h3>training/09_train_parametric_openings_finetune.py</h3>
 <p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program uses the same network and the same equations as the base trainer. It divides the training into stages: one stage from zero, then one stage from the checkpoint of the first stage. The sampling functions are copies of the functions above, inside <code>train_stage</code>. Only the functions of the stage logic are listed here.</p>
 <div class="fn">
 <h4>TrainStage(label, start_iters, target_iters, resume_from=None, lr=None, loss_weights={}, log_name='launch.log')</h4>

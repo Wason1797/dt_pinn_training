@@ -1,21 +1,23 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 
-"""39D openings-aware 3D room PINN: Boussinesq flow, CO2 dispersion, energy and humidity.
+"""40-input openings PINN with the people in the room as a source.
 
 Maps, in raw physical units:
 
     (x, y, z, t,
      window_1..6  each (velocity, co2, temperature, humidity),
      door_1..2    each (velocity, co2, temperature, humidity),
-     probe_0         (co2, temperature, humidity))
+     probe_0         (co2, temperature, humidity),
+     n_people        0..60)
         -> (u, v, w, p, c [ppm], T [degC], W [kg/kg])
 
-The CO2 equation is the advective form dc/dt + u.grad(c) - D lap(c) = 0
-(training/openings_physics.py), not the conservative div(u c) form, and it has no source term:
-occupancy is not predicted, so nothing generates CO2 and the scalar only transports and diffuses
-from what the probes measured at t = 0. Continuity is its own residual, so a compressible
-prediction is penalised there instead of being hidden inside the concentration equation.
+The CO2 equation is the advective form dc/dt + u.grad(c) - D lap(c) = S(x)
+(training/openings_physics.py), and the energy equation carries the sensible heat of the same people.
+S is the count times 0.010 g/s of CO2, concentrated at the seated breathing plane in a Gaussian whose
+room average is the rate (training/openings_sources.py). The people also add moisture to the humidity
+balance. Continuity is its own residual, so a compressible prediction is penalised there instead of
+being hidden inside the concentration equation.
 
 Temperature drives Boussinesq buoyancy on the vertical momentum only, and humidity is carried as
 the ratio W (kg water per kg dry air) because only W conserves mass linearly; the probes report RH
@@ -27,7 +29,7 @@ interpolation kernel in the trainer.
 Ordered feature names go into every checkpoint as `input_layout` / `output_layout`; that metadata,
 not a literal index, is what the inference client trusts (training/openings_inputs.py).
 
-This file is the staged variant of train_parametric_openings.py: the same model, the same
+This file is the occupancy variant of 08_train_parametric_openings.py: the same model, the same
 physics, the same checkpoints, booked as two stages instead of one run.
 
     stage 1  trains from scratch for ``schedule.base_fraction`` of ``max_iters`` (default: half).
@@ -85,6 +87,8 @@ from training.geometry_utils import (
     find_seated_breathing_center,
 )
 from training.openings_inputs import PROBE_COUNT, build_input_layout, build_output_layout, probe_names
+from training.openings_sampling import WindowHistogram, WindowSampling
+from training.openings_sources import gaussian_source_shape, people_sources, zone_source
 from training.openings_physics import (
     compute_mass_balance_residuals,
     door_boundary_residuals,
@@ -195,8 +199,8 @@ def run_output_dir(cfg: DictConfig) -> str:
     """
     date_str = str(cfg.get("run_date") or datetime.now().strftime("%Y-%m-%d"))
     subdir = cfg.get("output_subdir") or (
-        f"parametric_openings_{str(cfg.arch.activation).lower()}_L{int(cfg.arch.num_layers)}"
-        f"_W{int(cfg.arch.layer_size)}"
+        f"parametric_openings_occupancy_{str(cfg.arch.activation).lower()}"
+        f"_L{int(cfg.arch.num_layers)}_W{int(cfg.arch.layer_size)}"
     )
     return os.path.join(REPO_ROOT, "outputs", date_str, subdir)
 
@@ -343,7 +347,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     humidity_diffusivity = float(cfg.physics.humidity_diffusivity)
     pressure_pa = float(cfg.physics.pressure_pa)
     humidity_ref = float(cfg.physics.humidity_ref_kg_per_kg)
-    moisture_generation_kg_s = float(cfg.physics.moisture_generation_kg_s)
     condensation_kg_s = float(cfg.physics.condensation_kg_s)
     breathing_height = float(cfg.physics.breathing_height)
     c_ref = float(cfg.physics.c_ref)
@@ -351,6 +354,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     t_ambient = float(cfg.physics.t_ambient)
     t_alpha = float(cfg.physics.t_alpha)
     t_ref_scale = float(cfg.physics.t_ref_scale)
+
+    # ------------------------------------------------------------- people and their sources
+    max_people = int(cfg.physics.people.max)
+    min_people = int(cfg.physics.people.min)
+    source_sigma_m = float(cfg.physics.source_sigma_m)
+    if not 0 <= min_people < max_people:
+        raise ValueError(f"people.min={min_people} and people.max={max_people} are not a range")
 
     # -------------------------------------------------------------------- training
     total_iters = int(cfg.max_iters)
@@ -383,6 +393,30 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     door_bodies = split_doors(doors_pv)
     num_windows, num_doors = len(window_bodies), len(door_bodies)
     log.info(f"Using {num_windows} of {len(windows_pv.split_bodies())} window bodies and {num_doors} doors")
+
+    sampling = WindowSampling(
+        num_windows=num_windows,
+        closed_probability=closed_probability,
+        hot_threshold=int(cfg.sampling.hot_people_threshold),
+        hot_all_closed_probability=float(cfg.sampling.hot_all_closed_probability),
+        bucket_width=int(cfg.sampling.people_bucket_width),
+        fine_tune_cap=float(cfg.sampling.fine_tune_cap),
+    )
+    histogram = WindowHistogram(bucket_width=int(cfg.sampling.people_bucket_width))
+    histogram_path = os.path.join(output_dir, str(cfg.sampling.histogram_file))
+    # The base stage draws independently; the fine-tune reweights by what the base stage saw. A
+    # fine-tune from an outside checkpoint has no histogram and falls back to the independent draw.
+    window_weights = None
+    if stage.label == "fine-tune":
+        window_weights = sampling.weights_from_file(histogram_path, stage="base")
+        log.info(
+            "fine-tune window sampling: "
+            + (
+                "independent draw (no base histogram)"
+                if window_weights is None
+                else f"{window_weights.shape[0]} people buckets reweighted from {histogram_path}"
+            )
+        )
     for kind, bodies in (("Window", window_bodies), ("Door", door_bodies)):
         for idx, body in enumerate(bodies, start=1):
             log.info(
@@ -474,20 +508,29 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
     )
 
-    layout = build_input_layout(num_windows, num_doors)
+    layout = build_input_layout(num_windows, num_doors, with_occupants=True)
 
-    def sample_window_velocities(n_points: int):
-        """Through-flow speeds for the six windows.
+    def sample_people(n_points: int) -> torch.Tensor:
+        """The number of people in each case, an integer from min_people to max_people.
 
-        A window is closed with probability `closed_probability`, and closed means exactly 0 m/s:
-        the state lives in the velocity, so it must be a hard zero, not a small number. The air
-        enters the room, i.e. it moves along -Y from the glass inwards.
+        An integer, because the twin asks a person for a count; the checkpoints are trained on the
+        same discrete values that will be sent at serving time.
         """
-        velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
-        closed = torch.bernoulli(
-            torch.full((n_points, num_windows), closed_probability, device=device)
+        return torch.randint(
+            min_people, max_people + 1, (n_points, 1), device=device, dtype=torch.float32
         )
-        return velocity * (1.0 - closed)
+
+    def sample_window_velocities(n_points: int, people: torch.Tensor):
+        """Window speeds for each case: the state from the sampler, the magnitude from a draw.
+
+        A closed window keeps the value 0.0, because the state is a hard zero rather than a small
+        speed. The mask is recorded in the stage's histogram, which the fine-tune stage reads. A case
+        above the hot threshold is more likely to be fully shut, because that is the case of interest.
+        """
+        flags = sampling.draw(people, window_weights)
+        histogram.record(people, flags)
+        velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
+        return velocity * (1.0 - flags)
 
     def sample_door_velocities(n_points: int):
         """Outlet speeds for the two doors: air leaves along -Y as well."""
@@ -524,16 +567,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         (probe_temperature_min, probe_temperature_max),
         (probe_humidity_min, probe_humidity_max),
         (v_min, v_max),
+        float(max_people),
     )
     feature_scale = torch.tensor(feature_scale_list, device=device, dtype=torch.float32)
     feature_offset = torch.tensor(feature_offset_list, device=device, dtype=torch.float32)
 
-    def assemble_features(coords, t, probes, window_velocity, door_velocity):
-        """Build (n, 39) from named columns, scaled, in the order the checkpoint declares.
+    def assemble_features(coords, t, probes, window_velocity, door_velocity, people):
+        """Build (n, 40) from named columns, scaled, in the order the checkpoint declares.
 
         Probe columns are filled by name from the three per-quantity blocks, so a window's CO2,
         temperature and humidity all come from the same draw and the layout order stays the only
-        place that decides column positions.
+        place that decides column positions. ``n_people`` is last because the layout says so.
         """
         blocks = {"co2": probes[0], "temperature": probes[1], "humidity": probes[2]}
         columns = {
@@ -549,6 +593,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             columns[f"window_{k + 1}_velocity"] = window_velocity[:, k : k + 1]
         for d in range(num_doors):
             columns[f"door_{d + 1}_velocity"] = door_velocity[:, d : d + 1]
+        if "n_people" in layout:
+            columns["n_people"] = people
         features = torch.cat([columns[name] for name in layout], dim=1)
         return features * feature_scale + feature_offset
 
@@ -557,6 +603,21 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # the air entering as the flow-weighted mean of those windows' probes.
     x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in bounds)
     room_volume_m3 = (x_max - x_min) * (y_max - y_min) * (z_max - z_min)
+    # The source shape must average to 1 over the room, or the configured rate means nothing. The
+    # reference grid is fixed, so the normaliser does not change between iterations.
+    source_grid = torch.tensor(
+        [
+            [x, y, z]
+            for x in np.linspace(x_min, x_max, 24)
+            for y in np.linspace(y_min, y_max, 18)
+            for z in np.linspace(z_min, z_max, 12)
+        ],
+        dtype=torch.float32,
+        device=device,
+    )
+    source_normaliser = float(
+        gaussian_source_shape(source_grid, center, source_sigma_m).mean()
+    )
     window_area_m2 = torch.tensor(
         [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
     ).view(1, -1)
@@ -652,12 +713,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
         normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
         t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
+        people = sample_people(n_points)
         features = assemble_features(
             coords,
             t,
             sample_probe_values(n_points),
-            sample_window_velocities(n_points),
+            sample_window_velocities(n_points, people),
             sample_door_velocities(n_points),
+            people,
         )
         return coords, t, features, normals
 
@@ -674,6 +737,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         pts_batches: List[torch.Tensor] = []
         t_batches: List[torch.Tensor] = []
         velocity_batches: List[torch.Tensor] = []
+        people_batches: List[torch.Tensor] = []
         window_of_point: List[torch.Tensor] = []
 
         for index, body_mesh in enumerate(mesh_windows):
@@ -688,7 +752,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             t_batches.append(
                 torch.rand(n_points_per_window, 1, device=device, dtype=torch.float32) * t_max
             )
-            velocity_batches.append(sample_window_velocities(n_points_per_window))
+            people_batch = sample_people(n_points_per_window)
+            people_batches.append(people_batch)
+            velocity_batches.append(sample_window_velocities(n_points_per_window, people_batch))
             window_of_point.append(
                 torch.full((n_points_per_window,), index, device=device, dtype=torch.long)
             )
@@ -696,6 +762,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         pts = torch.cat(pts_batches, dim=0).requires_grad_(True)  # sealed-window term differentiates in Y
         t = torch.cat(t_batches, dim=0)
         window_v = torch.cat(velocity_batches, dim=0)
+        people = torch.cat(people_batches, dim=0)
         # Each point's own window column: the through-flow it is subject to.
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
@@ -710,6 +777,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             probes,
             window_v,
             sample_door_velocities(pts.shape[0]),
+            people,
         )
         target = velocity * torch.tanh(3.0 * t / tau_ramp)
         return features, pts, target, velocity, inlet_co2
@@ -726,13 +794,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             )
             t = torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32) * t_max
             door_velocity = sample_door_velocities(n_points_per_door)
+            people_batch = sample_people(n_points_per_door)
             feature_batches.append(
                 assemble_features(
                     pts,
                     t,
                     sample_probe_values(n_points_per_door),
-                    sample_window_velocities(n_points_per_door),
+                    sample_window_velocities(n_points_per_door, people_batch),
                     door_velocity,
+                    people_batch,
                 )
             )
             target_batches.append(door_velocity[:, index : index + 1] * torch.tanh(3.0 * t / tau_ramp))
@@ -762,18 +832,20 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         coords = interior_pool[idx].clone().requires_grad_(True)
         t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
         probes = sample_probe_values(n_points)
-        window_velocity = sample_window_velocities(n_points)
+        people = sample_people(n_points)
+        window_velocity = sample_window_velocities(n_points, people)
         features = assemble_features(
             coords,
             t,
             probes,
             window_velocity,
             sample_door_velocities(n_points),
+            people,
         )
         ventilation, outdoor_ratio = ventilation_of(
             window_velocity, probe_humidity_ratio(probes[1], probes[2])
         )
-        return coords, t, features, ventilation, outdoor_ratio
+        return coords, t, features, ventilation, outdoor_ratio, people
 
     def sample_initial_condition_30d(n_points):
         """t = 0 at the nine probe points: each point carries its own measured values.
@@ -793,12 +865,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         ratio_target = probe_humidity_ratio(probes[1], probes[2]).gather(
             1, probe_index.view(-1, 1)
         )
+        people = sample_people(n_points)
         features = assemble_features(
             coords,
             t_zero,
             probes,
-            sample_window_velocities(n_points),
+            sample_window_velocities(n_points, people),
             sample_door_velocities(n_points),
+            people,
         )
         return features, co2_target, temperature_target, ratio_target
 
@@ -856,7 +930,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """Checkpoint metadata. Plain Python types only - never pickle a DictConfig, or every
         future loader of this .pth would depend on omegaconf."""
         return {
-            "model_family": "openings",
+            "model_family": "openings_occupancy",
             "input_layout": list(layout),
             "output_layout": build_output_layout(),
             "co2_unit": "ppm",
@@ -889,7 +963,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "pressure_pa": pressure_pa,
             "humidity_ref_kg_per_kg": humidity_ref,
             "humidity_output_scale": humidity_scale,
-            "moisture_generation_kg_s": moisture_generation_kg_s,
             "condensation_kg_s": condensation_kg_s,
             "room_volume_m3": room_volume_m3,
             # The network's inputs are scaled by these, one pair per layout column: the serving side
@@ -898,12 +971,23 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "input_offset": list(feature_offset_list),
             "closed_probability": closed_probability,
             "gate_velocity": gate_velocity,
+            # Who is in the room, and what the run drew for them.
+            "n_people_range": [min_people, max_people],
+            "people": {
+                "co2_g_s": float(cfg.physics.people.co2_g_s),
+                "sensible_w": float(cfg.physics.people.sensible_w),
+                "latent_kg_s": float(cfg.physics.people.latent_kg_s),
+            },
+            "source_sigma_m": source_sigma_m,
+            "source_center": [float(value) for value in center],
+            "sampling": sampling.describe(),
             # What the network is valid for, so the twin can warn instead of silently extrapolating.
             "input_ranges": {
                 "velocity": [v_min, v_max],
                 "probe_co2": [probe_co2_min, probe_co2_max],
                 "probe_temperature": [probe_temperature_min, probe_temperature_max],
                 "probe_humidity": [probe_humidity_min, probe_humidity_max],
+                "n_people": [min_people, max_people],
             },
             "tau_ramp": tau_ramp,
             "flat_lr": lr,
@@ -973,7 +1057,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             )
 
     log.info(
-        f"Starting 39D Openings Parametric PINN training from iteration {start_iter} to {total_iters:,} "
+        f"Starting 40-input openings occupancy PINN training from iteration {start_iter} to {total_iters:,} "
         f"(t in [0, {t_max:.1f}]s, V in [{v_min:.1f}, {v_max:.1f}] m/s across {num_windows} windows "
         f"and {num_doors} doors, probes at {probe_co2_min:.0f}-{probe_co2_max:.0f} ppm, "
         f"{probe_temperature_min:.1f}-{probe_temperature_max:.1f} degC, "
@@ -1028,9 +1112,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             )
             door_features, door_target = sample_doors(pts_doors_per_door)
             inp_ic, ic_co2, ic_temperature, ic_humidity = sample_initial_condition_30d(pts_ic)
-            coords_int, t_int, inp_interior, ventilation, outdoor_ratio = sample_interior_30d(
-                pts_int
-            )
+            (
+                coords_int,
+                t_int,
+                inp_interior,
+                ventilation,
+                outdoor_ratio,
+                people_int,
+            ) = sample_interior_30d(pts_int)
 
             out_walls = forward(inp_walls)
             out_windows = forward(window_features)
@@ -1073,6 +1162,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             loss_doors = door_res["tangential"] + door_res["normal"] + door_res["outlet_pressure"]
 
             # 5. Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy, humidity
+            #    The people add CO2 and sensible heat at the seated zone, and vapour to the room.
+            rates = people_sources(people_int, room_volume_m3)
+            co2_source = zone_source(
+                coords_int, center, source_sigma_m, rates.co2_ppm_s, source_normaliser
+            )
+            temperature_source = zone_source(
+                coords_int, center, source_sigma_m, rates.temperature_k_s, source_normaliser
+            )
             res_dict = compute_mass_balance_residuals(
                 coords=coords_int,
                 t=t_int,
@@ -1083,7 +1180,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 humidity_diffusivity=humidity_diffusivity,
                 ventilation=ventilation,
                 outdoor_ratio=outdoor_ratio,
-                moisture_generation_kg_s=moisture_generation_kg_s,
+                moisture_generation_kg_s=rates.moisture_kg_s,
                 condensation_kg_s=condensation_kg_s,
                 room_volume_m3=room_volume_m3,
                 humidity_ref=humidity_ref,
@@ -1092,6 +1189,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 alpha=t_alpha,
                 t_ref=t_ref_scale,
                 c_ref=c_ref,
+                co2_source_ppm_s=co2_source,
+                temperature_source_k_s=temperature_source,
             )
             loss_phy = (
                 torch.mean(res_dict["continuity"] ** 2)
@@ -1222,6 +1321,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     probe_co2_nom = np.full(PROBE_COUNT, 700.0, dtype=np.float32)
                     probe_temp_nom = np.full(PROBE_COUNT, t_ambient, dtype=np.float32)
                     probe_hum_nom = np.full(PROBE_COUNT, 45.0, dtype=np.float32)
+                    # The showcase snapshot is the case of interest: a full room with three windows
+                    # open. Clamped so a configuration without 30 people still produces a snapshot.
+                    people_nom = float(min(max(30, min_people), max_people))
                     for t_val in time_slices:
                         n_pts = grid_pts.shape[0]
                         # assemble_features, not a hand-built hstack: the feature vector is scaled
@@ -1248,6 +1350,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                                 dtype=torch.float32,
                                 device=device,
                             ),
+                            torch.full((n_pts, 1), people_nom, dtype=torch.float32, device=device),
                         )
                         preds = forward(eval_inp).cpu().numpy()
 
@@ -1269,6 +1372,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     pvd_path = os.path.join(iter_dir, "openings_timelapse.pvd")
                     write_pvd_file(pvd_path, pvd_entries)
 
+                histogram.write_csv(histogram_path, iteration=i, stage=stage.label)
                 extra_meta = build_extra_meta()
                 save_training_checkpoint(
                     os.path.join(output_dir, f"model_checkpoint_{i:05d}.pth"),
@@ -1317,7 +1421,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         log.info(
             f"Training stopped by user after iteration {interrupted_at} "
             f"({format_duration(elapsed)} this session). Saved {interrupted_path}\n"
-            f"  Resume with: .venv/bin/python training/train_parametric_openings.py "
+            f"  Resume with: .venv/bin/python training/10_train_parametric_openings_occupancy.py "
             f"resume={os.path.join(output_dir, 'model_latest.pth')}"
         )
         return
@@ -1341,13 +1445,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     )
     total_time = time.time() - start_time
     log.info(
-        f"39D Openings PINN training complete in {format_duration(total_time)}! "
+        f"Openings occupancy PINN training complete in {format_duration(total_time)}! "
         f"Saved final model to {os.path.join(output_dir, 'model_final.pth')}"
     )
 
 
 @hydra.main(
-    version_base="1.3", config_path="../", config_name="config_openings_finetune.yaml"
+    version_base="1.3", config_path="../", config_name="config_openings_occupancy.yaml"
 )
 def main(cfg: DictConfig) -> None:
     """Book the stages, then run them in order against one output directory."""

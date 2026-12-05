@@ -3,11 +3,11 @@
 
 """Inference and visualization exporter for the tunable-architecture 13D Multi-Window PINN.
 
-Companion to training/train_parametric_multi_window_tanh.py. Evaluates a trained model:
+Companion to training/07_train_parametric_multi_window_tanh.py. Evaluates a trained model:
   (x, y, z, t, V_1, V_2, ..., V_N, N_people) -> (u, v, w, p, c)
 for arbitrary combinations of independent window velocities and occupancy N_people.
 
-Differs from inference_parametric_multi_window.py in exactly two ways:
+Differs from 06_inference_parametric_multi_window.py in exactly two ways:
   1. The activation is read from the checkpoint's model_config and passed to
      FullyConnected. Tanh, SiLU and GELU are all parameterless, so a Tanh checkpoint
      loads into a SiLU-built model with identical state_dict keys and zero warnings,
