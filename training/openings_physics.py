@@ -242,6 +242,7 @@ def compute_mass_balance_residuals(
     c_ref: float = 1000.0,
     co2_source_ppm_s: torch.Tensor | float = 0.0,
     temperature_source_k_s: torch.Tensor | float = 0.0,
+    energy_exchange: torch.Tensor | None = None,
 ) -> Dict[str, torch.Tensor]:
     """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
 
@@ -258,6 +259,10 @@ def compute_mass_balance_residuals(
     the feature vector is a constant, so differentiating here yields the physical derivatives, while
     a tensor that is merely *built from* those coordinates (e.g. a ``torch.cat`` of per-opening
     batches) breaks the graph.
+
+    ``energy_exchange`` is the temperature of the air entering at each point, in degC. When it is
+    given, the energy balance carries the same ventilation term as the moisture balance,
+    ``(Q/V)(T_in - T)``. The default ``None`` adds nothing, which is what families 08-10 require.
     """
     u = out[:, 0:1]
     v = out[:, 1:2]
@@ -324,8 +329,15 @@ def compute_mass_balance_residuals(
     #    in ppm/s; it is zero by default, which reproduces the sourceless equation exactly.
     res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c - co2_source_ppm_s) / c_ref
 
-    # 6. Energy: DT/Dt - alpha lap(T) = 0, plus the sensible heat of the people as
-    #    `temperature_source_k_s`, in K/s at each point (zero by default).
+    # 6. Energy: DT/Dt - alpha lap(T) = source + (Q/V)(T_in - T).
+    #    The exchange term is the room-scale heat loss at the measured air-change rate. It is the
+    #    same term the humidity balance already carries, and it is exactly zero when Q is zero, so a
+    #    sealed room neither gains nor loses heat by ventilation.
+    exchange = (
+        torch.zeros_like(temperature)
+        if energy_exchange is None
+        else ventilation * (energy_exchange - temperature)
+    )
     res_energy = (
         temperature_t
         + u * temperature_x
@@ -333,6 +345,7 @@ def compute_mass_balance_residuals(
         + w * temperature_z
         - alpha * laplace_temperature
         - temperature_source_k_s
+        - exchange
     ) / t_ref
 
     # 7. Humidity ratio balance (kg/kg), the room's moisture mass balance:
@@ -388,6 +401,8 @@ def window_boundary_residuals(
     inlet_co2: torch.Tensor,
     gate_velocity: float = 0.1,
     c_ref: float = 1000.0,
+    inlet_temperature: torch.Tensor | None = None,
+    t_ref: float = 5.0,
 ) -> Dict[str, torch.Tensor]:
     """Window residuals for both states, as one smooth expression with no state flag.
 
@@ -395,26 +410,35 @@ def window_boundary_residuals(
     -Y, which is what ``out[:, 1:2] + target_velocity`` enforces. A closed window is `velocity = 0`,
     and the same expression then pins the wall exactly:
 
-    * inflow - normal velocity is `-velocity * tanh(3t/tau)`, CO2 is the measured value there
-    * closed - the same target is exactly 0 and the opening admits no air
+    * inflow - normal velocity is `-velocity * tanh(3t/tau)`, CO2 and temperature are the
+      measured values at that probe
+    * closed - the same targets are exactly 0 and the opening admits no air
 
     ``inlet_co2`` is the window's own probe column: the sensor sits 70 cm inside the glass, so one
     measurement answers both "what is the concentration at this opening" and "what is entering".
 
-    `gate = velocity / (velocity + gate_velocity)` scales the CO2 condition, because a wall does not
-    admit outside air while a window open a crack still does: 0 exactly at zero velocity, 0.5 at
+    `gate = velocity / (velocity + gate_velocity)` scales both inlet conditions, because a wall does
+    not admit outside air while a window open a crack still does: 0 exactly at zero velocity, 0.5 at
     `gate_velocity`, ~0.9 at 1 m/s. Windows are Y-normal here (y ~ 8.84), so the normal derivative is
-    `d/dy`.
+    `d/dy`. ``inlet_temperature`` is the probe's temperature; ``t_ref`` non-dimensionalises the term
+    the same way it does in the energy residual.
     """
     c = out[:, 4:5]
     grad_c = torch.autograd.grad(c, coords, grad_outputs=torch.ones_like(c), create_graph=True)[0]
     dc_dy = grad_c[:, 1:2]
     gate = velocity / (velocity + gate_velocity)
+    temperature = out[:, TEMPERATURE_CHANNEL : TEMPERATURE_CHANNEL + 1]
+    inlet_temperature_loss = (
+        torch.zeros((), device=out.device)
+        if inlet_temperature is None
+        else torch.mean(gate * ((temperature - inlet_temperature) / t_ref) ** 2)
+    )
 
     return {
         "tangential": torch.mean(out[:, 0:1] ** 2) + torch.mean(out[:, 2:3] ** 2),
         "normal": torch.mean((out[:, 1:2] + target_velocity) ** 2),
         "inlet_co2": torch.mean(gate * ((c - inlet_co2) / c_ref) ** 2),
+        "inlet_temperature": inlet_temperature_loss,
         "sealed_co2": torch.mean((1.0 - gate) * (dc_dy / c_ref) ** 2),
     }
 
