@@ -304,6 +304,34 @@ FAMILIES = (
                "The loss weights of the fine-tune are merged over the base weights."),
         equations="transient", output_dir=RUN_DIR,
     ),
+    Family(
+        number="11", slug="openings-ventilation", title="The ventilated openings model",
+        summary="Family 10 plus a room that loses heat at the measured air-change rate.",
+        trainer="training/11_train_parametric_openings_ventilation.py",
+        inference="inference/08_inference_openings.py",
+        config="config_openings_ventilation.yaml",
+        inputs="The 40 inputs of family 10: four coordinates, the 35 measured opening columns and "
+               "the people count.",
+        outputs="<code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, CO2 in ppm, "
+                "temperature in &deg;C and the humidity ratio.",
+        horizon="The horizon is 300 s, from <code>physics.t_max</code>.",
+        losses=(("physics", "Continuity, momentum, CO2, energy (with the exchange term) and humidity."),
+                ("walls", "Normal and tangential no-slip terms, split."),
+                ("windows", "Inlet speed, inlet CO2, inlet temperature and the sealed term."),
+                ("doors", "Outlet speed, zero relative pressure; one direction only."),
+                ("initial condition", "The nine probes at <i>t</i> = 0."),
+                ("sealed", "Zero diffusive CO2 flux at a shut window.")),
+        boundaries=(("walls", "No penetration and no slip."),
+                    ("windows", "Inlet speed, inlet CO2 and inlet temperature, gated by the speed."),
+                    ("doors", "Outlet with <i>p</i> = 0; no imposed concentration."),
+                    ("sealed room", "Every window and both doors at zero speed."),
+                    ("initial condition", "The measured value at each of the nine probes.")),
+        notes=("A door speed of zero means the room is sealed, and a sealed case closes every window.",
+               "The sealed state is drawn at <code>sampling.sealed_probability</code> and recorded in "
+               "<code>sealed_histogram.csv</code>; the fine-tune inverts those frequencies.",
+               "The 40/7 layout is family 10's, so the twin serves a checkpoint with no code change."),
+        equations="ventilated", output_dir=RUN_DIR,
+    ),
 )
 
 
@@ -315,7 +343,7 @@ def equation_block(kind: str) -> str:
     dv = "" if kind == "steady" else f"{d}<i>v</i>/&part;{dt} + "
     dw = "" if kind == "steady" else f"{d}<i>w</i>/&part;{dt} + "
     dc = "" if kind == "steady" else f"{d}<i>c</i>/&part;{dt} + "
-    return f"""
+    block = f"""
 <h3>3.1 The balance at one point</h3>
 <p>The trainer moves every term of an equation to the left side. The result must be zero at each
 point. The prediction is put into that expression. What remains is the residual. A residual of zero
@@ -351,6 +379,22 @@ families the source is zero, and the field only moves and spreads from the windo
 that stop at the five velocity and CO2 fields do not predict temperature; family 08 adds the energy and
 moisture equations on its own page.</p>
 """
+    if kind == "ventilated":
+        block += """
+<div class="eq"><span class="tag">5 &middot; energy</span>
+&part;<i>T</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>T</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>T</i>/&part;<i>z</i>
+&minus; &alpha;&nabla;&sup2;<i>T</i> = <i>S</i>(<b>x</b>) + (Q/V)(<i>T</i><sub>in</sub> &minus; <i>T</i>)
+</div>
+<p>The energy balance has the people's sensible heat as its source and one sink: the room-scale
+exchange with the incoming air, at the air-change rate <i>Q</i>/<i>V</i> that the window speeds
+measure. The inlet temperature <i>T</i><sub>in</sub> is the flow-weighted window probe. A sealed room
+has <i>Q</i> = 0 and loses nothing by ventilation.</p>
+
+<p>The window itself also carries the measured temperature as an inlet condition, gated by the
+window speed exactly like the co2. The moisture balance is the one family 08 documents.</p>
+"""
+    return block
 
 
 def function_cards(path: Path) -> list[tuple[str, str]]:
@@ -512,7 +556,7 @@ def main() -> None:
         target.write_text(page, encoding="utf-8")
         print(f"wrote {target.relative_to(REPO_ROOT)} ({len(page)} bytes, {cards} function cards)")
         written += 1
-    assert written == 8, written
+    assert written == 9, written
     print(f"ok: {written} pages, tags balanced, no style note")
 
 

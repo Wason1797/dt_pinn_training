@@ -36,6 +36,7 @@ Run any script with the environment's interpreter; activation is not necessary:
 | 08 | `training/08_train_parametric_openings.py` | `config_openings.yaml` | 39 inputs to 7 fields | [08](docs/08-openings.html) |
 | 09 | `training/09_train_parametric_openings_finetune.py` | `config_openings_finetune.yaml` | staged 08 | [09](docs/09-openings-finetune.html) |
 | 10 | `training/10_train_parametric_openings_occupancy.py` | `config_openings_occupancy.yaml` | 40 inputs to 7 fields | [10](docs/10-openings-occupancy.html) |
+| 11 | `training/11_train_parametric_openings_ventilation.py` | `config_openings_ventilation.yaml` | 40 inputs to 7 fields, heat lost through the openings | [11](docs/11-openings-ventilation.html) |
 
 ## Train
 
@@ -52,6 +53,7 @@ Run any script with the environment's interpreter; activation is not necessary:
 .venv/bin/python training/08_train_parametric_openings.py
 .venv/bin/python training/09_train_parametric_openings_finetune.py max_iters=60000
 .venv/bin/python training/10_train_parametric_openings_occupancy.py
+.venv/bin/python training/11_train_parametric_openings_ventilation.py
 ```
 
 Guard the openings geometry and the probe contract before a long run:
@@ -123,5 +125,6 @@ read-only.
   [05 occupancy](docs/05-parametric-occupancy.html) · [06 multi-window](docs/06-multi-window.html) ·
   [07 multi-window tunable](docs/07-multi-window-tanh.html) · [08 openings](docs/08-openings.html) ·
   [09 staged openings](docs/09-openings-finetune.html) ·
-  [10 openings occupancy](docs/10-openings-occupancy.html) — one page for each trainer: inputs,
+  [10 openings occupancy](docs/10-openings-occupancy.html) ·
+  [11 openings ventilation](docs/11-openings-ventilation.html) — one page for each trainer: inputs,
   equations, boundary conditions, loss terms, the function reference and the checkpoint contract.
