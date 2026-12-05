@@ -175,3 +175,130 @@ class WindowHistogram:
                         (int(row["people_bucket"]), int(row["open_windows"]))
                     ] = int(row["count"])
         return histogram
+
+
+class SealedSampling:
+    """Whether the room is sealed this case.
+
+    A sealed room has both doors at zero speed and therefore every window shut: an inflow with no
+    outlet is not a state the room can be in. The base stage draws the state at
+    ``sealed_probability``; the fine-tune draws it from the inverse-frequency weights of the base
+    histogram, so a state the base stage under-sampled is drawn more often.
+    """
+
+    def __init__(
+        self, probability: float, bucket_width: int = 10, fine_tune_cap: float = 10.0
+    ) -> None:
+        if not 0.0 <= probability <= 1.0:
+            raise ValueError(f"sealed probability={probability} is not a probability")
+        if bucket_width <= 0:
+            raise ValueError(f"bucket_width={bucket_width} must be positive")
+        self.probability = probability
+        self.bucket_width = bucket_width
+        self.fine_tune_cap = fine_tune_cap
+
+    def draw(
+        self, people: torch.Tensor, weights: Optional[torch.Tensor] = None
+    ) -> torch.Tensor:
+        """(n, 1) of 1.0 for a sealed case, 0.0 for an open one."""
+        if weights is None:
+            probability = torch.full(
+                (people.shape[0], 1), self.probability, device=people.device
+            )
+        else:
+            weights = weights.to(people.device)
+            bucket = torch.clamp(
+                people.squeeze(1).to(torch.int64) // self.bucket_width,
+                max=weights.shape[0] - 1,
+            )
+            probability = weights[bucket, 1:2]
+        return torch.bernoulli(probability)
+
+    def describe(self) -> Dict[str, float]:
+        """The settings, for the checkpoint, so a run can be reproduced."""
+        return {
+            "sealed_probability": self.probability,
+            "bucket_width": float(self.bucket_width),
+            "fine_tune_cap": self.fine_tune_cap,
+        }
+
+    def weights_from_file(
+        self, path: str, stage: str
+    ) -> Optional[torch.Tensor]:
+        """The inverse-frequency weights of a finished stage, or None when there is no histogram."""
+        if not os.path.exists(path):
+            return None
+        histogram = SealedHistogram.read_csv(path, stage=stage)
+        if not histogram.counts:
+            return None
+        return histogram.weights(cap=self.fine_tune_cap)
+
+
+class SealedHistogram:
+    """Counts of (people bucket, sealed) for one stage."""
+
+    def __init__(self, bucket_width: int) -> None:
+        self.bucket_width = bucket_width
+        self.counts: Dict[Tuple[int, int], int] = {}
+
+    def record(self, people: torch.Tensor, sealed: torch.Tensor) -> None:
+        """Add one batch to the counts."""
+        buckets = (people.squeeze(1).to(torch.int64) // self.bucket_width).tolist()
+        states = sealed.squeeze(1).to(torch.int64).tolist()
+        for bucket, state in zip(buckets, states):
+            key = (int(bucket), int(state))
+            self.counts[key] = self.counts.get(key, 0) + 1
+
+    def weights(self, cap: float) -> torch.Tensor:
+        """(buckets, 2) probabilities over {open, sealed}: inverse frequency, capped, normalised."""
+        rows = max((key[0] for key in self.counts), default=0) + 1
+        table = torch.zeros((rows, 2), dtype=torch.float64)
+        for (bucket, state), count in self.counts.items():
+            if 0 <= state < 2:
+                table[bucket, state] = 1.0 / (count + 1.0)
+        floor = table[table > 0].min()
+        table = torch.clamp(table, max=float(floor) * cap)
+        table[table == 0.0] = float(floor)
+        return (table / table.sum(dim=1, keepdim=True)).to(torch.float32)
+
+    def write_csv(self, path: str, iteration: int, stage: str) -> None:
+        """Append one block: the cumulative counts of this stage at this iteration."""
+        total = max(sum(self.counts.values()), 1)
+        os.makedirs(os.path.dirname(os.path.abspath(path)) or ".", exist_ok=True)
+        new_file = not os.path.exists(path)
+        with open(path, "a", newline="") as handle:
+            writer = csv.writer(handle)
+            if new_file:
+                writer.writerow(
+                    [
+                        "stage",
+                        "iteration",
+                        "people_bucket",
+                        "sealed",
+                        "count",
+                        "proportion",
+                    ]
+                )
+            for (bucket, state), count in sorted(self.counts.items()):
+                writer.writerow(
+                    [stage, iteration, bucket, state, count, f"{count / total:.6f}"]
+                )
+
+    @classmethod
+    def read_csv(cls, path: str, stage: str) -> "SealedHistogram":
+        """The last block that a stage wrote."""
+        histogram = cls(bucket_width=1)
+        last_iteration = None
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                if row["stage"] != stage:
+                    continue
+                iteration = int(row["iteration"])
+                if last_iteration is None or iteration > last_iteration:
+                    histogram.counts = {}
+                    last_iteration = iteration
+                if iteration == last_iteration:
+                    histogram.counts[
+                        (int(row["people_bucket"]), int(row["sealed"]))
+                    ] = int(row["count"])
+        return histogram
