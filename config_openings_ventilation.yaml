@@ -13,7 +13,7 @@
 #
 # YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
 #
-# Family 11 differences from family 10 (the 40-input layout is unchanged):
+# What this model adds to the equations:
 #   * energy:  dT/dt + u.grad(T) - alpha lap(T) = source + (Q/V)(T_in - T)
 #     Q/V comes from the sampled window areas and speeds; T_in is the flow-weighted window probe
 #     temperature. A sealed room has Q = 0 and loses no heat by ventilation.
@@ -88,7 +88,14 @@ physics:
   closed_probability: 0.4
   # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
   gate_velocity: 0.1
-  tau_ramp: 2.0
+  # The switch-on is smooth, not slow: an open opening starts at `inlet_floor` (1 mm/s) and reaches
+  # its measured speed after `tanh(3t/tau_ramp)` - 0.83 of it at 20 ms, 0.995 at 50 ms. Every frame of
+  # a served timeline but t = 0 therefore carries the full measured speed.
+  tau_ramp: 0.05
+  # The speed an open opening starts at, in m/s. Never exactly zero: a target of 0 has no gradient for
+  # the switch-on, and a still first frame reads as "the model ignored my window". A closed opening is
+  # capped by this value, so it stays exactly 0 and a sealed room stays sealed.
+  inlet_floor: 0.001
   nu: 0.01
   rho: 1.0
   diffusivity: 0.005               # CO2

@@ -517,14 +517,20 @@ velocity to zero there, so the sealed case is exact and not approximate.</p>
 
 <div class="eq">
 <span class="tag">Velocity target of an open opening</span>
-<i>v</i>(<i>t</i>) = <i>V</i> &middot; tanh(3<i>t</i> / &tau;<sub>ramp</sub>),
-&nbsp;&nbsp;&tau;<sub>ramp</sub> = 2.0 s
+<i>v</i>(<i>t</i>) = min(<i>V</i>, <i>v</i><sub>floor</sub>) +
+(<i>V</i> &minus; min(<i>V</i>, <i>v</i><sub>floor</sub>)) &middot; tanh(3<i>t</i> / &tau;<sub>ramp</sub>),
+&nbsp;&nbsp;<i>v</i><sub>floor</sub> = 1 mm/s, &nbsp;&tau;<sub>ramp</sub> = 0.05 s
 </div>
 
 <p>The ramp makes the switch-on smooth. A step from zero to a speed has no gradient, and the trainer
-differentiates through that point. With 2.0 s the opening is at 0.64 of its speed after 0.5 s, at 0.905
-after 1 s and at 0.995 after 2 s. The first frame of a 300 s timeline is the only frame that carries no
-inlet flow. <code>tau_ramp</code> is a configuration constant, and the checkpoint records it.</p>
+differentiates through that point. With 0.05 s the opening reaches 0.83 of its speed after 20 ms and
+0.995 after 50 ms, so every frame of a 300 s timeline but <i>t</i> = 0 carries the full measured speed.</p>
+
+<p>The floor starts an open opening at 1 mm/s and not at zero. A target of exactly zero has no gradient
+either, and a first frame that reads zero looks like a window that the model ignored. The floor is a cap
+on the start value, so a closed opening keeps an exact zero: <code>min(0, 0.001)</code> is 0, and a
+sealed room stays sealed. <code>tau_ramp</code> and <code>inlet_floor</code> are configuration constants,
+and the checkpoint records both.</p>
 
 <p>The CO2 and the temperature of the inlet are the window probe values, each multiplied by the gate
 <i>v</i>/(<i>v</i> + 0.1). The gate says that a window open a crack admits proportionally less outdoor
@@ -690,7 +696,8 @@ them at the top level. There is no nested metadata key. A consumer reads the nam
 the range</td></tr>
 <tr><td class="tight">energy_exchange</td><td><code>true</code></td>
 <td>A reader that has to know whether the energy equation carries the exchange term</td></tr>
-<tr><td class="tight">tau_ramp</td><td>2.0 s</td><td>Nothing. It records the inlet condition</td></tr>
+<tr><td class="tight">tau_ramp, inlet_floor</td><td>0.05 s, 0.001 m/s</td>
+<td>Nothing. They record the inlet condition</td></tr>
 <tr><td class="tight">gate_velocity</td><td>0.1 m/s</td><td>Nothing, for the same reason</td></tr>
 <tr><td class="tight">beta, t_ambient</td><td>0.0334 m/s&sup2; per K, 21 &deg;C</td>
 <td>Nothing. They record the buoyancy</td></tr>
@@ -755,8 +762,8 @@ during the 300 s.</li>
 <li>The per-person rates are constants. A person that runs adds more heat, and the model has no input
 for the activity level.</li>
 <li>Doors are outlets in every case. A door that admits air is outside what the training draw covers.</li>
-<li>The inlet ramp starts at zero. The first frame of a timeline therefore carries no inlet flow, and
-the interior fills over the following seconds.</li>
+<li>A sealed case has no inlet flow at any time, and the exchange terms are then zero. An open case
+carries 1 mm/s at <i>t</i> = 0 and its measured speed from 50 ms onward.</li>
 <li>The model is only as good as the checkpoint that a fine-tune starts from. A fine-tune of a weak
 checkpoint stays weak.</li>
 </ul>

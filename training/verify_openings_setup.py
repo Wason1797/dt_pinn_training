@@ -181,7 +181,7 @@ def check_physics() -> None:
     )
     ramp = inlet_ramp(t, 2.0)
     check(
-        "tau_ramp > 0 still spins up (0 at t=0, ~1 by 2 s)",
+        "the ramp alone starts at 0: inlet_ramp(2 s) is 0, 0.905, 1.0",
         float(ramp[0]) == 0.0 and float(ramp[2]) > 0.99,
         f"{[round(float(value), 3) for value in ramp.flatten()]}",
     )
@@ -222,15 +222,19 @@ def check_physics() -> None:
 
     import yaml as _yaml
 
-    config_path = _Path(__file__).resolve().parent.parent / "config_openings_occupancy.yaml"
-    physics_config = _yaml.safe_load(config_path.read_text())["physics"]
-    tau = float(physics_config["tau_ramp"])
-    floor = float(physics_config["inlet_floor"])
-    check(
-        "occupancy config ramps in milliseconds from the floor",
-        0.0 < tau <= 0.1 and floor == 0.001,
-        f"tau_ramp={tau} s, inlet_floor={floor} m/s",
-    )
+    for config_name in (
+        "config_openings_occupancy.yaml",
+        "config_openings_ventilation.yaml",
+    ):
+        config_path = _Path(__file__).resolve().parent.parent / config_name
+        physics_config = _yaml.safe_load(config_path.read_text())["physics"]
+        tau = float(physics_config["tau_ramp"])
+        floor = float(physics_config["inlet_floor"])
+        check(
+            f"{config_name} ramps in milliseconds from the floor",
+            0.0 < tau <= 0.1 and floor == 0.001,
+            f"tau_ramp={tau} s, inlet_floor={floor} m/s",
+        )
 
     check(
         "RH -> W -> RH round-trips",
