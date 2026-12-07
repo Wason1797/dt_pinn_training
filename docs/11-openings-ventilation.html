@@ -112,6 +112,11 @@ doors. The measured opening speeds and the counted people set each rate.</p>
 <tr><td>reading</td><td>One measured value at one probe at one time.</td></tr>
 <tr><td>air-change rate</td><td>The volume of air that enters the room in one second, divided by the room volume. Unit 1/s.</td></tr>
 <tr><td>sealed case</td><td>A case with both doors at zero speed. Every window is shut in that case.</td></tr>
+<tr><td>met</td><td>A unit of body heat. One met is 58 W for each square metre of skin.</td></tr>
+<tr><td>ppm</td><td>Parts per million by volume. The CO2 sensors report in this unit.</td></tr>
+<tr><td>% RH</td><td>Relative humidity, in percent of the vapour that the air can hold at its
+temperature.</td></tr>
+<tr><td>kg/kg</td><td>The humidity ratio: the mass of water vapour per kilogram of dry air.</td></tr>
 </tbody>
 </table>
 
@@ -187,16 +192,20 @@ of an untrained network.</p>
 
 <h2 id="people">2. The people</h2>
 
-<p>Light seated work is about 1.2 met. That is 58 W of heat for each person, and 75 W for a person
-that moves a little. The model uses 75 W, a CO2 output of about 18 litres per hour, and 55 W of latent
-heat. The count is an input column, so the model can answer for a room with a chosen number of people.</p>
+<p>Light seated work costs about 1.2 met. One met is 58 W of body heat for each square metre of
+skin, and the name stands for the metabolic equivalent of task. An adult has about 1.85 m&sup2; of
+skin, so the body gives about 107 W at rest and about 125 W at 1.2 met. Of that total, the model takes
+75 W as sensible heat and about 55 W as latent heat. The CO2 output of a seated person is about 18
+litres per hour. The count is an input column, so the model can answer for a room with a chosen number
+of people.</p>
 
 <table>
 <caption>Table 3. What one person adds, in the units of each equation.</caption>
 <thead><tr><th>Quantity</th><th>Per person, per second</th><th>Derivation</th></tr></thead>
 <tbody>
 <tr><td>CO2</td><td class="tight">0.010 g/s = 0.0123 ppm/s</td>
-<td>18 L/h at 24.05 L/mol is 7.47e-4 mol/s, times 44.01 g/mol</td></tr>
+<td>18 L/h is 0.005 L/s, or 2.08e-4 mol/s, times 44.01 g/mol, which gives 9.2e-3 g/s. The
+model uses 0.010 g/s, about 20 L/h</td></tr>
 <tr><td>Sensible heat</td><td class="tight">75 W = 1.398e-4 K/s</td>
 <td>75 W divided by 1.2 kg/m&sup3;, 1005 J/(kg&nbsp;K) and 444.8 m&sup3;</td></tr>
 <tr><td>Water vapour</td><td class="tight">2.44e-5 kg/s</td>

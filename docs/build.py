@@ -104,6 +104,9 @@ TERMS = (
     ("loss term", "The mean square of a residual. The trainer adds the terms into one number."),
     ("batch", "The set of points the trainer samples in one iteration."),
     ("field", "One predicted quantity at all points of the room."),
+    ("ppm", "Parts per million by volume. The CO2 sensors report in this unit."),
+    ("% RH", "Relative humidity, in percent of the vapour that the air can hold at its temperature."),
+    ("kg/kg", "The humidity ratio: the mass of water vapour per kilogram of dry air."),
 )
 
 RUN_DIR = "the run directory that the trainer prints, under <code>outputs/&lt;date&gt;/</code>"
