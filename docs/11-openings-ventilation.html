@@ -75,42 +75,223 @@ td.tight code{white-space:nowrap}
 <body>
 <div class="wrap">
 <nav>
-<div class="brand">Family 11</div>
-<a href="#terms">Terms</a><a href="#overview">1. What the trainer trains</a><a href="#contract">2. Inputs and outputs</a><a href="#equations">3. Equations</a><a href="#boundaries">4. Boundary and initial conditions</a><a href="#loss">5. Loss terms</a><a href="#iteration">6. One iteration</a><a href="#functions">7. Function reference</a><a href="#checkpoint">8. Checkpoint contents</a><a href="#limits">9. Limits</a>
+<div class="brand">Ventilated model</div>
+<a href="#terms">Terms</a>
+<a href="#model">1. What this model is</a>
+<a href="#people">2. The people</a>
+<a href="#equations">3. The equations</a>
+<a href="#boundaries">4. Boundary and initial conditions</a>
+<a href="#sampling">5. Sampling the opening states</a>
+<a href="#iteration">6. One iteration</a>
+<a href="#functions">7. Function reference</a>
+<a href="#checkpoint">8. Checkpoint contents</a>
+<a href="#serving">9. Serving</a>
+<a href="#limits">10. Limits</a>
 </nav>
 <main>
 
 <h1>The ventilated openings model</h1>
-<p class="sub">Family 10 plus a room that loses heat at the measured air-change rate.</p>
+<p class="sub">A room exchanges air, CO2, heat and water vapour with the outdoors through six windows and two
+doors. The measured opening speeds and the counted people set each rate.</p>
 
 <h2 id="terms">Terms</h2>
-<table><caption>The words this document uses</caption><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>network</td><td>The multilayer perceptron. It maps the input row to the output fields.</td></tr><tr><td>trainer</td><td>The program in the <code>training/</code> directory that changes the weights.</td></tr><tr><td>checkpoint</td><td>One <code>.pth</code> file with the weights, the optimiser state and the metadata.</td></tr><tr><td>residual</td><td>The value an equation must set to zero at one point.</td></tr><tr><td>loss term</td><td>The mean square of a residual. The trainer adds the terms into one number.</td></tr><tr><td>batch</td><td>The set of points the trainer samples in one iteration.</td></tr><tr><td>field</td><td>One predicted quantity at all points of the room.</td></tr></tbody></table>
 
-<h2 id="overview">1. What the trainer trains</h2>
-<p>The trainer is <code>training/11_train_parametric_openings_ventilation.py</code>. The configuration is
-<code>config_openings_ventilation.yaml</code>. <p>The inference script is <code>inference/08_inference_openings.py</code>.</p> Each run writes a checkpoint into
-the run directory that the trainer prints, under <code>outputs/&lt;date&gt;/</code>.</p>
-<div class="pipe"><span>measured inputs</span><b>&rarr;</b><span>network</span><b>&rarr;</b>
-<span>predicted fields</span><b>&rarr;</b><span>loss terms</span><b>&rarr;</b>
-<span>one optimiser step</span></div>
+<table>
+<caption>The words this document uses</caption>
+<thead><tr><th>Term</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>network</td><td>The multilayer perceptron. It maps one input row to seven output values.</td></tr>
+<tr><td>trainer</td><td>The program that changes the weights. Here <code>training/11_train_parametric_openings_ventilation.py</code>.</td></tr>
+<tr><td>checkpoint</td><td>One <code>.pth</code> file. It holds the weights, the optimiser state and the metadata.</td></tr>
+<tr><td>residual</td><td>The value that one equation must set to zero at one point.</td></tr>
+<tr><td>loss term</td><td>The mean square of a residual over a batch. The trainer adds terms into one number.</td></tr>
+<tr><td>batch</td><td>The set of points that the trainer samples in one iteration.</td></tr>
+<tr><td>field</td><td>One predicted quantity at every point of the room.</td></tr>
+<tr><td>probe</td><td>One sensor position. This model uses nine: the room centre, six windows and two doors.</td></tr>
+<tr><td>opening</td><td>One window or one door. A window admits air. A door removes air.</td></tr>
+<tr><td>reading</td><td>One measured value at one probe at one time.</td></tr>
+<tr><td>air-change rate</td><td>The volume of air that enters the room in one second, divided by the room volume. Unit 1/s.</td></tr>
+<tr><td>sealed case</td><td>A case with both doors at zero speed. Every window is shut in that case.</td></tr>
+</tbody>
+</table>
 
-<h2 id="contract">2. Inputs and outputs</h2>
-<p>The 40 inputs of family 10: four coordinates, the 35 measured opening columns and the people count.</p>
-<p>The network predicts <code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, CO2 in ppm, temperature in &deg;C and the humidity ratio.</p>
-<p>The horizon is 300 s, from <code>physics.t_max</code>.</p>
+<h2 id="model">1. What this model is</h2>
 
-<h2 id="equations">3. Equations</h2>
+<p>The model is a fully connected network. It maps 40 numbers to 7 numbers. The 40 numbers describe
+one point in the room at one time. The 7 numbers are the state of the air at that point.</p>
+
+<div class="eq">
+<span class="tag">Mapping</span>
+(x, y, z, t, 35 measured columns, n people) &nbsp;&rarr;&nbsp; (u, v, w, p, CO2, T, W)
+</div>
+
+<p>The model predicts the flow and the three scalars together, so the flow carries the scalars. The
+room also loses heat and water vapour to the air that the windows admit. That exchange is a term in the
+energy and the moisture equation. Its rate is the air-change rate that the measured window speeds and
+the window areas give.</p>
+
+<table>
+<caption>Table 1. The 40 input columns, in the order of <code>input_layout</code>, with the valid range of each group.</caption>
+<thead><tr><th>Count</th><th>Columns</th><th>Valid range</th><th>Source</th></tr></thead>
+<tbody>
+<tr><td>4</td><td class="tight"><code>x</code>, <code>y</code>, <code>z</code>, <code>t</code></td>
+<td>x 0.0576 to 15.5294 m, y &minus;0.0129 to 9.1552 m, z &minus;0.0047 to 3.1311 m, t 0 to 300 s</td>
+<td>The point and the time</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_velocity</code> … <code>window_6_velocity</code></td>
+<td>0 to 5 m/s</td><td>The window state and a speed draw</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_co2</code> … <code>window_6_co2</code></td>
+<td>388 to 3759 ppm</td><td>The probe 70 cm inside each window</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_temperature</code> … <code>window_6_temperature</code></td>
+<td>15.9 to 30.6 &deg;C</td><td>The same probe</td></tr>
+<tr><td>6</td><td class="tight"><code>window_1_humidity</code> … <code>window_6_humidity</code></td>
+<td>15.4 to 63.9 % RH</td><td>The same probe</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_velocity</code>, <code>door_2_velocity</code></td>
+<td>0 to 5 m/s</td><td>The door state and a speed draw</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_co2</code>, <code>door_2_co2</code></td>
+<td>388 to 3759 ppm</td><td>The probe at each door</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_temperature</code>, <code>door_2_temperature</code></td>
+<td>15.9 to 30.6 &deg;C</td><td>The same probe</td></tr>
+<tr><td>2</td><td class="tight"><code>door_1_humidity</code>, <code>door_2_humidity</code></td>
+<td>15.4 to 63.9 % RH</td><td>The same probe</td></tr>
+<tr><td>3</td><td class="tight"><code>probe_0_co2</code>, <code>probe_0_temperature</code>,
+<code>probe_0_humidity</code></td><td>388 to 3759 ppm, 15.9 to 30.6 &deg;C, 15.4 to 63.9 % RH</td>
+<td>The station at the room centre</td></tr>
+<tr><td>1</td><td class="tight"><code>n_people</code></td><td>0 to 60</td>
+<td>The user, or a draw during training</td></tr>
+</tbody>
+</table>
+
+<p class="note">One measurement, one column. The probe of a window sits 70 cm inside the glass, so its
+reading is the air at that opening. The same number is the inlet condition of the window and the
+measured value at <i>t</i> = 0. There is no second column for the inlet.</p>
+
+<table>
+<caption>Table 2. The 7 output channels.</caption>
+<thead><tr><th>Channel</th><th>Unit</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td class="tight"><code>u</code>, <code>v</code>, <code>w</code></td><td>m/s</td>
+<td>Air velocity along x, y and z</td></tr>
+<tr><td class="tight"><code>p</code></td><td>Pa</td><td>Pressure, minus the hydrostatic part</td></tr>
+<tr><td class="tight"><code>co2_ppm</code></td><td>ppm</td><td>CO2 concentration</td></tr>
+<tr><td class="tight"><code>temperature_c</code></td><td>&deg;C</td><td>Air temperature</td></tr>
+<tr><td class="tight"><code>humidity_ratio</code></td><td>kg/kg</td><td>Water vapour per kg of dry air</td></tr>
+</tbody>
+</table>
+
+<p>The trainable part has six hidden layers of 412 units with the tanh activation, and 870 563
+parameters at the settings in <code>config_openings_ventilation.yaml</code>. The layer width is
+<code>arch.layer_size</code>. Each input column is scaled to roughly &minus;1 to 1 with one scale and
+one offset, and the serving side applies the same pair. The humidity ratio is predicted as
+<code>W / 0.01</code> and multiplied back, because 7e-3 kg/kg is three orders below the natural range
+of an untrained network.</p>
+
+<h2 id="people">2. The people</h2>
+
+<p>Light seated work is about 1.2 met. That is 58 W of heat for each person, and 75 W for a person
+that moves a little. The model uses 75 W, a CO2 output of about 18 litres per hour, and 55 W of latent
+heat. The count is an input column, so the model can answer for a room with a chosen number of people.</p>
+
+<table>
+<caption>Table 3. What one person adds, in the units of each equation.</caption>
+<thead><tr><th>Quantity</th><th>Per person, per second</th><th>Derivation</th></tr></thead>
+<tbody>
+<tr><td>CO2</td><td class="tight">0.010 g/s = 0.0123 ppm/s</td>
+<td>18 L/h at 24.05 L/mol is 7.47e-4 mol/s, times 44.01 g/mol</td></tr>
+<tr><td>Sensible heat</td><td class="tight">75 W = 1.398e-4 K/s</td>
+<td>75 W divided by 1.2 kg/m&sup3;, 1005 J/(kg&nbsp;K) and 444.8 m&sup3;</td></tr>
+<tr><td>Water vapour</td><td class="tight">2.44e-5 kg/s</td>
+<td>About 55 W of latent heat at 2.45 MJ/kg</td></tr>
+</tbody>
+</table>
+
+<p>The room volume is 444.8 m&sup3;. One gram per second of CO2 raises this room by 1.229 ppm in one
+second. One ppm is 1.83e-3 g/m&sup3;, and the room holds 444.8 m&sup3; of air. Thirty people add
+0.369 ppm/s of CO2, 4.19e-3 K/s of heat and 1.371e-6 kg/kg/s of water vapour. Over the 300 s horizon
+that is 111 ppm, 1.26 K and 4.1e-4 kg/kg.</p>
+
+<table>
+<caption>Table 4. The rates for a room of several people, and what 300 s of it gives with no air change.</caption>
+<thead><tr><th>People</th><th>CO2 rate (ppm/s)</th><th>CO2 after 300 s (ppm)</th>
+<th>Heat rate (K/s)</th><th>Temperature after 300 s (K)</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0.0000</td><td>0.0</td><td>0.000e+00</td><td>0.000</td></tr>
+<tr><td>5</td><td>0.0614</td><td>18.4</td><td>6.99e-4</td><td>0.210</td></tr>
+<tr><td>15</td><td>0.1843</td><td>55.3</td><td>2.10e-3</td><td>0.629</td></tr>
+<tr><td>30</td><td>0.3686</td><td>110.6</td><td>4.19e-3</td><td>1.258</td></tr>
+<tr><td>60</td><td>0.7371</td><td>221.1</td><td>8.39e-3</td><td>2.517</td></tr>
+</tbody>
+</table>
+
+<p class="note">The table assumes that no air leaves the room. A ventilated room removes the CO2 and
+the heat as fast as the people add them. Each window has an area of 5.043 m&sup2;. Three windows at
+1.0 m/s move 15.1 m&sup3;/s, which is an air-change rate of 0.0340 1/s and a time constant of 29.4 s.
+Thirty people then settle about 0.369 &times; 29.4 = 10.8 ppm above the outdoor value. The model learns
+this balance from the equations. The trainer adds no exchange by hand.</p>
+
+<h3>The shape of the source</h3>
+
+<p>The people do not fill the room. They sit near the middle, at the height of a seated person. The
+CO2 and the sensible heat are therefore one Gaussian at that point, and not a constant over the whole
+volume. The water vapour is spread over the room, because the moisture balance works with one number
+per room.</p>
+
+<div class="eq">
+<span class="tag">Zone shape</span>
+S(x) = R &middot; g(x) / mean(g)
+&nbsp;&nbsp;with&nbsp;&nbsp;
+g(x) = exp(&minus;|x &minus; x<sub>c</sub>|&sup2; / 2&sigma;&sup2;)
+</div>
+
+<p>R is the rate from Table 3, multiplied by the number of people. The centre x<sub>c</sub> is
+<code>(7.79, 4.57, 1.10)</code> m, from <code>find_seated_breathing_center()</code>. The width
+&sigma; is <code>source_sigma_m</code>, 2.5 m by default. The mean runs over a fixed grid of 24 by 18
+by 12 points, so the volume average of S(x) equals R. The total that the people add is then exactly
+the rate, and the width only sets where it appears.</p>
+
+<h2 id="equations">3. The equations</h2>
 
 <h3>3.1 The balance at one point</h3>
+
 <p>The trainer moves every term of an equation to the left side. The result must be zero at each
 point. The prediction is put into that expression. What remains is the residual. A residual of zero
-means the prediction obeys the law at that point.</p>
+means that the prediction obeys the law at that point. A residual of 0.3 1/s on continuity means that
+the flow expands by 30 % in one second at that point, and that air appears there.</p>
 
-<div class="eq"><span class="tag">1 &middot; continuity</span>
+<p>The derivative of a channel with respect to a coordinate comes from autograd on the network, not
+from a grid and not from finite differences. One point is not enough, because one residual can be zero
+by accident. The trainer therefore minimises the mean square of a residual over a batch of points, and
+that mean is a loss term.</p>
+
+<p>Four of the six equations below are written in the advective form, <i>u</i>&middot;&nabla;&phi;. That
+form conserves the scalar exactly where the flow is divergence free. Continuity is one of the six
+equations, so the network has to hold both at the same time.</p>
+
+<h3>3.2 Continuity</h3>
+
+<div class="eq">
+<span class="tag">1 &middot; continuity</span>
 &part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i> = 0
 </div>
 
-<div class="eq"><span class="tag">2 &middot; momentum, X and Y</span>
+<table>
+<caption>Table 5. The terms of the continuity equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>u</i>/&part;<i>x</i></td><td>Change of the x-speed along x</td>
+<td>Air that speeds up as it moves east</td></tr>
+<tr><td class="tight">&part;<i>v</i>/&part;<i>y</i></td><td>Change of the y-speed along y</td>
+<td>Air that slows as it crosses the room</td></tr>
+<tr><td class="tight">&part;<i>w</i>/&part;<i>z</i></td><td>Change of the vertical speed with height</td>
+<td>Air that rises and spreads</td></tr>
+<tr><td class="tight">sum = 0</td><td>The three terms cancel</td>
+<td>No point stores air. What enters a point leaves it</td></tr>
+</tbody>
+</table>
+
+<h3>3.3 Momentum along x and along y</h3>
+
+<div class="eq">
+<span class="tag">2 &middot; momentum, X and Y</span>
 &part;<i>u</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>u</i>/&part;<i>x</i> +
 <i>v</i>&nbsp;&part;<i>u</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>u</i>/&part;<i>z</i>
 + (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>x</i> &minus; &nu;&nabla;&sup2;<i>u</i> = 0<br>
@@ -119,72 +300,465 @@ means the prediction obeys the law at that point.</p>
 + (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>y</i> &minus; &nu;&nabla;&sup2;<i>v</i> = 0
 </div>
 
-<div class="eq"><span class="tag">3 &middot; momentum, Z</span>
+<table>
+<caption>Table 6. The terms of the two horizontal momentum equations.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>u</i>/&part;<i>t</i></td><td>Change of the x-speed in time</td>
+<td>Air that starts to move, or stops</td></tr>
+<tr><td class="tight"><i>u</i>&nabla;<i>u</i></td><td>Transport of the x-speed by the flow</td>
+<td>A jet from a window drags the air in front of it</td></tr>
+<tr><td class="tight">(1/&rho;)&part;<i>p</i>/&part;<i>x</i></td><td>Pressure force per unit mass</td>
+<td>The pressure difference that a full room and a sealed door build up</td></tr>
+<tr><td class="tight">&nu;&nabla;&sup2;<i>u</i></td><td>Friction between neighbouring layers of air</td>
+<td>Slow air near a wall pulls on fast air beside it. &nu; is 0.01 m&sup2;/s</td></tr>
+</tbody>
+</table>
+
+<h3>3.4 Momentum along z</h3>
+
+<div class="eq">
+<span class="tag">3 &middot; momentum, Z</span>
 &part;<i>w</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>w</i>/&part;<i>x</i> +
 <i>v</i>&nbsp;&part;<i>w</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>w</i>/&part;<i>z</i>
-+ (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>z</i> &minus; &nu;&nabla;&sup2;<i>w</i> = 0
++ (1/&rho;)&nbsp;&part;<i>p</i>/&part;<i>z</i> &minus; &nu;&nabla;&sup2;<i>w</i>
+&minus; &beta;(<i>T</i> &minus; <i>T</i><sub>amb</sub>) = 0
 </div>
 
-<div class="eq"><span class="tag">4 &middot; CO2 transport</span>
+<table>
+<caption>Table 7. The terms of the vertical momentum equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>w</i>/&part;<i>t</i>, <i>u</i>&nabla;<i>w</i></td>
+<td>The vertical speed, and its change in time and space</td>
+<td>Air that rises from the warm floor and turns over</td></tr>
+<tr><td class="tight">(1/&rho;)&part;<i>p</i>/&part;<i>z</i></td><td>Vertical pressure force</td>
+<td>The pressure that holds the air up, minus the hydrostatic part</td></tr>
+<tr><td class="tight">&nu;&nabla;&sup2;<i>w</i></td><td>Friction between layers of rising air</td>
+<td>The same friction as in the horizontal equations</td></tr>
+<tr><td class="tight">&minus;&beta;(<i>T</i> &minus; <i>T</i><sub>amb</sub>)</td>
+<td>Buoyancy, in m/s&sup2;</td>
+<td>Warm air is lighter. Above 21 &deg;C the term lifts the air, below it the term pulls down</td></tr>
+</tbody>
+</table>
+
+<p>The vertical equation is a separate group because of the last term. Gravity acts along z only, so
+the buoyancy term appears in no other equation. The coefficient is
+&beta; = <i>g</i>/<i>T</i><sub>mean</sub> = 9.81/294 = 0.0334 m/s&sup2; per K, and the reference
+temperature is 21 &deg;C. A pocket of air 5 K above the reference feels 0.167 m/s&sup2; upward. That is
+a fifth of gravity, and it is the reason the temperature field can drive the flow without a fan.</p>
+
+<p>The reference temperature is not a boundary condition. It is the point where the linear expansion of
+air density is taken. A room that sits at 21 &deg;C has no net buoyancy, and the flow is then driven by
+the pressure and the openings alone.</p>
+
+<h3>3.5 CO2</h3>
+
+<div class="eq">
+<span class="tag">4 &middot; CO2 transport, with the people as a source</span>
 &part;<i>c</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>c</i>/&part;<i>x</i> +
 <i>v</i>&nbsp;&part;<i>c</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>c</i>/&part;<i>z</i>
-&minus; <i>D</i>&nabla;&sup2;<i>c</i> = <i>S</i>(<b>x</b>)
+&minus; <i>D</i>&nabla;&sup2;<i>c</i> = <i>S</i><sub>c</sub>(<b>x</b>)
 </div>
 
-<p>The transport equation has a source only in the legacy occupancy model (family 05). In the other
-families the source is zero, and the field only moves and spreads from the window inlet. The families
-that stop at the five velocity and CO2 fields do not predict temperature; family 08 adds the energy and
-moisture equations on its own page.</p>
+<table>
+<caption>Table 8. The terms of the CO2 equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>c</i>/&part;<i>t</i></td><td>Change of CO2 at a fixed point</td>
+<td>The concentration rises when the air brings in more CO2 than it takes away</td></tr>
+<tr><td class="tight"><i>u</i>&nabla;<i>c</i></td><td>Transport of CO2 by the air</td>
+<td>An open window carries CO2 to the far wall and out of the door</td></tr>
+<tr><td class="tight"><i>D</i>&nabla;&sup2;<i>c</i></td><td>Spread of CO2 by molecular diffusion</td>
+<td>Small in air. It keeps the field smooth and removes sharp edges</td></tr>
+<tr><td class="tight"><i>S</i><sub>c</sub>(<b>x</b>)</td><td>CO2 from the people, in ppm/s</td>
+<td>A Gaussian at the seated breathing plane. Zero for a room with no people</td></tr>
+</tbody>
+</table>
 
-<div class="eq"><span class="tag">5 &middot; energy</span>
+<p>The residual divides this equation by <code>c_ref</code> = 1000 ppm, so its size is comparable to
+the momentum residuals. The source is the count times 0.0123 ppm/s, shaped by Table 3 and the zone
+expression above. The window admits outdoor CO2 as an inlet condition, weighted by the gate of
+section 4.1.</p>
+
+<h3>3.6 Energy</h3>
+
+<div class="eq">
+<span class="tag">5 &middot; energy, with the people and the air change</span>
 &part;<i>T</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>T</i>/&part;<i>x</i> +
 <i>v</i>&nbsp;&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>T</i>/&part;<i>z</i>
-&minus; &alpha;&nabla;&sup2;<i>T</i> = <i>S</i>(<b>x</b>) + (Q/V)(<i>T</i><sub>in</sub> &minus; <i>T</i>)
+&minus; &alpha;&nabla;&sup2;<i>T</i> = <i>S</i><sub>T</sub>(<b>x</b>)
++ <span class="frac"><span class="num"><i>Q</i></span><span class="den"><i>V</i></span></span>(<i>T</i><sub>in</sub> &minus; <i>T</i>)
 </div>
-<p>The energy balance has the people's sensible heat as its source and one sink: the room-scale
-exchange with the incoming air, at the air-change rate <i>Q</i>/<i>V</i> that the window speeds
-measure. The inlet temperature <i>T</i><sub>in</sub> is the flow-weighted window probe. A sealed room
-has <i>Q</i> = 0 and loses nothing by ventilation.</p>
 
-<p>The window itself also carries the measured temperature as an inlet condition, gated by the
-window speed exactly like the co2. The moisture balance is the one family 08 documents.</p>
+<table>
+<caption>Table 9. The terms of the energy equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>T</i>/&part;<i>t</i></td><td>Change of temperature in time</td>
+<td>A room heats while the people add heat, and cools when cold air arrives</td></tr>
+<tr><td class="tight"><i>u</i>&nabla;<i>T</i></td><td>Heat carried by the air</td>
+<td>Warm air rises from the seated zone and leaves through a door</td></tr>
+<tr><td class="tight">&alpha;&nabla;&sup2;<i>T</i></td><td>Heat that spreads by diffusion</td>
+<td>Effective, 0.005 m&sup2;/s, larger than air's molecular value</td></tr>
+<tr><td class="tight"><i>S</i><sub>T</sub>(<b>x</b>)</td><td>Sensible heat from the people, in K/s</td>
+<td>The source. It sits at the same breathing plane as the CO2 source</td></tr>
+<tr><td class="tight"><i>Q</i>/<i>V</i></td><td>Air-change rate, 1/s</td>
+<td>How many room volumes pass through in one second. Arithmetic from the window areas and speeds</td></tr>
+<tr><td class="tight">(<i>Q</i>/<i>V</i>)(<i>T</i><sub>in</sub> &minus; <i>T</i>)</td>
+<td>Heat that the incoming air adds or removes</td>
+<td>Positive when the incoming air is warmer than the room. This is the room's heat loss</td></tr>
+</tbody>
+</table>
 
+<p><i>T</i><sub>in</sub> is the flow-weighted mean of the six window probe temperatures, so the window
+with the largest flow sets most of it. A sealed case has <i>Q</i> = 0, and the exchange term is then
+exactly zero: a sealed room keeps its heat. The residual divides by <code>t_ref_scale</code> = 5 K.</p>
+
+<h3>3.7 Water vapour</h3>
+
+<div class="eq">
+<span class="tag">6 &middot; water vapour</span>
+&part;<i>W</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>W</i>/&part;<i>x</i> +
+<i>v</i>&nbsp;&part;<i>W</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>W</i>/&part;<i>z</i>
+&minus; <i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i> =
+<span class="frac"><span class="num"><i>m</i><sub>gen</sub></span><span class="den">&rho;<i>V</i></span></span>
++ <span class="frac"><span class="num"><i>Q</i></span><span class="den"><i>V</i></span></span>(<i>W</i><sub>out</sub> &minus; <i>W</i>)
+&minus; <span class="frac"><span class="num"><i>m</i><sub>cond</sub></span><span class="den">&rho;<i>V</i></span></span>
+</div>
+
+<table>
+<caption>Table 10. The terms of the water vapour equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>W</i>/&part;<i>t</i>, <i>u</i>&nabla;<i>W</i></td>
+<td>Change of vapour in time, and its transport by the air</td>
+<td>Humid air moves to the door and leaves the room</td></tr>
+<tr><td class="tight"><i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i></td>
+<td>Spread of vapour by diffusion</td><td>Effective, 0.005 m&sup2;/s</td></tr>
+<tr><td class="tight"><i>m</i><sub>gen</sub>/(&rho;<i>V</i>)</td><td>Vapour from the people, in kg/kg per s</td>
+<td>Uniform over the room. At 30 people it is 1.371e-6 kg/kg/s</td></tr>
+<tr><td class="tight">(<i>Q</i>/<i>V</i>)(<i>W</i><sub>out</sub> &minus; <i>W</i>)</td>
+<td>Vapour that the incoming air adds or removes</td>
+<td>The same exchange as the energy equation, with the outdoor vapour as the reference</td></tr>
+<tr><td class="tight"><i>m</i><sub>cond</sub>/(&rho;<i>V</i>)</td><td>Vapour that condenses</td>
+<td>Zero in this model. The term is kept so that a later closure has a place to enter</td></tr>
+</tbody>
+</table>
+
+<p><i>W</i><sub>out</sub> is the flow-weighted humidity ratio of the incoming window air. The probes
+report relative humidity, so the trainer converts each reading with the Magnus-Tetens curve and the
+probe's own temperature. Vapour is carried as the ratio <i>W</i> and not as relative humidity, because
+<i>W</i> conserves mass linearly. The residual divides by
+<code>humidity_ref_kg_per_kg</code> = 0.002 kg/kg.</p>
+
+<h3>3.8 The quantities that the equations derive</h3>
+
+<table>
+<caption>Table 11. Derived quantities, where they come from, and their size.</caption>
+<thead><tr><th>Quantity</th><th>Formula</th><th>Size</th></tr></thead>
+<tbody>
+<tr><td class="tight"><i>Q</i>/<i>V</i></td>
+<td>&Sigma;<sub>w</sub> <i>A</i><sub>w</sub> <i>v</i><sub>w</sub> / <i>V</i></td>
+<td>0.0340 1/s for three windows at 1 m/s. Each window has an area of 5.043 m&sup2;. The volume is
+444.8 m&sup3;</td></tr>
+<tr><td class="tight"><i>T</i><sub>in</sub></td>
+<td>&Sigma;<sub>w</sub> <i>A</i><sub>w</sub> <i>v</i><sub>w</sub> <i>T</i><sub>w</sub> / &Sigma;<sub>w</sub> <i>A</i><sub>w</sub> <i>v</i><sub>w</sub></td>
+<td>Between the coldest and the warmest window probe</td></tr>
+<tr><td class="tight"><i>W</i><sub>out</sub></td>
+<td>The same weighting, with the humidity ratio of each window</td>
+<td>Between the driest and the most humid window probe</td></tr>
+<tr><td class="tight">gate</td>
+<td><i>v</i>/(<i>v</i> + <i>v</i><sub>gate</sub>), <i>v</i><sub>gate</sub> = 0.1 m/s</td>
+<td>0 at zero speed, 0.5 at 0.1 m/s, 0.91 at 1 m/s. It scales each inlet condition</td></tr>
+</tbody>
+</table>
+
+<p>The air-change rate is computed for each case from the window speeds that the case carries. Every
+point of that case sees the same value, because the exchange is a room-scale effect. When every window
+is shut the rate is zero, and both exchange terms vanish.</p>
 
 <h2 id="boundaries">4. Boundary and initial conditions</h2>
-<table><caption>One condition for each surface</caption><thead><tr><th>Surface</th><th>Condition</th></tr></thead><tbody><tr><td>walls</td><td>No penetration and no slip.</td></tr><tr><td>windows</td><td>Inlet speed, inlet CO2 and inlet temperature, gated by the speed.</td></tr><tr><td>doors</td><td>Outlet with <i>p</i> = 0; no imposed concentration.</td></tr><tr><td>sealed room</td><td>Every window and both doors at zero speed.</td></tr><tr><td>initial condition</td><td>The measured value at each of the nine probes.</td></tr></tbody></table>
 
-<h2 id="loss">5. Loss terms</h2>
-<p>Each term is the mean of a squared residual over its batch of points. The trainer multiplies each
-term by its weight and adds the results into one number.</p>
-<table><caption>The terms of the objective</caption><thead><tr><th>Term</th><th>What it measures</th></tr></thead><tbody><tr><td>physics</td><td>Continuity, momentum, CO2, energy (with the exchange term) and humidity.</td></tr><tr><td>walls</td><td>Normal and tangential no-slip terms, split.</td></tr><tr><td>windows</td><td>Inlet speed, inlet CO2, inlet temperature and the sealed term.</td></tr><tr><td>doors</td><td>Outlet speed, zero relative pressure; one direction only.</td></tr><tr><td>initial condition</td><td>The nine probes at <i>t</i> = 0.</td></tr><tr><td>sealed</td><td>Zero diffusive CO2 flux at a shut window.</td></tr></tbody></table>
+<table>
+<caption>Table 12. One condition for each surface.</caption>
+<thead><tr><th>Surface</th><th>Condition</th><th>How the trainer enforces it</th></tr></thead>
+<tbody>
+<tr><td>Walls, floor, ceiling, obstacles</td>
+<td>No penetration and no slip</td>
+<td>The normal velocity is zero and the two tangential components are zero. The normal term carries
+weight 1. The tangential term is reported with weight 0</td></tr>
+<tr><td>Windows</td>
+<td>Inlet speed along &minus;Y, with outdoor CO2 and outdoor temperature</td>
+<td>The normal velocity equals the target speed. The CO2 and the temperature equal the probe, each
+scaled by the gate</td></tr>
+<tr><td>Doors</td>
+<td>Outlet, with <i>p</i> = 0 and no imposed concentration</td>
+<td>The normal velocity equals the target speed along +Y, and the relative pressure is zero. Nothing
+is imposed on the scalars, because whatever reaches the door leaves with the flow</td></tr>
+<tr><td>Sealed case</td>
+<td>Both doors at zero speed, and every window shut</td>
+<td>Drawn as one state at <code>sampling.sealed_probability</code>. The velocity targets are then
+exactly zero everywhere</td></tr>
+<tr><td>Initial condition</td>
+<td>The measured value at each of the nine probes, at <i>t</i> = 0</td>
+<td>The three scalars are anchored at their own probe positions. The flow starts at rest</td></tr>
+</tbody>
+</table>
+
+<h3>4.1 The opening boundary condition</h3>
+
+<p>An opening carries its measured speed as a boundary condition on the air velocity. A window admits
+air along the inward normal, which is &minus;Y. A door removes air along +Y. The trainer evaluates that
+condition, so the opening speed enters the model as data and not as a prediction.</p>
+
+<p>A closed opening is a no-slip wall. Its speed is exactly zero, and the same expression pins the
+velocity to zero there, so the sealed case is exact and not approximate.</p>
+
+<div class="eq">
+<span class="tag">Velocity target of an open opening</span>
+<i>v</i>(<i>t</i>) = <i>V</i> &middot; tanh(3<i>t</i> / &tau;<sub>ramp</sub>),
+&nbsp;&nbsp;&tau;<sub>ramp</sub> = 2.0 s
+</div>
+
+<p>The ramp makes the switch-on smooth. A step from zero to a speed has no gradient, and the trainer
+differentiates through that point. With 2.0 s the opening is at 0.64 of its speed after 0.5 s, at 0.905
+after 1 s and at 0.995 after 2 s. The first frame of a 300 s timeline is the only frame that carries no
+inlet flow. <code>tau_ramp</code> is a configuration constant, and the checkpoint records it.</p>
+
+<p>The CO2 and the temperature of the inlet are the window probe values, each multiplied by the gate
+<i>v</i>/(<i>v</i> + 0.1). The gate says that a window open a crack admits proportionally less outdoor
+air, and a shut window admits none. One expression covers both states, so the trainer carries no
+open-or-closed flag.</p>
+
+<h2 id="sampling">5. Sampling the opening states</h2>
+
+<p>Training draws fresh window and door states for every batch. A window is shut with probability
+<code>closed_probability</code>, 0.4, and an open window draws a speed uniformly from 0 to 5 m/s. The
+draws are independent, so the number of open windows follows a binomial distribution.</p>
+
+<table>
+<caption>Table 13. The base stage, with each window shut independently at 0.4.</caption>
+<thead><tr><th>Open windows</th><th>Share of cases</th><th>Why it matters</th></tr></thead>
+<tbody>
+<tr><td>0</td><td>0.41 %</td><td>The closed room. One case in 244</td></tr>
+<tr><td>1</td><td>3.69 %</td><td>Weak ventilation</td></tr>
+<tr><td>2</td><td>13.82 %</td><td>Common</td></tr>
+<tr><td>3</td><td>27.65 %</td><td>Most common single count</td></tr>
+<tr><td>4</td><td>31.10 %</td><td>Most common</td></tr>
+<tr><td>5</td><td>18.66 %</td><td>Strong ventilation</td></tr>
+<tr><td>6</td><td>4.67 %</td><td>Every window open</td></tr>
+</tbody>
+</table>
+
+<p>A door draws its speed uniformly from 0 to 5 m/s. A door is an outlet in every case, so the model
+never sees a door that admits air. A case is sealed when both doors draw exactly zero speed, and the
+drawer then shuts every window as well. The sealed probability is
+<code>sampling.sealed_probability</code>, 0.1. The independent door draw never produces exactly zero,
+so the sealed state is drawn on purpose and not by chance.</p>
+
+<p>Every batch records what it drew. The window counts go into
+<code>sampling_histogram.csv</code>, one row per snapshot, people bucket and open-window count. The
+sealed draws go into <code>sealed_histogram.csv</code>, one row per snapshot and people bucket.</p>
+
+<pre><code>stage,iteration,people_bucket,open_windows,count,proportion
+base,0,2,0,37,0.040217
+base,0,2,1,5,0.005435
+base,0,2,2,19,0.020652</code></pre>
+
+<h3>The hot rule</h3>
+
+<p>A case with more than <code>hot_people_threshold</code> people, 25 by default, is forced fully shut
+with probability <code>hot_all_closed_probability</code>, 0.5 by default. Below the threshold the draw
+is not changed. The rule applies in both stages, because a full room without ventilation is the case
+that the model must get right.</p>
+
+<p>On a batch of 20 000 cases with 30 people, 50.3 % of the draws come out fully shut. The expected
+share is 0.5 + 0.5 &times; 0.4<sup>6</sup> = 50.03 %. The guard
+<code>training/verify_openings_setup.py</code> checks that number, and it checks the independent draw at
+low occupancy as well.</p>
+
+<h3>The fine-tune stage</h3>
+
+<p>The fine-tune reads the last block of the <code>base</code> stage and gives each state a weight of
+1/(count + 1). A state that the base stage saw rarely gets a larger weight. The ratio between the
+largest and the smallest weight is capped at <code>sampling.fine_tune_cap</code>, 10 by default, so one
+rare state cannot fill a whole batch. The sealed state has its own table and its own weights. The
+fine-tune never reads its own blocks, so the reweighting stays fixed for the whole stage.</p>
 
 <h2 id="iteration">6. One iteration</h2>
+
+<div class="pipe">
+<span><b>1</b> Draw n_people per case</span>
+<span><b>2</b> Draw the sealed state</span>
+<span><b>3</b> Draw windows and doors</span>
+<span><b>4</b> Build the 40 features</span>
+<span><b>5</b> Forward pass</span>
+<span><b>6</b> Evaluate the six residuals</span>
+<span><b>7</b> Backward and step</span>
+</div>
+
 <ol>
-<li>Draw a batch of interior points, wall points, opening points and initial-condition points.</li>
-<li>Build the input row of each point. Apply the recorded input scaling.</li>
-<li>Evaluate the network. Differentiate the outputs for the physics residuals.</li>
-<li>Form each loss term, apply its weight and sum.</li>
-<li>Back-propagate, step the optimiser, advance the iteration counter.</li>
-<li>Every <code>snapshot_every</code> iterations, write a numbered checkpoint and a snapshot.</li>
+<li><code>sample_people()</code> draws one integer from 0 to 60 for each case.</li>
+<li><code>draw_sealed()</code> draws the sealed state for each case, records it in
+<code>sealed_histogram.csv</code> and returns the mask.</li>
+<li><code>sample_window_velocities()</code> calls the window sampler. A sealed case draws no speed.
+<code>sample_door_velocities()</code> draws the outlet speeds, and a sealed case sets them to zero.</li>
+<li><code>assemble_features()</code> fills every column by name and applies the scale and the offset
+of the checkpoint. The last column is <code>n_people</code> divided by 60.</li>
+<li><code>forward()</code> gives the 7 channels, with the humidity channel multiplied by its output
+scale.</li>
+<li><code>ventilation_of()</code> gives the air-change rate, the inlet temperature and the inlet
+humidity ratio for each case. <code>people_sources()</code> and <code>zone_source()</code> give the
+three sources. <code>compute_mass_balance_residuals()</code> returns the six residuals, with the
+exchange terms and the sources inside them.</li>
+<li>The trainer forms each loss term, applies its weight, sums, and calls <code>backward()</code> and
+<code>optimizer.step()</code>.</li>
 </ol>
 
+<table>
+<caption>Table 14. The loss terms and their weights.</caption>
+<thead><tr><th>Term</th><th>What it measures</th><th>Weight</th></tr></thead>
+<tbody>
+<tr><td>physics</td><td>Continuity, the three momentum equations, CO2, energy and humidity</td>
+<td class="tight">1.0</td></tr>
+<tr><td>walls, normal</td><td>Velocity across the wall surface</td><td class="tight">1.0</td></tr>
+<tr><td>walls, tangential</td><td>Velocity along the wall surface. Reported, not optimised</td>
+<td class="tight">0.0</td></tr>
+<tr><td>windows</td><td>Inlet speed, inlet CO2, inlet temperature and the shut-window condition</td>
+<td class="tight">3.0</td></tr>
+<tr><td>doors</td><td>Outlet speed and zero relative pressure</td><td class="tight">1.0</td></tr>
+<tr><td>initial condition</td><td>The nine probes at <i>t</i> = 0</td><td class="tight">1.0</td></tr>
+<tr><td>sealed</td><td>Zero diffusive CO2 flux at a shut window</td><td class="tight">1.0</td></tr>
+</tbody>
+</table>
+
+<p>The window term carries weight 3 because the wall term competes with it. The tangential wall term is
+reported and not optimised, because a cell of half a metre cannot hold a boundary layer of one
+centimetre.</p>
+
+<table>
+<caption>Table 15. The two stages of a run.</caption>
+<thead><tr><th>Stage</th><th>Iterations</th><th>Learning rate</th><th>Starts from</th></tr></thead>
+<tbody>
+<tr><td>base</td><td>30 000</td><td class="tight">1.0e-3</td><td>Nothing, from the first iteration</td></tr>
+<tr><td>fine-tune</td><td>30 000</td><td class="tight">2.0e-4</td><td>The base checkpoint</td></tr>
+</tbody>
+</table>
+
+<p><code>max_iters</code> is 60 000, split at <code>schedule.base_fraction</code> = 0.5. Both stages
+write into one run directory. A run that names <code>schedule.from_checkpoint</code> skips the base
+stage and spends its budget on that file. The trainer re-asserts the configured learning rate after it
+loads the optimiser state, so the fine-tune runs at 2.0e-4 and not at the rate the file recorded.</p>
+
+<p>Each iteration draws 8000 interior points, 2000 wall points, 200 points on each of the six windows,
+200 on each door and 2000 initial-condition points. The wall batch is reused for 500 iterations, and
+every face keeps a share of at least <code>walls_face_min_share</code> = 0.08.</p>
+
 <h2 id="functions">7. Function reference</h2>
-<p>These functions are in training/11_train_parametric_openings_ventilation.py. The list comes from the module itself, so a renamed function
-cannot leave a stale card behind.</p>
+
+<p>The cards come from the modules themselves, so a renamed function cannot leave a stale card behind.</p>
+
+<h3>training/openings_physics.py</h3>
+<div class="fn"><h4>ppm_to_g_per_m3(ppm: float)</h4><p>No docstring.</p></div><div class="fn"><h4>g_per_m3_to_ppm(g_per_m3: float)</h4><p>No docstring.</p></div><div class="fn"><h4>saturation_vapour_pressure_pa(temperature_c: float)</h4><p>Magnus-Tetens saturation vapour pressure over water, in Pa.</p></div><div class="fn"><h4>relative_humidity_to_ratio(rh_pct: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>kg of water per kg of dry air, from percent RH at a temperature and pressure.</p></div><div class="fn"><h4>ratio_to_relative_humidity(ratio: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>Percent RH from a humidity ratio; the inverse of :func:`relative_humidity_to_ratio`.</p></div><div class="fn"><h4>relative_humidity_to_ratio_torch(rh_pct: torch.Tensor, temperature_c: torch.Tensor, pressure_pa: float)</h4><p>Tensor form of :func:`relative_humidity_to_ratio`, for the trainer's initial condition.</p></div><div class="fn"><h4>resolve_probe_positions(bounds: Tuple[float, float, float, float, float, float], window_bodies: List[pv.PolyData], door_bodies: List[pv.PolyData], explicit: List[List[float]] | None=None, drop_from_roof: float=0.33, standoff: float=0.7)</h4><p>The nine probe points, in the checkpoint's `probe_0`, window 1..6, door 1..2 order.</p></div><div class="fn"><h4>feature_scaling(layout: Sequence[str], bounds: Tuple[float, float, float, float, float, float], t_max: float, probe_co2_ppm: Tuple[float, float], probe_temperature_c: Tuple[float, float], probe_humidity_pct: Tuple[float, float], velocity: Tuple[float, float], max_people: float=0.0)</h4><p>Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.</p></div><div class="fn"><h4>compute_mass_balance_residuals(coords: torch.Tensor, t: torch.Tensor, out: torch.Tensor, nu: float, rho: float, D: float, humidity_diffusivity: float, ventilation: torch.Tensor, outdoor_ratio: torch.Tensor, moisture_generation_kg_s: torch.Tensor | float, condensation_kg_s: float, room_volume_m3: float, humidity_ref: float, beta: float, t_ambient: float, alpha: float, t_ref: float, c_ref: float=1000.0, co2_source_ppm_s: torch.Tensor | float=0.0, temperature_source_k_s: torch.Tensor | float=0.0, energy_exchange: torch.Tensor | None=None)</h4><p>Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.</p></div><div class="fn"><h4>wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor)</h4><p>Split the wall velocity into the component crossing the surface and the one sliding along it.</p></div><div class="fn"><h4>opening_target(velocity: torch.Tensor, t: torch.Tensor, tau_ramp: float, floor: float=INLET_FLOOR_M)</h4><p>The speed an opening's boundary carries at time ``t``.</p></div><div class="fn"><h4>inlet_ramp(t: torch.Tensor, tau_ramp: float)</h4><p>The factor an opening's measured speed is multiplied by at time ``t``.</p></div><div class="fn"><h4>window_boundary_residuals(out: torch.Tensor, coords: torch.Tensor, velocity: torch.Tensor, target_velocity: torch.Tensor, inlet_co2: torch.Tensor, gate_velocity: float=0.1, c_ref: float=1000.0, inlet_temperature: torch.Tensor | None=None, t_ref: float=5.0)</h4><p>Window residuals for both states, as one smooth expression with no state flag.</p></div><div class="fn"><h4>door_boundary_residuals(out: torch.Tensor, target_velocity: torch.Tensor)</h4><p>Door residuals: doors are always outlets, so there is no open/closed switch.</p></div>
+<h3>training/openings_sources.py</h3>
+<div class="fn"><h4>people_sources(occupants: torch.Tensor, room_volume_m3: float)</h4><p>Turn a count per case into CO2 (ppm/s), sensible heat (K/s) and vapour (kg/s).</p></div><div class="fn"><h4>gaussian_source_shape(coords: torch.Tensor, center: Tuple[float, float, float], sigma_m: float)</h4><p>``exp(-r^2 / sigma^2)`` at each point: the shape of the seated zone, not normalised.</p></div><div class="fn"><h4>zone_source(coords: torch.Tensor, center: Tuple[float, float, float], sigma_m: float, rate: torch.Tensor, normaliser: float)</h4><p>The rate distributed over the seated zone, in the unit of ``rate`` for each unit of volume.</p></div>
+<h3>training/openings_sampling.py</h3>
+<div class="fn"><h4>WindowSampling.open_windows(self, flags: torch.Tensor)</h4><p>(n, w) closed flags -> (n,) how many windows are open.</p></div><div class="fn"><h4>WindowSampling.draw(self, people: torch.Tensor, weights: Optional[torch.Tensor]=None)</h4><p>Closed flags (n, w) for each case, with the hot rule applied.</p></div><div class="fn"><h4>WindowSampling.describe(self)</h4><p>The settings, for the checkpoint, so a run can be reproduced.</p></div><div class="fn"><h4>WindowSampling.weights_from_file(self, path: str, stage: str)</h4><p>The inverse-frequency weights of a finished stage, or None when there is no histogram.</p></div><div class="fn"><h4>WindowHistogram.record(self, people: torch.Tensor, flags: torch.Tensor)</h4><p>Add one batch to the counts.</p></div><div class="fn"><h4>WindowHistogram.weights(self, num_states: int, cap: float)</h4><p>``(buckets, num_states)`` probabilities: inverse frequency, capped, normalised per row.</p></div><div class="fn"><h4>WindowHistogram.write_csv(self, path: str, iteration: int, stage: str)</h4><p>Append one block: the cumulative counts of this stage at this iteration.</p></div><div class="fn"><h4>WindowHistogram.read_csv(cls, path: str, stage: str)</h4><p>The last block that a stage wrote.</p></div><div class="fn"><h4>SealedSampling.draw(self, people: torch.Tensor, weights: Optional[torch.Tensor]=None)</h4><p>(n, 1) of 1.0 for a sealed case, 0.0 for an open one.</p></div><div class="fn"><h4>SealedSampling.describe(self)</h4><p>The settings, for the checkpoint, so a run can be reproduced.</p></div><div class="fn"><h4>SealedSampling.weights_from_file(self, path: str, stage: str)</h4><p>The inverse-frequency weights of a finished stage, or None when there is no histogram.</p></div><div class="fn"><h4>SealedHistogram.record(self, people: torch.Tensor, sealed: torch.Tensor)</h4><p>Add one batch to the counts.</p></div><div class="fn"><h4>SealedHistogram.weights(self, cap: float)</h4><p>(buckets, 2) probabilities over {open, sealed}: inverse frequency, capped, normalised.</p></div><div class="fn"><h4>SealedHistogram.write_csv(self, path: str, iteration: int, stage: str)</h4><p>Append one block: the cumulative counts of this stage at this iteration.</p></div><div class="fn"><h4>SealedHistogram.read_csv(cls, path: str, stage: str)</h4><p>The last block that a stage wrote.</p></div>
+<h3>training/11_train_parametric_openings_ventilation.py</h3>
 <div class="fn"><h4>format_duration(seconds: float)</h4><p>Format duration in seconds to a human-readable HH:MM:SS or MM:SS string.</p></div><div class="fn"><h4>write_pvd_file(pvd_path: str, entries: list)</h4><p>Write a ParaView Data (PVD) collection referencing VTU time slices.</p></div><div class="fn"><h4>load_checkpoint_local(checkpoint_path: str, model: torch.nn.Module, optimizer: Optional[torch.optim.Optimizer]=None, device: torch.device=torch.device(&#x27;cpu&#x27;), resume: bool=False, expected_arch: Optional[Dict[str, Any]]=None)</h4><p>Load a checkpoint written by save_training_checkpoint, optionally resuming iteration count.</p></div><div class="fn"><h4>run_output_dir(cfg: DictConfig)</h4><p>The run's output directory, so the stage driver and the trainer cannot disagree about it.</p></div><div class="fn"><h4>checkpoint_iteration(path: str)</h4><p>The iteration a checkpoint stopped at, read once so the driver can book the next stage.</p></div><div class="fn"><h4>plan_stages(cfg: DictConfig)</h4><p>Book the stages from ``schedule``: the whole budget from zero, or a fine-tune of one file.</p></div><div class="fn"><h4>describe_stage(stage: TrainStage, start: int)</h4><p>One line saying what the stage is about to do, for the log the operator reads at handover.</p></div><div class="fn"><h4>train_stage(cfg: DictConfig, stage: TrainStage)</h4><p>No docstring.</p></div><div class="fn"><h4>main(cfg: DictConfig)</h4><p>Book the stages, then run them in order against one output directory.</p></div>
 
 <h2 id="checkpoint">8. Checkpoint contents</h2>
-<p>A checkpoint holds <code>iteration</code>, <code>model_state_dict</code>,
-<code>optimizer_state_dict</code>, <code>scheduler_state_dict</code> and the metadata keys beside them
-at the top level. The metadata carries the architecture, the input and output layouts, the room bounds,
-the probe positions and the training ranges. A consumer reads the names, never an index.</p>
 
-<h2 id="limits">9. Limits</h2>
+<p>A checkpoint holds <code>iteration</code>, <code>model_state_dict</code>,
+<code>optimizer_state_dict</code> and <code>scheduler_state_dict</code>, with the metadata keys beside
+them at the top level. There is no nested metadata key. A consumer reads the names, never an index.</p>
+
+<table>
+<caption>Table 16. The metadata keys that matter for serving.</caption>
+<thead><tr><th>Key</th><th>Value</th><th>Read by</th></tr></thead>
+<tbody>
+<tr><td class="tight">input_layout</td><td>40 names, <code>n_people</code> last</td>
+<td>The twin, to order the features</td></tr>
+<tr><td class="tight">output_layout</td><td>7 names</td><td>The twin, to name the channels</td></tr>
+<tr><td class="tight">model_family</td><td><code>openings_ventilation</code></td>
+<td>Nothing. It labels the file</td></tr>
+<tr><td class="tight">input_scale, input_offset</td><td>One pair per column</td>
+<td>The twin. It must apply the same transform</td></tr>
+<tr><td class="tight">input_ranges</td><td>Velocity 0 to 5 m/s, CO2 388 to 3759 ppm, temperature 15.9 to
+30.6 &deg;C, humidity 15.4 to 63.9 % RH, people 0 to 60</td><td>The twin, to refuse a value outside
+the range</td></tr>
+<tr><td class="tight">energy_exchange</td><td><code>true</code></td>
+<td>A reader that has to know whether the energy equation carries the exchange term</td></tr>
+<tr><td class="tight">tau_ramp</td><td>2.0 s</td><td>Nothing. It records the inlet condition</td></tr>
+<tr><td class="tight">gate_velocity</td><td>0.1 m/s</td><td>Nothing, for the same reason</td></tr>
+<tr><td class="tight">beta, t_ambient</td><td>0.0334 m/s&sup2; per K, 21 &deg;C</td>
+<td>Nothing. They record the buoyancy</td></tr>
+<tr><td class="tight">t_alpha, t_ref_scale</td><td>0.005 m&sup2;/s, 5 K</td>
+<td>Nothing. They record the energy scaling</td></tr>
+<tr><td class="tight">humidity_ref_kg_per_kg</td><td>0.002</td><td>Nothing. It records the moisture
+scaling</td></tr>
+<tr><td class="tight">humidity_output_scale</td><td>0.01</td>
+<td>The twin. The humidity channel is multiplied by it</td></tr>
+<tr><td class="tight">probe_positions</td><td>Nine triples in metres</td>
+<td>The twin, to match a station to its column</td></tr>
+<tr><td class="tight">people</td><td>The three per-person constants</td>
+<td>The document and a future audit</td></tr>
+<tr><td class="tight">source_center, source_sigma_m</td><td>The breathing centre and 2.5 m</td>
+<td>Nothing. They are written for reproducibility</td></tr>
+<tr><td class="tight">sampling, sealed_probability</td><td>The sampler settings</td>
+<td>Nothing, for the same reason</td></tr>
+<tr><td class="tight">bounds, room_volume_m3</td><td>The room box, 444.8 m&sup3;</td>
+<td>The twin, to place a station</td></tr>
+</tbody>
+</table>
+
+<h2 id="serving">9. Serving</h2>
+
+<p>The twin fills 39 of the 40 columns from the newest station samples. The probes give the CO2, the
+temperature and the humidity. The windows and the doors give their speeds. The count is the only value
+that no sensor supplies, so the user gives it.</p>
+
+<table>
+<caption>Table 17. The request field.</caption>
+<thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Range</th></tr></thead>
+<tbody>
+<tr><td class="tight">occupants</td><td>integer</td><td>30</td><td>0 to 60. The range in the
+served checkpoint is checked as well</td></tr>
+</tbody>
+</table>
+
+<pre><code>POST /predict
+{"time": 300, "resolution": 20, "occupants": 30, "windows": [{"velocity": 0}, ...]}</code></pre>
+
+<p>A count outside the range of the served model answers 422 with the range in the message. The
+endpoints <code>/predict/series</code> and <code>/predict/curves</code> carry the same field, so the
+timeline describes the same scenario as the static prediction. A door speed of zero in a request means
+that the room is sealed, and the model answers with the exchange terms at zero.</p>
+
+<h2 id="limits">10. Limits</h2>
+
 <ul>
-<li>The model answers only inside the ranges recorded in the checkpoint. Outside them it extrapolates.</li>
-<li>The field is a smooth approximation. A cell wider than a boundary layer cannot show that layer.</li>
-<li>The physics residual measures the equations. It does not measure the real air.</li>
-<li>A door speed of zero means the room is sealed, and a sealed case closes every window.</li><li>The sealed state is drawn at <code>sampling.sealed_probability</code> and recorded in <code>sealed_histogram.csv</code>; the fine-tune inverts those frequencies.</li><li>The 40/7 layout is family 10's, so the twin serves a checkpoint with no code change.</li>
+<li>The model answers only inside the ranges recorded in the checkpoint. Outside them it extrapolates,
+and no residual reveals that error.</li>
+<li>The field is a smooth approximation. A cell of half a metre cannot show a boundary layer of one
+centimetre, so the near-wall speed is reported and not resolved.</li>
+<li>The physics residual measures the equations. It does not measure the real air, and a small residual
+does not prove a correct field.</li>
+<li>Heat leaves only by ventilation. There is no wall or window conduction term, so a sealed room with
+30 people heats by 1.26 K in 300 s and keeps heating. The 300 s horizon keeps the model inside the
+range where the error stays acceptable.</li>
+<li>The exchange is one number per case. It uses the room volume and the window areas, and it does not
+model where the incoming air enters the room. The flow field carries that detail.</li>
+<li>One count per request. The model cannot place people in two groups, and it cannot change the count
+during the 300 s.</li>
+<li>The per-person rates are constants. A person that runs adds more heat, and the model has no input
+for the activity level.</li>
+<li>Doors are outlets in every case. A door that admits air is outside what the training draw covers.</li>
+<li>The inlet ramp starts at zero. The first frame of a timeline therefore carries no inlet flow, and
+the interior fills over the following seconds.</li>
+<li>The model is only as good as the checkpoint that a fine-tune starts from. A fine-tune of a weak
+checkpoint stays weak.</li>
 </ul>
 
 </main>

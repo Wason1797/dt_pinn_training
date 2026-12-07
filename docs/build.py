@@ -257,7 +257,7 @@ FAMILIES = (
     ),
     Family(
         number="07", slug="multi-window-tanh", title="The multi-window model with a tunable network",
-        summary="The same physics as family 06, with the depth, width and activation in the config.",
+        summary="The multi-window physics, with the depth, width and activation in the config.",
         trainer="training/07_train_parametric_multi_window_tanh.py",
         inference="inference/07_inference_parametric_multi_window_tanh.py",
         config="config_multi_window_tanh.yaml",
@@ -282,10 +282,10 @@ FAMILIES = (
     ),
     Family(
         number="09", slug="openings-finetune", title="The staged openings model",
-        summary="Family 08 trained in two stages: a base run, then a fine-tune from its checkpoint.",
+        summary="One openings network trained in two stages: a base run, then a fine-tune from its checkpoint.",
         trainer="training/09_train_parametric_openings_finetune.py",
         inference="inference/08_inference_openings.py", config="config_openings_finetune.yaml",
-        inputs="The 39 inputs of family 08: four coordinates and the 35 measured opening columns.",
+        inputs="The 39 input columns: four coordinates and the 35 measured opening columns.",
         outputs="<code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, CO2 in ppm, "
                 "temperature in &deg;C and the humidity ratio.",
         horizon="The horizon is 300 s, from <code>physics.t_max</code>.",
@@ -303,34 +303,6 @@ FAMILIES = (
                "A run named in <code>schedule.from_checkpoint</code> skips the base stage.",
                "The loss weights of the fine-tune are merged over the base weights."),
         equations="transient", output_dir=RUN_DIR,
-    ),
-    Family(
-        number="11", slug="openings-ventilation", title="The ventilated openings model",
-        summary="Family 10 plus a room that loses heat at the measured air-change rate.",
-        trainer="training/11_train_parametric_openings_ventilation.py",
-        inference="inference/08_inference_openings.py",
-        config="config_openings_ventilation.yaml",
-        inputs="The 40 inputs of family 10: four coordinates, the 35 measured opening columns and "
-               "the people count.",
-        outputs="<code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, CO2 in ppm, "
-                "temperature in &deg;C and the humidity ratio.",
-        horizon="The horizon is 300 s, from <code>physics.t_max</code>.",
-        losses=(("physics", "Continuity, momentum, CO2, energy (with the exchange term) and humidity."),
-                ("walls", "Normal and tangential no-slip terms, split."),
-                ("windows", "Inlet speed, inlet CO2, inlet temperature and the sealed term."),
-                ("doors", "Outlet speed, zero relative pressure; one direction only."),
-                ("initial condition", "The nine probes at <i>t</i> = 0."),
-                ("sealed", "Zero diffusive CO2 flux at a shut window.")),
-        boundaries=(("walls", "No penetration and no slip."),
-                    ("windows", "Inlet speed, inlet CO2 and inlet temperature, gated by the speed."),
-                    ("doors", "Outlet with <i>p</i> = 0; no imposed concentration."),
-                    ("sealed room", "Every window and both doors at zero speed."),
-                    ("initial condition", "The measured value at each of the nine probes.")),
-        notes=("A door speed of zero means the room is sealed, and a sealed case closes every window.",
-               "The sealed state is drawn at <code>sampling.sealed_probability</code> and recorded in "
-               "<code>sealed_histogram.csv</code>; the fine-tune inverts those frequencies.",
-               "The 40/7 layout is family 10's, so the twin serves a checkpoint with no code change."),
-        equations="ventilated", output_dir=RUN_DIR,
     ),
 )
 
@@ -374,25 +346,9 @@ means the prediction obeys the law at that point.</p>
 &minus; <i>D</i>&nabla;&sup2;<i>c</i> = <i>S</i>(<b>x</b>)
 </div>
 
-<p>The transport equation has a source only in the legacy occupancy model (family 05). In the other
-families the source is zero, and the field only moves and spreads from the window inlet. The families
-that stop at the five velocity and CO2 fields do not predict temperature; family 08 adds the energy and
-moisture equations on its own page.</p>
-"""
-    if kind == "ventilated":
-        block += """
-<div class="eq"><span class="tag">5 &middot; energy</span>
-&part;<i>T</i>/&part;<i>t</i> + <i>u</i>&nbsp;&part;<i>T</i>/&part;<i>x</i> +
-<i>v</i>&nbsp;&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&nbsp;&part;<i>T</i>/&part;<i>z</i>
-&minus; &alpha;&nabla;&sup2;<i>T</i> = <i>S</i>(<b>x</b>) + (Q/V)(<i>T</i><sub>in</sub> &minus; <i>T</i>)
-</div>
-<p>The energy balance has the people's sensible heat as its source and one sink: the room-scale
-exchange with the incoming air, at the air-change rate <i>Q</i>/<i>V</i> that the window speeds
-measure. The inlet temperature <i>T</i><sub>in</sub> is the flow-weighted window probe. A sealed room
-has <i>Q</i> = 0 and loses nothing by ventilation.</p>
-
-<p>The window itself also carries the measured temperature as an inlet condition, gated by the
-window speed exactly like the co2. The moisture balance is the one family 08 documents.</p>
+<p>The transport equation carries a source only where the people are an input. Without people the
+source is zero, and the field only moves and spreads from the window inlet. A model that stops at the
+five velocity and CO2 fields does not predict temperature.</p>
 """
     return block
 
@@ -556,7 +512,7 @@ def main() -> None:
         target.write_text(page, encoding="utf-8")
         print(f"wrote {target.relative_to(REPO_ROOT)} ({len(page)} bytes, {cards} function cards)")
         written += 1
-    assert written == 9, written
+    assert written == 8, written
     print(f"ok: {written} pages, tags balanced, no style note")
 
 

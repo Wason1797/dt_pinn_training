@@ -916,8 +916,8 @@ repository <code>pinn_training/</code>.</p>
 <dt>Returns</dt><dd>A factor of 1 for every time when the constant is zero or less, and
 <code>tanh(3t/tau)</code> otherwise.</dd>
 <dt>Does</dt><dd>The factor multiplies an opening's measured speed. It keeps the switch-on smooth,
-because a step from zero to a speed has no gradient. The base family uses 2.0 s. The occupancy family
-uses 0.05 s.</dd>
+because a step from zero to a speed has no gradient. The constant is a configuration value: a small
+value ramps the speed in within milliseconds.</dd>
 </dl></div>
 <div class="fn">
 <h4>opening_target(velocity: Tensor, t: Tensor, tau_ramp: float, floor: float = 0.001) -&gt; Tensor</h4>
@@ -1062,7 +1062,7 @@ start value. A sealed room therefore stays sealed.</dd>
 <dt>Does</dt><dd>The function writes one dictionary with the weights, the states and the metadata. The upload page and the twin use this format.</dd>
 </dl></div>
 <h3>training/09_train_parametric_openings_finetune.py</h3>
-<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program uses the same network and the same equations as the base trainer. It divides the training into stages: one stage from zero, then one stage from the checkpoint of the first stage. The sampling functions are copies of the functions above, inside <code>train_stage</code>. Only the functions of the stage logic are listed here.</p>
+<p style="margin:2px 0 8px;color:#55636f;font-size:14px">This program uses the same network and the same equations. It divides the training into stages: one stage from zero, then one stage from the checkpoint of the first stage. The sampling functions are copies of the functions above, inside <code>train_stage</code>. Only the functions of the stage logic are listed here.</p>
 <div class="fn">
 <h4>TrainStage(label, start_iters, target_iters, resume_from=None, lr=None, loss_weights={}, log_name='launch.log')</h4>
 <dl>

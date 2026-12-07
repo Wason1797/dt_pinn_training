@@ -81,7 +81,7 @@ td.tight code{white-space:nowrap}
 <main>
 
 <h1>The multi-window model with a tunable network</h1>
-<p class="sub">The same physics as family 06, with the depth, width and activation in the config.</p>
+<p class="sub">The multi-window physics, with the depth, width and activation in the config.</p>
 
 <h2 id="terms">Terms</h2>
 <table><caption>The words this document uses</caption><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>network</td><td>The multilayer perceptron. It maps the input row to the output fields.</td></tr><tr><td>trainer</td><td>The program in the <code>training/</code> directory that changes the weights.</td></tr><tr><td>checkpoint</td><td>One <code>.pth</code> file with the weights, the optimiser state and the metadata.</td></tr><tr><td>residual</td><td>The value an equation must set to zero at one point.</td></tr><tr><td>loss term</td><td>The mean square of a residual. The trainer adds the terms into one number.</td></tr><tr><td>batch</td><td>The set of points the trainer samples in one iteration.</td></tr><tr><td>field</td><td>One predicted quantity at all points of the room.</td></tr></tbody></table>
@@ -131,10 +131,9 @@ means the prediction obeys the law at that point.</p>
 &minus; <i>D</i>&nabla;&sup2;<i>c</i> = <i>S</i>(<b>x</b>)
 </div>
 
-<p>The transport equation has a source only in the legacy occupancy model (family 05). In the other
-families the source is zero, and the field only moves and spreads from the window inlet. The families
-that stop at the five velocity and CO2 fields do not predict temperature; family 08 adds the energy and
-moisture equations on its own page.</p>
+<p>The transport equation carries a source only where the people are an input. Without people the
+source is zero, and the field only moves and spreads from the window inlet. A model that stops at the
+five velocity and CO2 fields does not predict temperature.</p>
 
 
 <h2 id="boundaries">4. Boundary and initial conditions</h2>

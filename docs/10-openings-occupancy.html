@@ -244,18 +244,63 @@ the width only sets where it appears.</p>
 
 <p>The model learns five equations at the same time. Each equation gives a residual. The training
 minimises the mean square of all residuals, together with the boundary and the initial conditions.
-Section 3 of the base document explains the terms in full. This section shows only what the people
-change.</p>
+Every equation below comes with a table of its terms. A term has a physical meaning, and the network
+learns to respect that meaning and not only the number.</p>
+
+<p>A residual is what is left after the prediction is put into the equation and every term is moved to
+the left side. Zero means that the point obeys the law. A residual of 0.3 1/s on continuity means that
+the flow expands by 30 % in one second at that point, and that air appears there. The derivatives come
+from autograd on the network, so no grid and no finite difference is involved.</p>
 
 <div class="eq">
 <span class="tag">1. Continuity</span>
 &nabla;&middot;u = 0
 </div>
 
+<table>
+<caption>Table 6. The terms of the continuity equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">&part;<i>u</i>/&part;<i>x</i></td><td>Change of the x-speed along x</td>
+<td>Air that speeds up as it moves east</td></tr>
+<tr><td class="tight">&part;<i>v</i>/&part;<i>y</i></td><td>Change of the y-speed along y</td>
+<td>Air that slows as it crosses the room</td></tr>
+<tr><td class="tight">&part;<i>w</i>/&part;<i>z</i></td><td>Change of the vertical speed with height</td>
+<td>Air that rises and spreads</td></tr>
+<tr><td class="tight">sum = 0</td><td>The three terms cancel</td>
+<td>No point stores air. What enters a point leaves it</td></tr>
+</tbody>
+</table>
+
 <div class="eq">
 <span class="tag">2. Momentum, with Boussinesq buoyancy</span>
 (u&middot;&nabla;)u + (1/&rho;)&nabla;p &minus; &nu;&nabla;&sup2;u &minus; &beta;(T &minus; T<sub>0</sub>)e<sub>z</sub> = 0
 </div>
+
+<table>
+<caption>Table 7. The terms of the momentum equation.</caption>
+<thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
+<tbody>
+<tr><td class="tight">(u&middot;&nabla;)u</td><td>Transport of each velocity component by the flow</td>
+<td>A jet from a window drags the air in front of it</td></tr>
+<tr><td class="tight">(1/&rho;)&nabla;p</td><td>Pressure force per unit mass</td>
+<td>The pressure that a full room and a sealed door build up</td></tr>
+<tr><td class="tight">&nu;&nabla;&sup2;u</td><td>Friction between neighbouring layers of air</td>
+<td>Slow air near a wall pulls on fast air beside it. &nu; is 0.01 m&sup2;/s</td></tr>
+<tr><td class="tight">&minus;&beta;(T &minus; T<sub>0</sub>)e<sub>z</sub></td><td>Buoyancy, in m/s&sup2;</td>
+<td>Warm air is lighter. The term acts along z only, so it lifts or pulls the vertical motion</td></tr>
+</tbody>
+</table>
+
+<p>The buoyancy term is why the vertical momentum is a group of its own. Gravity acts along z, so the
+term appears in the horizontal equations at no weight. The coefficient is
+&beta; = <i>g</i>/<i>T</i><sub>mean</sub> = 9.81/294 = 0.0334 m/s&sup2; per K, and the reference
+temperature <i>T</i><sub>0</sub> is 21 &deg;C. A pocket of air 5 K above the reference feels
+0.167 m/s&sup2; upward, which is a fifth of gravity.</p>
+
+<p>The reference temperature is not a boundary condition. It is the point where the linear expansion of
+air density is taken. A room that sits at 21 &deg;C has no net buoyancy, and the flow is then driven by
+the pressure and the openings alone.</p>
 
 <div class="eq">
 <span class="tag">3. CO2, with the people as a source</span>
@@ -273,7 +318,7 @@ change.</p>
 </div>
 
 <table>
-<caption>Table 6. The terms of equations 3 to 5.</caption>
+<caption>Table 8. The terms of equations 3 to 5.</caption>
 <thead><tr><th>Term</th><th>Meaning</th><th>Physical significance</th></tr></thead>
 <tbody>
 <tr><td class="tight">&part;c/&part;t</td><td>Change of CO2 at a fixed point</td>
@@ -303,7 +348,7 @@ The vapour is the smallest of the three effects, and the room average is enough 
 Q is zero and the CO2 equation has only the source and the transport.</p>
 
 <table>
-<caption>Table 7. The closed room with 30 people.</caption>
+<caption>Table 9. The closed room with 30 people.</caption>
 <thead><tr><th>Time</th><th>CO2 added</th><th>Temperature added</th><th>Comment</th></tr></thead>
 <tbody>
 <tr><td>0 s</td><td>0 ppm</td><td>0 K</td><td>The initial condition</td></tr>
@@ -344,7 +389,7 @@ stays at zero at every time. An open opening reaches its speed after 50 ms.</p>
 the position of the windows does not matter much for the flow.</p>
 
 <table>
-<caption>Table 8. The base stage, with each window shut independently at 0.4.</caption>
+<caption>Table 10. The base stage, with each window shut independently at 0.4.</caption>
 <thead><tr><th>Open windows</th><th>Share of cases</th><th>Why it matters</th></tr></thead>
 <tbody>
 <tr><td>0</td><td>0.41 %</td><td>The closed room. One case in 244</td></tr>
@@ -393,8 +438,8 @@ happened.</p>
 
 <h2 id="iteration">5. One iteration</h2>
 
-<p>Each iteration draws fresh points and computes the loss on them. The order is the same as the base
-trainer, with the people added in two places.</p>
+<p>Each iteration draws fresh points and computes the loss on them. The people enter in two places:
+the two source fields, and the last input column.</p>
 
 <div class="pipe">
 <span><b>1</b> Draw n_people per case</span>
@@ -415,9 +460,8 @@ checkpoint. The last column is <code>n_people</code> divided by 60.</li>
 <li><code>people_sources()</code> turns the count into three rates.
 <code>zone_source()</code> turns each rate into a field on the interior points.
 <code>compute_mass_balance_residuals()</code> subtracts the three sources from the residuals.</li>
-<li>The optimiser steps. The loss weights are the same as the base model, <code>phy=1</code>,
-<code>walls=1</code>, <code>windows=3</code>, <code>doors=1</code>, <code>ic=1</code>,
-<code>sealed=1</code>.</li>
+<li>The optimiser steps, with the weights <code>phy=1</code>, <code>walls=1</code>,
+<code>windows=3</code>, <code>doors=1</code>, <code>ic=1</code> and <code>sealed=1</code>.</li>
 </ol>
 
 <p class="note">The sources enter only the residuals, never the loss weights. A model that ignores the people pays in the CO2 and energy residual. A model that adds the wrong
@@ -616,8 +660,8 @@ readable.</dd>
 <dl>
 <dt>Input</dt><dd>The same arguments as before, plus two source fields.</dd>
 <dt>Returns</dt><dd>The same dictionary of residuals.</dd>
-<dt>Does</dt><dd>Subtracts each source from its residual. The defaults are zero, so the base model is
-unchanged.</dd>
+<dt>Does</dt><dd>Subtracts each source from its residual. The defaults are zero, so a call that
+passes no source adds nothing.</dd>
 </dl>
 </div>
 
@@ -637,12 +681,13 @@ unchanged.</dd>
 occupancy model adds keys to the metadata and changes no key of the state dictionary.</p>
 
 <table>
-<caption>Table 9. The metadata keys that matter for serving.</caption>
+<caption>Table 11. The metadata keys that matter for serving.</caption>
 <thead><tr><th>Key</th><th>Value in the occupancy model</th><th>Read by</th></tr></thead>
 <tbody>
 <tr><td class="tight">input_layout</td><td>40 names, <code>n_people</code> last</td>
 <td>The twin, to order the features</td></tr>
-<tr><td class="tight">output_layout</td><td>7 names, the same as the base model</td><td>The twin</td></tr>
+<tr><td class="tight">output_layout</td><td>7 names, the channels this model predicts</td>
+<td>The twin</td></tr>
 <tr><td class="tight">model_family</td><td><code>openings_occupancy</code></td><td>Nothing yet. It
 labels the file</td></tr>
 <tr><td class="tight">input_ranges.n_people</td><td><code>[0, 60]</code></td><td>The twin, to refuse a
@@ -666,7 +711,7 @@ temperature and the humidity. The windows and the doors give their speeds. The c
 initial condition that no sensor supplies, so the user gives it.</p>
 
 <table>
-<caption>Table 10. The request field.</caption>
+<caption>Table 12. The request field.</caption>
 <thead><tr><th>Field</th><th>Type</th><th>Default</th><th>Range</th></tr></thead>
 <tbody>
 <tr><td class="tight">occupants</td><td>integer</td><td>30</td><td>0 to 60. The served model's own
@@ -700,8 +745,8 @@ for the activity level.</li>
 <li>The window positions are drawn at random within a count. Two windows at the west end are not the
 same flow as two at the east end. The probes partly tell the network which case it sees, and the
 count is what the CO2 budget needs.</li>
-<li>The model is only as good as the base model that it starts from. A fine-tune of a weak checkpoint
-stays weak.</li>
+<li>The model is only as good as the checkpoint that it starts from. A fine-tune of a weak
+checkpoint stays weak.</li>
 </ul>
 
 </main>

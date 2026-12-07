@@ -81,7 +81,7 @@ td.tight code{white-space:nowrap}
 <main>
 
 <h1>The staged openings model</h1>
-<p class="sub">Family 08 trained in two stages: a base run, then a fine-tune from its checkpoint.</p>
+<p class="sub">One openings network trained in two stages: a base run, then a fine-tune from its checkpoint.</p>
 
 <h2 id="terms">Terms</h2>
 <table><caption>The words this document uses</caption><thead><tr><th>Term</th><th>Meaning</th></tr></thead><tbody><tr><td>network</td><td>The multilayer perceptron. It maps the input row to the output fields.</td></tr><tr><td>trainer</td><td>The program in the <code>training/</code> directory that changes the weights.</td></tr><tr><td>checkpoint</td><td>One <code>.pth</code> file with the weights, the optimiser state and the metadata.</td></tr><tr><td>residual</td><td>The value an equation must set to zero at one point.</td></tr><tr><td>loss term</td><td>The mean square of a residual. The trainer adds the terms into one number.</td></tr><tr><td>batch</td><td>The set of points the trainer samples in one iteration.</td></tr><tr><td>field</td><td>One predicted quantity at all points of the room.</td></tr></tbody></table>
@@ -95,7 +95,7 @@ the run directory that the trainer prints, under <code>outputs/&lt;date&gt;/</co
 <span>one optimiser step</span></div>
 
 <h2 id="contract">2. Inputs and outputs</h2>
-<p>The 39 inputs of family 08: four coordinates and the 35 measured opening columns.</p>
+<p>The 39 input columns: four coordinates and the 35 measured opening columns.</p>
 <p>The network predicts <code>u</code>, <code>v</code>, <code>w</code>, <code>p</code>, CO2 in ppm, temperature in &deg;C and the humidity ratio.</p>
 <p>The horizon is 300 s, from <code>physics.t_max</code>.</p>
 
@@ -131,10 +131,9 @@ means the prediction obeys the law at that point.</p>
 &minus; <i>D</i>&nabla;&sup2;<i>c</i> = <i>S</i>(<b>x</b>)
 </div>
 
-<p>The transport equation has a source only in the legacy occupancy model (family 05). In the other
-families the source is zero, and the field only moves and spreads from the window inlet. The families
-that stop at the five velocity and CO2 fields do not predict temperature; family 08 adds the energy and
-moisture equations on its own page.</p>
+<p>The transport equation carries a source only where the people are an input. Without people the
+source is zero, and the field only moves and spreads from the window inlet. A model that stops at the
+five velocity and CO2 fields does not predict temperature.</p>
 
 
 <h2 id="boundaries">4. Boundary and initial conditions</h2>
