@@ -93,6 +93,7 @@ from training.openings_physics import (
     compute_mass_balance_residuals,
     door_boundary_residuals,
     feature_scaling,
+    inlet_ramp,
     relative_humidity_to_ratio_torch,
     resolve_probe_positions,
     wall_velocity_residuals,
@@ -779,7 +780,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             sample_door_velocities(pts.shape[0]),
             people,
         )
-        target = velocity * torch.tanh(3.0 * t / tau_ramp)
+        # No spin-up: the measured speed is the boundary condition from t = 0 (tau_ramp > 0 in the
+        # config restores the old tanh ramp, which the 08/09 families use).
+        target = velocity * inlet_ramp(t, tau_ramp)
         return features, pts, target, velocity, inlet_co2
 
     def sample_doors(n_points_per_door: int):
@@ -805,7 +808,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     people_batch,
                 )
             )
-            target_batches.append(door_velocity[:, index : index + 1] * torch.tanh(3.0 * t / tau_ramp))
+            target_batches.append(
+                door_velocity[:, index : index + 1] * inlet_ramp(t, tau_ramp)
+            )
         return torch.cat(feature_batches, dim=0), torch.cat(target_batches, dim=0)
 
     raw_pts = np.random.uniform(

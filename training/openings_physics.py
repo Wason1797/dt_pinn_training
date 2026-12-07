@@ -393,6 +393,21 @@ def wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor) -> Dict[st
     return {"normal": normal_speed, "tangential": tangential}
 
 
+def inlet_ramp(t: torch.Tensor, tau_ramp: float) -> torch.Tensor:
+    """The factor an opening's measured speed is multiplied by at time ``t``.
+
+    A positive ``tau_ramp`` ramps the inlet in over that time constant (`tanh(3t/tau)`), which is what
+    the 08 and 09 families were trained with: at t = 0 every opening is shut, so the first frame of a
+    served timeline is a still room that fills in. Zero or less means no ramp - an open opening is at
+    its measured speed from t = 0, and the twin's first frame already carries the flow.
+
+    A closed opening is exactly 0 either way, because the factor multiplies the measured speed.
+    """
+    if tau_ramp <= 0.0:
+        return torch.ones_like(t)
+    return torch.tanh(3.0 * t / tau_ramp)
+
+
 def window_boundary_residuals(
     out: torch.Tensor,
     coords: torch.Tensor,
@@ -410,8 +425,9 @@ def window_boundary_residuals(
     -Y, which is what ``out[:, 1:2] + target_velocity`` enforces. A closed window is `velocity = 0`,
     and the same expression then pins the wall exactly:
 
-    * inflow - normal velocity is `-velocity * tanh(3t/tau)`, CO2 and temperature are the
-      measured values at that probe
+    * inflow - normal velocity is `-velocity * inlet_ramp(t)`, CO2 and temperature are the
+      measured values at that probe. ``inlet_ramp`` is 1 everywhere unless the family asks for a
+      spin-up (`tau_ramp > 0`): an open opening admits its measured speed from t = 0.
     * closed - the same targets are exactly 0 and the opening admits no air
 
     ``inlet_co2`` is the window's own probe column: the sensor sits 70 cm inside the glass, so one

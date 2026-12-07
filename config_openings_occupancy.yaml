@@ -80,7 +80,10 @@ physics:
   closed_probability: 0.4
   # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
   gate_velocity: 0.1
-  tau_ramp: 2.0
+  # Inlet spin-up time constant. 0 = no ramp: an open opening admits its measured speed from t = 0,
+  # so the timeline's first frame is already a moving room. A positive value restores tanh(3t/tau),
+  # the ramp the 08/09 families were trained with (still air at t = 0).
+  tau_ramp: 0.0
   nu: 0.01
   rho: 1.0
   diffusivity: 0.005               # CO2

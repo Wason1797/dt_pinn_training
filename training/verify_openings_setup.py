@@ -142,8 +142,11 @@ def check_explicit_probes() -> None:
 
 
 def check_physics() -> None:
+    import torch
+
     from training.openings_physics import (
         G_PER_M3_PER_PPM,
+        inlet_ramp,
         ppm_to_g_per_m3,
         ratio_to_relative_humidity,
         relative_humidity_to_ratio,
@@ -166,6 +169,22 @@ def check_physics() -> None:
     # 45 % RH at 21 degC is a humidity ratio of ~6.9 g/kg, the value the room sits at.
     ratio = relative_humidity_to_ratio(45.0, 21.0)
     check("45 % RH at 21 degC is ~0.0069 kg/kg", abs(ratio - 0.00693) < 5e-5, f"{ratio:.5f} kg/kg")
+    # The occupancy family trains with no inlet spin-up: an open opening is at its measured speed at
+    # t = 0, so the twin's first frame carries the flow instead of starting from still air.
+    t = torch.tensor([[0.0], [1.0], [10.0]])
+    no_ramp = inlet_ramp(t, 0.0)
+    check(
+        "no inlet ramp: factor is 1 at every t",
+        bool(torch.all(no_ramp == 1.0)),
+        f"{no_ramp.flatten().tolist()}",
+    )
+    ramp = inlet_ramp(t, 2.0)
+    check(
+        "tau_ramp > 0 still spins up (0 at t=0, ~1 by 2 s)",
+        float(ramp[0]) == 0.0 and float(ramp[2]) > 0.99,
+        f"{[round(float(value), 3) for value in ramp.flatten()]}",
+    )
+
     check(
         "RH -> W -> RH round-trips",
         abs(ratio_to_relative_humidity(ratio, 21.0) - 45.0) < 1e-6,
