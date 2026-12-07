@@ -393,6 +393,32 @@ def wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor) -> Dict[st
     return {"normal": normal_speed, "tangential": tangential}
 
 
+"""Speed an open opening starts at, in m/s. Not zero: see :func:`opening_target`."""
+INLET_FLOOR_M = 1e-3
+
+
+def opening_target(
+    velocity: torch.Tensor,
+    t: torch.Tensor,
+    tau_ramp: float,
+    floor: float = INLET_FLOOR_M,
+) -> torch.Tensor:
+    """The speed an opening's boundary carries at time ``t``.
+
+    An open opening starts at ``floor`` - 1 mm/s, never exactly zero - and reaches its measured speed
+    after the ramp, which is milliseconds by default. Starting at exactly zero made the trainer's
+    first frame a still room and left the switch-on as a point where the target has no gradient; a
+    floor that small is invisible to the field but keeps the expression smooth.
+
+    A closed opening stays exactly 0 whatever the floor is, because ``floor`` is a *cap* on the start
+    value: ``min(velocity, floor)`` is 0 for a closed window, so a sealed room remains sealed and a
+    closed window is still a no-slip wall.
+    """
+    cap = max(0.0, floor)
+    start = torch.minimum(velocity, torch.full_like(velocity, cap))
+    return start + (velocity - start) * inlet_ramp(t, tau_ramp)
+
+
 def inlet_ramp(t: torch.Tensor, tau_ramp: float) -> torch.Tensor:
     """The factor an opening's measured speed is multiplied by at time ``t``.
 

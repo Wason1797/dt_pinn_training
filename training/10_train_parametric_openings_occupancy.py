@@ -94,6 +94,7 @@ from training.openings_physics import (
     door_boundary_residuals,
     feature_scaling,
     inlet_ramp,
+    opening_target,
     relative_humidity_to_ratio_torch,
     resolve_probe_positions,
     wall_velocity_residuals,
@@ -342,6 +343,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     closed_probability = float(cfg.physics.closed_probability)
     gate_velocity = float(cfg.physics.gate_velocity)
     tau_ramp = float(cfg.physics.tau_ramp)
+    inlet_floor = float(cfg.physics.inlet_floor)
     nu = float(cfg.physics.nu)
     rho = float(cfg.physics.rho)
     diffusivity = float(cfg.physics.diffusivity)
@@ -780,9 +782,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             sample_door_velocities(pts.shape[0]),
             people,
         )
-        # No spin-up: the measured speed is the boundary condition from t = 0 (tau_ramp > 0 in the
-        # config restores the old tanh ramp, which the 08/09 families use).
-        target = velocity * inlet_ramp(t, tau_ramp)
+        # An open window starts at the 1 mm/s floor and reaches its measured speed within the ramp
+        # (50 ms by default), so no frame of a served timeline but t = 0 is short of the speed it was
+        # given, and the switch-on still has a gradient. Closed windows stay exactly 0.
+        target = opening_target(velocity, t, tau_ramp, inlet_floor)
         return features, pts, target, velocity, inlet_co2
 
     def sample_doors(n_points_per_door: int):
@@ -809,7 +812,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 )
             )
             target_batches.append(
-                door_velocity[:, index : index + 1] * inlet_ramp(t, tau_ramp)
+                opening_target(door_velocity[:, index : index + 1], t, tau_ramp, inlet_floor)
             )
         return torch.cat(feature_batches, dim=0), torch.cat(target_batches, dim=0)
 
@@ -995,6 +998,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "n_people": [min_people, max_people],
             },
             "tau_ramp": tau_ramp,
+            "inlet_floor": inlet_floor,
             "flat_lr": lr,
             "loss_weights": {
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,

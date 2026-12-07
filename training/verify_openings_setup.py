@@ -147,6 +147,7 @@ def check_physics() -> None:
     from training.openings_physics import (
         G_PER_M3_PER_PPM,
         inlet_ramp,
+        opening_target,
         ppm_to_g_per_m3,
         ratio_to_relative_humidity,
         relative_humidity_to_ratio,
@@ -183,6 +184,52 @@ def check_physics() -> None:
         "tau_ramp > 0 still spins up (0 at t=0, ~1 by 2 s)",
         float(ramp[0]) == 0.0 and float(ramp[2]) > 0.99,
         f"{[round(float(value), 3) for value in ramp.flatten()]}",
+    )
+
+    # An open opening starts at the floor, never at exactly zero, and a closed one stays exactly zero.
+    speeds = torch.tensor([[0.0], [0.001], [1.0], [5.0]])
+    zeros = torch.zeros(4, 1)
+    at_zero = opening_target(speeds, zeros, 0.05, 0.001)
+    check(
+        "an open opening starts at the floor, not at zero",
+        all(abs(float(value) - 0.001) < 1e-9 for value in at_zero[1:]),
+        f"{[round(float(value), 6) for value in at_zero.flatten()]}",
+    )
+    check(
+        "a closed opening stays exactly zero at every t",
+        bool(
+            torch.all(
+                opening_target(
+                    torch.zeros(4, 1),
+                    torch.tensor([[0.0], [1.0], [50.0], [300.0]]),
+                    0.05,
+                    0.001,
+                )
+                == 0.0
+            )
+        ),
+        "0.0 at t = 0, 1, 50 and 300 s",
+    )
+    reached = opening_target(torch.ones(1, 1), torch.tensor([[0.05]]), 0.05, 0.001)
+    check(
+        "an open opening is at its speed 50 ms later",
+        float(reached[0]) > 0.99,
+        f"{float(reached[0]):.4f} m/s of a 1 m/s window",
+    )
+
+    # The shipped config must ramp in milliseconds and start open openings at the floor.
+    from pathlib import Path as _Path
+
+    import yaml as _yaml
+
+    config_path = _Path(__file__).resolve().parent.parent / "config_openings_occupancy.yaml"
+    physics_config = _yaml.safe_load(config_path.read_text())["physics"]
+    tau = float(physics_config["tau_ramp"])
+    floor = float(physics_config["inlet_floor"])
+    check(
+        "occupancy config ramps in milliseconds from the floor",
+        0.0 < tau <= 0.1 and floor == 0.001,
+        f"tau_ramp={tau} s, inlet_floor={floor} m/s",
     )
 
     check(

@@ -80,10 +80,15 @@ physics:
   closed_probability: 0.4
   # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
   gate_velocity: 0.1
-  # Inlet spin-up time constant. 0 = no ramp: an open opening admits its measured speed from t = 0,
-  # so the timeline's first frame is already a moving room. A positive value restores tanh(3t/tau),
-  # the ramp the 08/09 families were trained with (still air at t = 0).
-  tau_ramp: 0.0
+  # The switch-on is smooth, not slow: an open opening starts at `inlet_floor` (1 mm/s) and reaches
+  # its measured speed after `tanh(3t/tau_ramp)` - 0.83 of it at 20 ms, 0.995 at 50 ms. Every frame of
+  # a served timeline but t = 0 therefore carries the full measured speed. 2.0 was the 08/09 value and
+  # reads as a visible spin-up over the first two seconds.
+  tau_ramp: 0.05
+  # The speed an open opening starts at, in m/s. Never exactly zero: a target of 0 has no gradient for
+  # the switch-on, and a still first frame reads as "the model ignored my window". A closed opening is
+  # capped by this value, so it stays exactly 0 and a sealed room stays sealed.
+  inlet_floor: 0.001
   nu: 0.01
   rho: 1.0
   diffusivity: 0.005               # CO2
