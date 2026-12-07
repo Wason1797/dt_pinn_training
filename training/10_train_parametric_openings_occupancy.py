@@ -14,6 +14,10 @@ Maps, in raw physical units:
 
 The CO2 equation is the advective form dc/dt + u.grad(c) - D lap(c) = S(x)
 (training/openings_physics.py), and the energy equation carries the sensible heat of the same people.
+
+Openings carry their measured speed as a velocity boundary condition. A closed opening is exactly
+zero. An open opening starts at ``inlet_floor`` (1 mm/s) and reaches its speed within ``tau_ramp``
+(50 ms), so no frame of a served timeline but t = 0 is short of the speed it was given.
 S is the count times 0.010 g/s of CO2, concentrated at the seated breathing plane in a Gaussian whose
 room average is the rate (training/openings_sources.py). The people also add moisture to the humidity
 balance. Continuity is its own residual, so a compressible prediction is penalised there instead of

@@ -317,6 +317,27 @@ Q is zero and the CO2 equation has only the source and the transport.</p>
 is not measurable. A rise of 111 ppm in five minutes is. This is why the horizon of the model is
 300 s, and why the closed room with many people is the case that matters.</p>
 
+<h3 id="boundary">The opening boundary condition</h3>
+
+<p>An opening carries its measured speed as a boundary condition on the air velocity. A window admits
+air along the inward normal. A door removes air along the outward normal. The trainer evaluates that
+condition, so the opening speed enters the model as data and not as a prediction.</p>
+
+<p>A closed opening is a no-slip wall. Its speed is exactly zero, and the same expression pins the
+velocity to zero there. The sealed room is therefore exact, and not approximate.</p>
+
+<p>An open opening starts at 1 mm/s and reaches its measured speed after
+<code>tanh(3t/tau_ramp)</code>. The constant <code>tau_ramp</code> is 0.05 s, so the opening is at 83 %
+of its speed after 20 ms and at 99.5 % after 50 ms. Only the first frame of a 300 s timeline differs
+from the measured speed. The floor of 1 mm/s keeps the target away from exactly zero, where the
+switch-on has no gradient.</p>
+
+<p>The floor is a cap on the start value. A closed opening has a speed of zero, so the floor gives it
+zero, and a sealed room stays sealed. <code>inlet_floor</code> and <code>tau_ramp</code> are both
+recorded in the checkpoint. Three properties are checked by
+<code>training/verify_openings_setup.py</code>. An open opening starts at the floor. A closed opening
+stays at zero at every time. An open opening reaches its speed after 50 ms.</p>
+
 <h2 id="sampling">4. Sampling the window states</h2>
 
 <p>Training draws fresh window states for every batch. The state is the number of open windows. The draw picks the number of open windows first. It then picks that many windows at random, because

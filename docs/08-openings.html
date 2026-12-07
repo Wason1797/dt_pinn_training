@@ -910,6 +910,26 @@ repository <code>pinn_training/</code>.</p>
 <dt>Does</dt><dd>The function divides the wall velocity into penetration and slip, so the trainer can weight each failure separately.</dd>
 </dl></div>
 <div class="fn">
+<h4>inlet_ramp(t: Tensor, tau_ramp: float) -&gt; Tensor</h4>
+<dl>
+<dt>Inputs</dt><dd>The model time in seconds, and the spin-up constant in seconds.</dd>
+<dt>Returns</dt><dd>A factor of 1 for every time when the constant is zero or less, and
+<code>tanh(3t/tau)</code> otherwise.</dd>
+<dt>Does</dt><dd>The factor multiplies an opening's measured speed. It keeps the switch-on smooth,
+because a step from zero to a speed has no gradient. The base family uses 2.0 s. The occupancy family
+uses 0.05 s.</dd>
+</dl></div>
+<div class="fn">
+<h4>opening_target(velocity: Tensor, t: Tensor, tau_ramp: float, floor: float = 0.001) -&gt; Tensor</h4>
+<dl>
+<dt>Inputs</dt><dd>An opening's measured speed in m/s, the model time in seconds, the spin-up constant in
+seconds, and the floor in m/s.</dd>
+<dt>Returns</dt><dd>The boundary speed of each opening at that time.</dd>
+<dt>Does</dt><dd>It builds the velocity boundary condition. An open opening starts at the floor and
+reaches its measured speed after the ramp. A closed opening is exactly zero, because the floor caps the
+start value. A sealed room therefore stays sealed.</dd>
+</dl></div>
+<div class="fn">
 <h4>window_boundary_residuals(out, coords, velocity, target_velocity, inlet_co2, gate_velocity=0.1, c_ref=1000.0) -&gt; dict[str, Tensor]</h4>
 <dl>
 <dt>Inputs</dt><dd>The predictions, a position tensor, the sampled speeds, the ramped targets and the inlet CO2 of each point.</dd>
