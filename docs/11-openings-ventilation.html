@@ -689,6 +689,10 @@ every face keeps a share of at least <code>walls_face_min_share</code> = 0.08.</
 <code>optimizer_state_dict</code> and <code>scheduler_state_dict</code>, with the metadata keys beside
 them at the top level. There is no nested metadata key. A consumer reads the names, never an index.</p>
 
+<p>The inference script is <code>inference/10_inference_openings_occupancy.py</code>. It serves this
+family and the occupancy one, because both checkpoints declare the same 40-column layout. Pass
+<code>--occupants</code> with the count for the render.</p>
+
 <table>
 <caption>Table 16. The metadata keys that matter for serving.</caption>
 <thead><tr><th>Key</th><th>Value</th><th>Read by</th></tr></thead>

@@ -1,0 +1,782 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+
+"""Inference and visualization exporter for the 40D openings PINNs with an occupancy count.
+
+Companion to training/10_train_parametric_openings_occupancy.py and
+training/11_train_parametric_openings_ventilation.py. Both trainers take 40 inputs:
+
+    (x, y, z, t, 6 windows x (velocity, co2, temperature, humidity),
+     2 doors x (velocity, co2, temperature, humidity), centre probe x (co2, temperature, humidity),
+     n_people)
+        -> (u, v, w, p, co2_ppm, temperature_c, humidity_ratio)
+
+The two families differ in their equations, not in their layout: the occupant count is a CO2, heat and
+vapour source in both, and family 11 also loses heat through the openings. That physics lives in the
+weights, so one exporter serves both. A 39-column checkpoint (families 08 and 09) is accepted too; it
+takes no people count and the flag is then ignored.
+
+``n_people`` is the one column no sensor supplies, so it is a scenario parameter: pass
+``--occupants N``. The trainer samples integers in ``n_people_range`` (0-60); a count outside that
+interval is an extrapolation and the run says so.
+
+Two habits from the sibling scripts are kept on purpose:
+
+  1. The activation, layer sizes and layout are read from the checkpoint's ``model_config`` and
+     ``input_layout``. A Tanh checkpoint silently loaded into a SiLU-built model produces a wrong
+     field with zero warnings, so nothing about the architecture is assumed here.
+  2. Counts (windows, doors, probes) come from the checkpoint metadata and every caller-supplied
+     list is validated against them, naming both numbers when they disagree.
+
+A window velocity of 0 means CLOSED. There is no separate open/closed flag in the model, so
+``--window-velocities 1.2 1.2 0 0 1.2 0`` is a complete scenario.
+
+Outputs are additive: the script writes into ``--output-dir`` and never removes a file or a directory,
+so it is safe to point at a run directory that a trainer is still writing to.
+"""
+
+import argparse
+import os
+import sys
+from typing import Dict, List, Tuple
+from xml.etree import ElementTree as ET
+
+import matplotlib.pyplot as plt
+import numpy as np
+import pyvista as pv
+import torch
+
+from physicsnemo.models.mlp.fully_connected import FullyConnected
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
+
+from training.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
+
+
+def select_device(requested_device: str = "auto") -> torch.device:
+    if requested_device != "auto":
+        return torch.device(requested_device)
+    if torch.backends.mps.is_available():
+        print("Using Apple Silicon (MPS) acceleration")
+        return torch.device("mps")
+    elif torch.cuda.is_available():
+        print("Using NVIDIA CUDA acceleration")
+        return torch.device("cuda")
+    else:
+        print("Running on CPU.")
+        return torch.device("cpu")
+
+
+def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnected, Dict]:
+    if not os.path.exists(checkpoint_path):
+        raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
+
+    print(f"Loading checkpoint from: {checkpoint_path}")
+    checkpoint = torch.load(checkpoint_path, map_location=device, weights_only=False)
+
+    if not isinstance(checkpoint, dict) or "model_state_dict" not in checkpoint:
+        raise ValueError(
+            f"{checkpoint_path} is a bare state_dict: the openings scripts need the metadata "
+            "(input_layout, probe_positions, t_max) that save_training_checkpoint writes."
+        )
+
+    state_dict = checkpoint["model_state_dict"]
+    metadata: Dict = {k: v for k, v in checkpoint.items() if k != "model_state_dict"}
+
+    model_config = metadata.get("model_config")
+    if model_config is None:
+        raise ValueError(
+            f"{checkpoint_path} carries no model_config; refusing to guess the architecture."
+        )
+
+    in_features = int(model_config["in_features"])
+    out_features = int(model_config["out_features"])
+    num_layers = int(model_config["num_layers"])
+    layer_size = int(model_config["layer_size"])
+    activation = str(model_config.get("activation", "silu")).lower()
+    skip_connections = bool(model_config.get("skip_connections", False))
+    weight_norm = bool(model_config.get("weight_norm", False))
+
+    print(
+        f"Rebuilding FullyConnected({in_features} -> {num_layers} x {layer_size} "
+        f"[{activation}] -> {out_features}), skip_connections={skip_connections}, "
+        f"weight_norm={weight_norm}"
+    )
+
+    model = FullyConnected(
+        in_features=in_features,
+        out_features=out_features,
+        num_layers=num_layers,
+        layer_size=layer_size,
+        activation_fn=activation,
+        skip_connections=skip_connections,
+        weight_norm=weight_norm,
+    ).to(device)
+
+    model.load_state_dict(state_dict)
+    model.eval()
+    humidity_scale = metadata.get("humidity_output_scale")
+    if humidity_scale is not None:
+        model = _ScaledHumidity(model, float(humidity_scale))
+    return model, metadata
+
+
+class _ScaledHumidity(torch.nn.Module):
+    """Undo the trainer's humidity-output scaling: channel 6 was trained as W / scale.
+
+    ``in_features`` is carried through as well as ``out_features``: the caller validates the
+    checkpoint's layout against the rebuilt network, and a wrapper that hides the input width makes
+    that check fail with an ``AttributeError`` on every scaled checkpoint.
+    """
+
+    def __init__(self, network: FullyConnected, scale: float) -> None:
+        super().__init__()
+        self.network = network
+        self.scale = scale
+        self.in_features = network.in_features
+        self.out_features = network.out_features
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        out = self.network(features)
+        return torch.cat([out[:, :6], out[:, 6:7] * self.scale], dim=1)
+
+
+def layout_of(metadata: Dict, in_features: int) -> List[str]:
+    """The checkpoint's declared input layout, validated against the rebuilt network."""
+    layout = metadata.get("input_layout")
+    if layout is None:
+        raise ValueError("Checkpoint has no input_layout; this is not an openings checkpoint.")
+    layout = [str(name) for name in layout]
+    if len(layout) != in_features:
+        raise ValueError(
+            f"input_layout declares {len(layout)} names but in_features={in_features}"
+        )
+    return layout
+
+
+def build_features(
+    grid_pts: np.ndarray,
+    t_val: float,
+    probes: Dict[str, np.ndarray],
+    window_velocity: np.ndarray,
+    door_velocity: np.ndarray,
+    layout: List[str],
+    scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
+) -> np.ndarray:
+    """Assemble the model input BY NAME, in the checkpoint's declared order, then scale it.
+
+    ``probes`` maps a quantity (``co2``, ``temperature``, ``humidity``) to its nine per-probe values
+    in probe order. Each opening column is filled from the matching probe block, so a window's
+    concentration is the same number the trainer used for its inlet and its initial condition.
+
+    The scaling comes from the checkpoint (`input_scale` / `input_offset`): the trainer maps every
+    feature to roughly [-1, 1] before the network sees it, so feeding raw metres and ppm here would
+    produce a plausible-looking but wrong field.
+    """
+    n = grid_pts.shape[0]
+    columns: Dict[str, np.ndarray] = {
+        "x": grid_pts[:, 0:1],
+        "y": grid_pts[:, 1:2],
+        "z": grid_pts[:, 2:3],
+        "t": np.full((n, 1), t_val, dtype=np.float32),
+    }
+    for quantity, values in probes.items():
+        names = probe_names(layout, quantity)
+        if names and len(values) != len(names):
+            raise ValueError(
+                f"checkpoint declares {len(names)} {quantity} probe columns but "
+                f"{len(values)} values were given"
+            )
+        for index, name in enumerate(names):
+            columns[name] = np.full((n, 1), values[index], dtype=np.float32)
+    # The one column no sensor supplies: the occupant count is a scenario parameter.
+    if "n_people" in layout:
+        if people is None:
+            raise ValueError(
+                "the checkpoint takes n_people but no count was given (pass --occupants N)"
+            )
+        columns["n_people"] = np.full((n, 1), float(people), dtype=np.float32)
+    missing = {name for name in layout if name not in columns} - {
+        f"window_{k + 1}_velocity" for k in range(len(window_velocity))
+    } - {f"door_{k + 1}_velocity" for k in range(len(door_velocity))}
+    if missing:
+        raise ValueError(f"no values for checkpoint columns: {sorted(missing)}")
+    for k in range(len(window_velocity)):
+        columns[f"window_{k + 1}_velocity"] = np.full((n, 1), window_velocity[k], dtype=np.float32)
+    for d in range(len(door_velocity)):
+        columns[f"door_{d + 1}_velocity"] = np.full((n, 1), door_velocity[d], dtype=np.float32)
+    features = np.hstack([columns[name] for name in layout]).astype(np.float32)
+    if scaling is not None:
+        scale, offset = scaling
+        features = (features * scale + offset).astype(np.float32)
+    return features
+
+
+def scaling_from(metadata: Dict, layout: List[str]) -> Tuple[np.ndarray, np.ndarray]:
+    """The checkpoint's feature scaling, or the identity for a checkpoint trained without it."""
+    scale = metadata.get("input_scale")
+    offset = metadata.get("input_offset")
+    if scale is None or offset is None:
+        print("  (no input_scale in the checkpoint: assuming raw features, as pre-scaling runs did)")
+        return np.ones((1, len(layout)), dtype=np.float32), np.zeros((1, len(layout)), dtype=np.float32)
+    if len(scale) != len(layout) or len(offset) != len(layout):
+        raise ValueError(
+            f"input_scale declares {len(scale)} features but input_layout has {len(layout)}"
+        )
+    return (
+        np.array(scale, dtype=np.float32).reshape(1, -1),
+        np.array(offset, dtype=np.float32).reshape(1, -1),
+    )
+
+
+def predict_in_batches(
+    model: FullyConnected,
+    features: np.ndarray,
+    device: torch.device,
+    batch_size: int = 65536,
+) -> np.ndarray:
+    total_pts = features.shape[0]
+    out_features = int(model.out_features)
+    preds = np.empty((total_pts, out_features), dtype=np.float32)
+
+    with torch.no_grad():
+        for start in range(0, total_pts, batch_size):
+            end = min(start + batch_size, total_pts)
+            batch = torch.from_numpy(features[start:end]).to(device=device, dtype=torch.float32)
+            preds[start:end] = model(batch).cpu().numpy()
+
+    return preds
+
+
+def write_pvd_file(pvd_path: str, entries: List[Tuple[float, str]]) -> None:
+    root = ET.Element("VTKFile", type="Collection", version="0.1")
+    collection = ET.SubElement(root, "Collection")
+    for timestep, filepath in entries:
+        ET.SubElement(collection, "DataSet", timestep=str(timestep), file=filepath)
+    tree = ET.ElementTree(root)
+    os.makedirs(os.path.dirname(os.path.abspath(pvd_path)), exist_ok=True)
+    ET.indent(tree, space="  ")
+    tree.write(pvd_path, xml_declaration=True, encoding="utf-8")
+
+
+def _scenario_field_data(
+    vtu: pv.UnstructuredGrid, people: float | None, iteration: int | None, family: str | None
+) -> None:
+    """Provenance a screenshot needs: which checkpoint, which count, which family.
+
+    Field data is separate from point data, so a ParaView state that colours ``co2_ppm`` is unaffected
+    and the same numbers appear in the Information panel.
+    """
+    vtu.field_data["model_family"] = np.array([family or "unknown"])
+    vtu.field_data["iteration"] = np.array([int(iteration or 0)])
+    if people is not None:
+        vtu.field_data["n_people"] = np.array([float(people)])
+
+
+def _point_data(vtu: pv.UnstructuredGrid, preds: np.ndarray) -> None:
+    """The channel names the twin and the UI use, plus the legacy aliases for old ParaView states."""
+    vtu.point_data["velocity_u"] = preds[:, 0]
+    vtu.point_data["velocity_v"] = preds[:, 1]
+    vtu.point_data["velocity_w"] = preds[:, 2]
+    vtu.point_data["velocity_mag"] = np.linalg.norm(preds[:, 0:3], axis=1)
+    vtu.point_data["pressure"] = preds[:, 3]
+    vtu.point_data["co2_ppm"] = preds[:, 4]
+    vtu.point_data["pollutant_c"] = preds[:, 4]
+    if preds.shape[1] > 5:
+        vtu.point_data["temperature_c"] = preds[:, 5]
+    if preds.shape[1] > 6:
+        vtu.point_data["humidity_ratio"] = preds[:, 6]
+
+
+def export_snapshot(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_eval: float,
+    probes: Dict[str, np.ndarray],
+    window_velocity: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_vtu: str,
+    resolution: int = 40,
+    scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
+    iteration: int | None = None,
+    family: str | None = None,
+) -> pv.UnstructuredGrid:
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    res = resolution
+    print(
+        f"Evaluating 3D grid ({res}x{res}x{res} = {res**3:,} pts) at t={t_eval:.1f}s, "
+        f"windows={np.round(window_velocity, 2).tolist()}, "
+        f"doors={np.round(door_velocity, 2).tolist()}, people={people}..."
+    )
+
+    grid_x, grid_y, grid_z = np.mgrid[
+        xmin:xmax:complex(0, res),
+        ymin:ymax:complex(0, res),
+        zmin:zmax:complex(0, res),
+    ]
+    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+
+    features = build_features(
+        grid_pts,
+        t_eval,
+        probes,
+        window_velocity,
+        door_velocity,
+        layout,
+        scaling=scaling,
+        people=people,
+    )
+    preds = predict_in_batches(model, features, device)
+
+    vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
+    _point_data(vtu, preds)
+    _scenario_field_data(vtu, people, iteration, family)
+    os.makedirs(os.path.dirname(os.path.abspath(output_vtu)), exist_ok=True)
+    vtu.save(output_vtu)
+    print(f"Saved 3D VTU snapshot to: {output_vtu}")
+    return vtu
+
+
+def export_timelapse(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_max: float,
+    probes: Dict[str, np.ndarray],
+    window_velocity: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_dir: str,
+    n_frames: int = 60,
+    resolution: int = 40,
+    scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
+    iteration: int | None = None,
+    family: str | None = None,
+) -> str:
+    os.makedirs(output_dir, exist_ok=True)
+    xmin, xmax, ymin, ymax, zmin, zmax = bounds
+    res = resolution
+
+    print(
+        f"Generating timelapse ({n_frames} frames, {res}x{res}x{res}) across t in [0, {t_max:.1f}]s..."
+    )
+
+    grid_x, grid_y, grid_z = np.mgrid[
+        xmin:xmax:complex(0, res),
+        ymin:ymax:complex(0, res),
+        zmin:zmax:complex(0, res),
+    ]
+    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+
+    entries: List[Tuple[float, str]] = []
+    for frame, t_val in enumerate(np.linspace(0.0, t_max, n_frames)):
+        features = build_features(
+            grid_pts,
+            float(t_val),
+            probes,
+            window_velocity,
+            door_velocity,
+            layout,
+            scaling=scaling,
+            people=people,
+        )
+        preds = predict_in_batches(model, features, device)
+
+        vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
+        _point_data(vtu, preds)
+        _scenario_field_data(vtu, people, iteration, family)
+
+        frame_file = f"step_{frame:04d}_t_{t_val:05.1f}s.vtu"
+        vtu.save(os.path.join(output_dir, frame_file))
+        entries.append((float(t_val), frame_file))
+
+        if (frame + 1) % 10 == 0 or frame == n_frames - 1:
+            print(f"    Exported frame {frame + 1}/{n_frames} at t = {t_val:.2f} s")
+
+    pvd_path = os.path.join(output_dir, "openings_timelapse.pvd")
+    write_pvd_file(pvd_path, entries)
+    return pvd_path
+
+
+def plot_2d_slice(
+    model: FullyConnected,
+    bounds: Tuple[float, float, float, float, float, float],
+    layout: List[str],
+    t_eval: float,
+    probes: Dict[str, np.ndarray],
+    window_velocity: np.ndarray,
+    door_velocity: np.ndarray,
+    device: torch.device,
+    output_png: str,
+    z_eval: float = 1.10,
+    resolution: int = 100,
+    scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
+    iteration: int | None = None,
+    family: str | None = None,
+) -> None:
+    """2D XY slice at ``z_eval``: velocity, CO2 in ppm, the predicted humidity, and w."""
+    xmin, xmax, ymin, ymax, _, _ = bounds
+
+    x = np.linspace(xmin, xmax, resolution)
+    y = np.linspace(ymin, ymax, resolution)
+    xx, yy = np.meshgrid(x, y)
+    zz = np.full_like(xx, fill_value=z_eval)
+
+    slice_pts = np.vstack((xx.flatten(), yy.flatten(), zz.flatten())).T.astype(np.float32)
+    features = build_features(
+        slice_pts,
+        t_eval,
+        probes,
+        window_velocity,
+        door_velocity,
+        layout,
+        scaling=scaling,
+        people=people,
+    )
+    preds = predict_in_batches(model, features, device)
+
+    u = preds[:, 0].reshape(resolution, resolution)
+    v = preds[:, 1].reshape(resolution, resolution)
+    w = preds[:, 2].reshape(resolution, resolution)
+    v_mag = np.linalg.norm(preds[:, 0:3], axis=1).reshape(resolution, resolution)
+    c = preds[:, 4].reshape(resolution, resolution)
+    humidity = preds[:, 6].reshape(resolution, resolution) * 1000.0 if preds.shape[1] > 6 else None
+
+    fig, axes = plt.subplots(2, 2, figsize=(15, 11))
+    scenario = f"{family or 'openings'}, iteration {iteration or 0}"
+    if people is not None:
+        scenario += f", {float(people):g} people"
+    fig.suptitle(f"{scenario} — slice at Z = {z_eval:.2f} m, t = {t_eval:.1f} s", fontsize=13)
+
+    im0 = axes[0, 0].imshow(v_mag, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="viridis")
+    axes[0, 0].streamplot(x, y, u, v, color="white", density=0.8, linewidth=0.7, arrowsize=0.8)
+    fig.colorbar(im0, ax=axes[0, 0], label="Velocity Magnitude (m/s)")
+    axes[0, 0].set_title(f"Velocity & Streamlines (Z = {z_eval:.2f} m, t = {t_eval:.1f} s)")
+    axes[0, 0].set_xlabel("X (m)")
+    axes[0, 0].set_ylabel("Y (m)")
+
+    im1 = axes[0, 1].imshow(c, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="inferno")
+    fig.colorbar(im1, ax=axes[0, 1], label="CO2 (ppm)")
+    axes[0, 1].set_title(f"CO2 Concentration (ppm, mean {float(np.mean(c)):.0f})")
+    axes[0, 1].set_xlabel("X (m)")
+    axes[0, 1].set_ylabel("Y (m)")
+
+    if humidity is not None:
+        im2 = axes[1, 0].imshow(
+            humidity, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="YlGnBu"
+        )
+        fig.colorbar(im2, ax=axes[1, 0], label="Humidity ratio (g water / kg dry air)")
+        axes[1, 0].set_title(
+            f"Predicted Humidity Ratio (g/kg, mean {float(np.mean(humidity)):.2f})"
+        )
+    else:
+        axes[1, 0].set_title("Humidity: not predicted by this checkpoint")
+    axes[1, 0].set_xlabel("X (m)")
+    axes[1, 0].set_ylabel("Y (m)")
+
+    im3 = axes[1, 1].imshow(w, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="bwr")
+    fig.colorbar(im3, ax=axes[1, 1], label="Vertical Velocity w (m/s)")
+    axes[1, 1].set_title("Vertical Velocity (w)")
+    axes[1, 1].set_xlabel("X (m)")
+    axes[1, 1].set_ylabel("Y (m)")
+
+    plt.tight_layout()
+    os.makedirs(os.path.dirname(os.path.abspath(output_png)), exist_ok=True)
+    plt.savefig(output_png, dpi=200)
+    plt.close()
+    print(f"Exported 2D slice visualization to: {output_png}")
+
+
+def bounds_from(metadata: Dict) -> Tuple[float, float, float, float, float, float]:
+    """The room's six bounds: from the checkpoint when present, else straight from the STL."""
+    raw = metadata.get("bounds")
+    if raw is None:
+        raw = pv.read(os.path.join(GEOM_DIR, "RoomVolume.stl")).bounds
+    x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in raw)
+    return (x_min, x_max, y_min, y_max, z_min, z_max)
+
+
+def _expand(values: List[float] | None, count: int, name: str, default: float) -> np.ndarray:
+    """One value expands to all; otherwise the count must match exactly."""
+    if values is None:
+        return np.full(count, fill_value=default, dtype=np.float32)
+    if len(values) == 1:
+        return np.full(count, fill_value=values[0], dtype=np.float32)
+    if len(values) != count:
+        raise ValueError(f"expected {count} {name}, got {len(values)}")
+    return np.array(values, dtype=np.float32)
+
+
+def validate_count(values: List[float] | None, count: int, label: str) -> None:
+    if values is not None and len(values) not in (1, count):
+        raise ValueError(f"expected {count} {label}, got {len(values)}")
+
+
+def default_output_dir(checkpoint_path: str, people: float | None) -> str:
+    """Next to the checkpoint, in a subdirectory that names the scenario's occupant count.
+
+    A trainer keeps writing its own run directory while this runs, so the subdirectory is a fixed
+    name derived from the scenario instead of a timestamp: two renders of the same scenario overwrite
+    their own files and nothing else.
+    """
+    base = os.path.join(os.path.dirname(os.path.abspath(checkpoint_path)), "inference")
+    if people is None:
+        return base
+    return f"{base}_people{float(people):g}"
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Inference and visualization for a 40-column openings PINN "
+            "(families 10 and 11; families 08 and 09 work too, without a people count)."
+        )
+    )
+    parser.add_argument(
+        "--checkpoint",
+        type=str,
+        required=True,
+        help="Path to a trained openings checkpoint (.pth with metadata).",
+    )
+    parser.add_argument(
+        "--occupants",
+        type=int,
+        default=None,
+        help="People in the room, 0-60. Required when the checkpoint takes n_people; "
+        "ignored by a 39-column checkpoint.",
+    )
+    parser.add_argument(
+        "--probe-co2",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Probe CO2 in ppm: nine values (centre, windows west->east, doors west->east) "
+        "or one value for all nine.",
+    )
+    parser.add_argument(
+        "--probe-temperature",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Probe temperature in degrees Celsius: nine values or one for all nine. "
+        "Defaults to the ambient temperature in the checkpoint.",
+    )
+    parser.add_argument(
+        "--window-velocities",
+        type=float,
+        nargs="+",
+        default=None,
+        help="One velocity per window in m/s; 0 means CLOSED "
+        "(e.g. --window-velocities 1.2 1.2 0 0 1.2 0).",
+    )
+    parser.add_argument(
+        "--probe-humidity",
+        type=float,
+        nargs="+",
+        default=None,
+        help="Probe relative humidity, 0-100: nine values or one for all nine.",
+    )
+    parser.add_argument(
+        "--door-velocities",
+        type=float,
+        nargs="+",
+        default=None,
+        help="One outlet velocity per door in m/s (one value expands to all).",
+    )
+    parser.add_argument(
+        "--time",
+        type=float,
+        default=300.0,
+        help="Evaluation time in seconds, within [0, t_max] (default: 300.0).",
+    )
+    parser.add_argument("--resolution", type=int, default=40, help="Grid resolution (default: 40).")
+    parser.add_argument(
+        "--slice",
+        action="store_true",
+        help="Export a 2D PNG slice at --slice-z (default 1.10 m).",
+    )
+    parser.add_argument(
+        "--slice-z", type=float, default=1.10, help="Height of the 2D slice (default: 1.10 m)."
+    )
+    parser.add_argument(
+        "--timelapse", action="store_true", help="Export a PVD/VTU time series."
+    )
+    parser.add_argument(
+        "--n-frames", type=int, default=60, help="Frames for --timelapse (default: 60)."
+    )
+    parser.add_argument(
+        "--output-dir",
+        type=str,
+        default=None,
+        help="Output directory (default: <checkpoint directory>/inference[_people<N>]).",
+    )
+    parser.add_argument(
+        "--device",
+        type=str,
+        default="auto",
+        choices=["auto", "cpu", "cuda", "mps"],
+        help="Computing device (default: auto).",
+    )
+
+    args = parser.parse_args()
+    device = select_device(args.device)
+
+    model, metadata = load_model(args.checkpoint, device)
+    layout = layout_of(metadata, int(model.in_features))
+
+    num_windows = int(metadata.get("num_windows", 0))
+    num_doors = int(metadata.get("num_doors", 0))
+    probe_count = len(probe_names(layout, "co2"))
+    family = str(metadata.get("model_family") or "unknown family")
+    iteration = int(metadata.get("iteration") or 0)
+
+    print(
+        f"Openings checkpoint: {family}, iteration {iteration}, "
+        f"{num_windows} windows, {num_doors} doors "
+        f"({len(layout)} features, {int(model.out_features)} outputs)"
+    )
+
+    if num_windows < 1 or num_doors < 1 or probe_count < 1:
+        raise ValueError(
+            f"checkpoint metadata looks incomplete: num_windows={num_windows}, "
+            f"num_doors={num_doors}, probes={probe_count}"
+        )
+
+    # The occupant count: required when the checkpoint names the column, reported when it does not.
+    people: float | None = None
+    if "n_people" in layout:
+        if args.occupants is None:
+            raise ValueError(
+                "this checkpoint takes n_people: pass --occupants N (the trainer sampled "
+                f"{metadata.get('n_people_range', [0, 60])})"
+            )
+        people = float(args.occupants)
+        people_range = metadata.get("n_people_range") or [0, 60]
+        if not float(people_range[0]) <= people <= float(people_range[1]):
+            print(
+                f"  WARNING: {people:g} people is outside the trained range "
+                f"{people_range[0]}-{people_range[1]}: the field is an extrapolation."
+            )
+    elif args.occupants is not None:
+        print(f"  (checkpoint takes no n_people; --occupants {args.occupants} is ignored)")
+
+    validate_count(args.window_velocities, num_windows, "window velocities")
+    validate_count(args.door_velocities, num_doors, "door velocities")
+    validate_count(args.probe_co2, probe_count, "probe CO2 values")
+    validate_count(args.probe_temperature, probe_count, "probe temperatures")
+    validate_count(args.probe_humidity, probe_count, "probe humidities")
+
+    window_velocity = _expand(args.window_velocities, num_windows, "window velocities", 1.0)
+    door_velocity = _expand(args.door_velocities, num_doors, "door velocities", 0.5)
+    temperature_range = metadata.get("probe_temperature_c") or [15.9, 30.6]
+    t_ambient = float(metadata.get("t_ambient", 21.0))
+    humidity_range = metadata.get("probe_humidity_pct") or [25.0, 75.0]
+    probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
+    probe_temperature = _expand(
+        args.probe_temperature, probe_count, "probe temperatures", t_ambient
+    )
+    probe_humidity = _expand(args.probe_humidity, probe_count, "probe humidities", 45.0)
+    probes = {"co2": probe_co2, "temperature": probe_temperature, "humidity": probe_humidity}
+    scaling = scaling_from(metadata, layout)
+
+    t_max = float(metadata.get("t_max", 300.0))
+    if not 0.0 <= args.time <= t_max:
+        raise ValueError(f"--time {args.time} is outside the checkpoint's horizon [0, {t_max}]")
+
+    bounds = bounds_from(metadata if "bounds" in metadata else {})
+
+    output_dir = args.output_dir or default_output_dir(args.checkpoint, people)
+    os.makedirs(output_dir, exist_ok=True)
+
+    window_centers = metadata.get("window_centers")
+    print("\n" + "=" * 60)
+    print(f"Opening Configuration ({num_windows} windows, {num_doors} doors):")
+    for w_idx, vel in enumerate(window_velocity, start=1):
+        loc = ""
+        if window_centers is not None and len(window_centers) >= w_idx:
+            loc = f" (X = {window_centers[w_idx - 1][0]:.2f} m)"
+        status = "CLOSED" if vel == 0.0 else f"OPEN ({vel:.2f} m/s)"
+        print(f"  Window {w_idx}{loc}: {status}")
+    for d_idx, vel in enumerate(door_velocity, start=1):
+        print(f"  Door {d_idx}: outlet {vel:.2f} m/s")
+    print(f"  Probes (ppm): {np.round(probe_co2, 0).tolist()}")
+    print(f"  Probe temperatures (degC, valid {temperature_range[0]}-{temperature_range[1]}): "
+          f"{np.round(probe_temperature, 1).tolist()}")
+    print(f"  Probe humidity (percent, valid {humidity_range[0]}-{humidity_range[1]}): "
+          f"{np.round(probe_humidity, 0).tolist()}")
+    if people is not None:
+        print(f"  People in the room: {people:g}")
+    print(f"Evaluation Time: {args.time:.1f} s of {t_max:.0f} s")
+    print(f"Checkpoint: {family} at iteration {iteration}")
+    print("=" * 60 + "\n")
+
+    people_tag = "" if people is None else f"_people{people:g}"
+
+    if args.timelapse:
+        pvd_path = export_timelapse(
+            model=model,
+            bounds=bounds,
+            layout=layout,
+            t_max=t_max,
+            probes=probes,
+            window_velocity=window_velocity,
+            door_velocity=door_velocity,
+            device=device,
+            output_dir=os.path.join(output_dir, f"timelapse{people_tag}"),
+            n_frames=args.n_frames,
+            resolution=args.resolution,
+            scaling=scaling,
+            people=people,
+            iteration=iteration,
+            family=family,
+        )
+        print(f"Exported timelapse to {pvd_path}")
+
+    export_snapshot(
+        model=model,
+        bounds=bounds,
+        layout=layout,
+        t_eval=args.time,
+        probes=probes,
+        window_velocity=window_velocity,
+        door_velocity=door_velocity,
+        device=device,
+        output_vtu=os.path.join(output_dir, f"snapshot{people_tag}_t_{args.time:.1f}s.vtu"),
+        resolution=args.resolution,
+        scaling=scaling,
+        people=people,
+        iteration=iteration,
+        family=family,
+    )
+
+    if args.slice:
+        plot_2d_slice(
+            model=model,
+            bounds=bounds,
+            layout=layout,
+            t_eval=args.time,
+            probes=probes,
+            window_velocity=window_velocity,
+            door_velocity=door_velocity,
+            device=device,
+            output_png=os.path.join(output_dir, f"slice{people_tag}_t_{args.time:.1f}s.png"),
+            z_eval=args.slice_z,
+            resolution=max(args.resolution, 80),
+            scaling=scaling,
+            people=people,
+            iteration=iteration,
+            family=family,
+        )
+
+
+if __name__ == "__main__":
+    main()

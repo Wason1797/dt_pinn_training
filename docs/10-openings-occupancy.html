@@ -688,6 +688,10 @@ passes no source adds nothing.</dd>
 <p>The checkpoint is the dictionary that <code>save_training_checkpoint()</code> already writes. The
 occupancy model adds keys to the metadata and changes no key of the state dictionary.</p>
 
+<p>The inference script is <code>inference/10_inference_openings_occupancy.py</code>. It reads the
+layout from the checkpoint, so one script serves this family and the ventilated one. Pass
+<code>--occupants</code> with the count for the render.</p>
+
 <table>
 <caption>Table 11. The metadata keys that matter for serving.</caption>
 <thead><tr><th>Key</th><th>Value in the occupancy model</th><th>Read by</th></tr></thead>

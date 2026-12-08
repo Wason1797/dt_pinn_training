@@ -102,7 +102,18 @@ Each inference script takes `--checkpoint`. The full flag list is in `--help`.
   --probe-co2 700 700 700 750 800 750 700 700 700 \
   --window-velocities 1.2 1.2 0 0 1.2 0 --window-co2 420 \
   --door-velocities 0.5 0.5 --time 300 --resolution 24 --slice
+.venv/bin/python inference/10_inference_openings_occupancy.py \
+  --checkpoint outputs/2026-12-07/openings_ventilation_tanh_L6_W412/model_checkpoint_31000.pth \
+  --occupants 30 --probe-co2 700 700 700 750 800 750 700 700 700 \
+  --window-velocities 1.2 1.2 0 0 1.2 0 \
+  --door-velocities 0.5 0.5 --time 300 --resolution 24 --slice
 ```
+
+Families 10 and 11 take a people count: `--occupants N`, 0 to 60. The script reads the count as a
+scenario parameter because no sensor reports it. A 39-column checkpoint from family 08 or 09 is
+accepted and the flag is ignored. The writers add files to the checkpoint's `inference` subdirectory
+and remove nothing, so the command is safe to run against a run directory that a trainer is still
+writing to.
 
 The openings checkpoints are also served by `dt_monitoring_server`; copy the file into that
 repository's `digital_twin/checkpoints/` and register it there.
