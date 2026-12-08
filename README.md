@@ -98,9 +98,9 @@ Each inference script takes `--checkpoint`. The full flag list is in `--help`.
   --checkpoint outputs/2026-09-17/parametric_multi_window_tanh_L5_W128/model_final.pth \
   --velocities 1.5 0.0 0.0 1.2 0.0 0.0 0.0 1.5 --occupancy 30.0 --time 30.0
 .venv/bin/python inference/08_inference_openings.py \
-  --checkpoint outputs/2026-12-03/parametric_openings_occupancy_tanh_L6_W412/model_final.pth \
+  --checkpoint outputs/2026-11-30/parametric_openings_tanh_L6_W512/model_checkpoint_26000.pth \
   --probe-co2 700 700 700 750 800 750 700 700 700 \
-  --window-velocities 1.2 1.2 0 0 1.2 0 --window-co2 420 \
+  --window-velocities 1.2 1.2 0 0 1.2 0 \
   --door-velocities 0.5 0.5 --time 300 --resolution 24 --slice
 .venv/bin/python inference/10_inference_openings_occupancy.py \
   --checkpoint outputs/2026-12-07/openings_ventilation_tanh_L6_W412/model_checkpoint_31000.pth \

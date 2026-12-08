@@ -119,6 +119,10 @@ class _ScaledHumidity(torch.nn.Module):
         super().__init__()
         self.network = network
         self.scale = scale
+        # ``in_features`` is carried through as well as ``out_features``: the caller validates the
+        # checkpoint's layout against this network, and a wrapper that hides the input width makes
+        # that check fail on every checkpoint that scales its humidity output.
+        self.in_features = network.in_features
         self.out_features = network.out_features
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
@@ -517,8 +521,8 @@ def main() -> None:
         type=float,
         nargs="+",
         default=None,
-        help="Probe relative humidity in %: nine values (centre, windows west->east, doors "
-        "west->east) or one value for all nine.",
+        help="Probe relative humidity in percent, 0-100: nine values "
+        "(centre, windows west->east, doors west->east) or one value for all nine.",
     )
     parser.add_argument(
         "--door-velocities",
@@ -581,18 +585,18 @@ def main() -> None:
     validate_count(args.door_velocities, num_doors, "door velocities")
     validate_count(args.probe_co2, probe_count, "probe CO2 values")
 
+    # Every array first, then the dict that holds them: reading `probe_co2` here before building it
+    # raised `NameError` on every run.
     window_velocity = _expand(args.window_velocities, num_windows, "window velocities", 1.0)
-    probe_humidity = _expand(args.probe_humidity, probe_count, "probe humidities", 45.0)
-    probes = {"co2": probe_co2, "temperature": probe_temperature, "humidity": probe_humidity}
     door_velocity = _expand(args.door_velocities, num_doors, "door velocities", 0.5)
-    probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
-
     temperature_range = metadata.get("probe_temperature_c") or [15.9, 30.6]
     t_ambient = float(metadata.get("t_ambient", 21.0))
-    validate_count(args.probe_temperature, probe_count, "probe temperatures")
+    probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
     probe_temperature = _expand(
         args.probe_temperature, probe_count, "probe temperatures", t_ambient
     )
+    probe_humidity = _expand(args.probe_humidity, probe_count, "probe humidities", 45.0)
+    probes = {"co2": probe_co2, "temperature": probe_temperature, "humidity": probe_humidity}
     scaling = scaling_from(metadata, layout)
 
     t_max = float(metadata.get("t_max", 300.0))

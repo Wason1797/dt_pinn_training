@@ -23,15 +23,33 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+import importlib.util
+
 import numpy as np
 import torch
 
-from inference.inference_openings import (
-    build_features,
-    load_model,
-    predict_in_batches,
-    scaling_from,
-)
+
+def _load_inference_module():
+    """Load the openings inference script by path.
+
+    Its file name starts with a digit, so ``import inference.08_inference_openings`` is not a valid
+    statement and ``inference`` is not a package either. Loading the file directly keeps one copy of
+    the feature assembly: this script must feed the network the same vector the exporter does.
+    """
+    path = os.path.join(REPO_ROOT, "inference", "08_inference_openings.py")
+    spec = importlib.util.spec_from_file_location("inference_openings", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load the openings inference script at {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+_inference = _load_inference_module()
+build_features = _inference.build_features
+load_model = _inference.load_model
+predict_in_batches = _inference.predict_in_batches
+scaling_from = _inference.scaling_from
 
 
 def build_grid(bounds: Sequence[float], resolution: int) -> np.ndarray:
