@@ -183,11 +183,9 @@ measured value at <i>t</i> = 0. There is no second column for the inlet.</p>
 </tbody>
 </table>
 
-<p>The trainable part has six hidden layers of 512 units with the tanh activation, and 1 337 863
+<p>The trainable part has six hidden layers of 412 units with the tanh activation, and 870 563
 parameters at the settings in <code>config_openings_ventilation.yaml</code>. The layer width is
-<code>arch.layer_size</code>; a 412-unit run (870 563 parameters) is the narrower comparison, and it did
-not separate the two clearly enough to keep. The width is part of the output directory name, and a
-checkpoint can only be resumed at the width it was trained with. Each input column is scaled to roughly &minus;1 to 1 with one scale and
+<code>arch.layer_size</code>. Each input column is scaled to roughly &minus;1 to 1 with one scale and
 one offset, and the serving side applies the same pair. The humidity ratio is predicted as
 <code>W / 0.01</code> and multiplied back, because 7e-3 kg/kg is three orders below the natural range
 of an untrained network.</p>

@@ -24,11 +24,8 @@
 arch:
   num_layers: 6
   # 256 was enough for the 13-input model; this one also predicts CO2, temperature and humidity, which
-  # need more room. 512 is the default: 412 was measured against it and did not separate the two
-  # clearly enough to justify the narrower net (1 337 863 parameters at 40 in / 7 out, six hidden
-  # layers). A resume cannot change this number - the loader compares model_config - so a width change
-  # is a run from zero, and the width is part of the output directory name.
-  layer_size: 512
+  # need more room. 412 is the comparison default - a 512 run exists to measure against.
+  layer_size: 412
   activation: tanh
   skip_connections: false
   weight_norm: false
