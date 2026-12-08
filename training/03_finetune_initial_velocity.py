@@ -10,6 +10,7 @@ with a user-specified initial velocity field u0 = (u0, v0, w0) at t = 0.
 import argparse
 from datetime import datetime
 import os
+import sys
 import time
 from typing import Dict, Tuple
 from xml.etree import ElementTree as ET
@@ -22,6 +23,12 @@ from torch.optim import Adam, lr_scheduler
 from physicsnemo.mesh.io import from_pyvista
 from physicsnemo.mesh.sampling import sample_random_points_on_cells
 from physicsnemo.models.mlp.fully_connected import FullyConnected
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
+
 from training.checkpoint_utils import load_checkpoint_for_training, save_training_checkpoint
 from training.geometry_utils import (
     extract_room_domain,
@@ -30,9 +37,6 @@ from training.geometry_utils import (
     verify_flow_direction,
     find_seated_breathing_center,
 )
-
-REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
-GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
 
 def format_duration(seconds: float) -> str:
