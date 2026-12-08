@@ -323,6 +323,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # `get` with an explicit None test, because 0.0 is a legitimate "this term is off".
     bulk_weight = cfg.loss_weights.get("bulk")
     w_bulk = 1.0 if bulk_weight is None else float(bulk_weight)
+    # The wall mass balance: each face's mean normal speed, squared. A new term, not a re-weight of
+    # the pointwise no-penetration penalty, and it is the quantity that makes air appear.
+    face_flux_weight = cfg.loss_weights.get("face_flux")
+    w_face_flux = 1.0 if face_flux_weight is None else float(face_flux_weight)
     # Normal (penetration) is the only wall term that is paid for; the tangential residual is the
     # boundary layer a half-metre cell cannot resolve, so it is reported and left at weight 0 unless
     # a config asks for it. `walls` remains the fallback for the normal weight.
@@ -1075,12 +1079,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             },
             "scalar_form": "conservative",
             "bulk_ic": w_bulk > 0.0,
+            "face_flux": w_face_flux > 0.0,
             "tau_ramp": tau_ramp,
             "inlet_floor": inlet_floor,
             "flat_lr": lr,
             "loss_weights": {
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
-                "ic": w_ic, "sealed": w_sealed, "bulk": w_bulk,
+                "ic": w_ic, "sealed": w_sealed, "bulk": w_bulk, "face_flux": w_face_flux,
                 "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
             },
             "point_counts": {
@@ -1140,7 +1145,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk\n"
+                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk,raw_face_flux\n"
             )
 
     log.info(
@@ -1272,6 +1277,28 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             loss_walls_tangential = torch.mean(torch.sum(wall_residuals["tangential"] ** 2, dim=1))
             loss_walls = loss_walls_normal + loss_walls_tangential
 
+            # 2b. Mass balance on the envelope, as a face average rather than point by point. The
+            #     pointwise term fights a boundary layer a half-metre cell cannot hold; the face mean
+            #     is the part a smooth field can close, and it is the quantity that creates air: the
+            #     audit measures +2.05 m3/s through the walls on the 2026-12-05 checkpoint. Every face
+            #     is a sealed wall once the opening footprints are removed, so every face's mean is
+            #     held at zero. Same unit, (m/s)^2, as the pointwise term, so the two stand beside
+            #     each other instead of one replacing the other.
+            wall_normal_speed = torch.sum(out_walls[:, 0:3] * wall_normals, dim=1)
+            dominant = torch.argmax(wall_normals.abs(), dim=1)
+            sign = torch.sign(wall_normals.gather(1, dominant.view(-1, 1)).squeeze(1))
+            face_of_point = 2 * dominant + (sign < 0).long()
+            face_means = [
+                wall_normal_speed[face_of_point == face].mean()
+                for face in range(6)
+                if bool((face_of_point == face).any())
+            ]
+            loss_face_flux = (
+                torch.mean(torch.stack(face_means) ** 2)
+                if face_means
+                else torch.zeros((), device=device)
+            )
+
             # 3. Windows: measured inflow, measured inlet air, both gated by the velocity itself
             window_res = window_boundary_residuals(
                 out_windows,
@@ -1349,6 +1376,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + w_doors * loss_doors
                 + w_ic * loss_ic
                 + w_bulk * loss_bulk
+                + w_face_flux * loss_face_flux
                 + w_sealed * loss_sealed
             )
             total_loss.backward()
@@ -1369,8 +1397,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     r_doors = loss_doors.item()
                     r_ic = loss_ic.item()
                     r_bulk = loss_bulk.item()
+                    r_face_flux = loss_face_flux.item()
                     r_sealed = loss_sealed.item()
-                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_bulk + r_sealed
+                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_bulk + r_face_flux + r_sealed
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -1379,7 +1408,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         fh.write(
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
                             f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
-                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_bulk:.8f}\n"
+                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_bulk:.8f},"
+                            f"{r_face_flux:.8f}\n"
                         )
 
             if do_short:
@@ -1397,7 +1427,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Bulk={r_bulk:.5f}, "
-                    f"Sealed={r_sealed:.5f} | "
+                    f"FaceFlux={r_face_flux:.5f}, Sealed={r_sealed:.5f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
                     f"Elapsed: {format_duration(elapsed)} | "
                     f"ETA: {format_duration(eta_seconds)}"

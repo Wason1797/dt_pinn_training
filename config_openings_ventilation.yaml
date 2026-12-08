@@ -51,13 +51,20 @@ loss_weights:
   # quantity, not a re-weighting: without it nothing constrains the bulk and the network fills a
   # 444.8 m3 room at ~2000 ppm while every probe reads 700.
   bulk: 1.0
+  # Each wall face's mean normal speed, squared (m/s)^2. The pointwise no-penetration term cannot
+  # resolve a boundary layer in a half-metre cell; the face average is the part a smooth field can
+  # close, and it is what makes air appear - measured at +2.05 m3/s through the envelope.
+  face_flux: 1.0
 
 points:
   interior: 8000
-  walls: 2000
-  # Reuse the drawn wall batch for N iterations (1 = a fresh uniform draw every step). A fresh draw
-  # every step is what put a variance floor under the wall loss.
-  walls_refresh_every: 500
+  # 4x the old 2000: the wall pool covers 438 m2, so 2000 points sit 0.47 m apart - the same order
+  # as the leak between samples that the audit measures at the faces.
+  walls: 8000
+  # 1 = a fresh draw every step. At 2000 points a fresh draw put a variance floor under the wall loss;
+  # at 8000 the estimator's noise halves, which is what makes a per-step refresh affordable. A batch
+  # reused for 500 iterations is also a sample the network can fit, which is how a sealed wall leaks.
+  walls_refresh_every: 1
   # Floor on a face's share of a wall batch, so a small face is not starved by area alone.
   walls_face_min_share: 0.08
   windows_per_window: 200
@@ -200,3 +207,5 @@ schedule:
     # Kept in the fine-tune stage: the bulk mean is a data term and a stage that drops it would
     # relearn the defective bulk it was added to fix.
     bulk: 1.0
+    # Same reason: the envelope's mass balance must hold in both stages.
+    face_flux: 1.0

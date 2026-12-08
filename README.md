@@ -131,7 +131,8 @@ python scripts/equation_audit.py outputs/<date>/<run>/model_final.pth --people 4
 `equation_audit.py` is the physicality gate: it measures the five equations against the field's own
 scales (A1-A5), the walls and openings (V1-V5), and the scalar budgets against a well-mixed room (S1-S6).
 It prints one PASS or FAIL line per gate and exits non-zero when a gate fails, so a checkpoint is only
-servable when the run is green. `--json` writes the same numbers.
+servable when the run is green: A1-A5 are the equations, V1-V6 the walls, openings and the envelope's
+mass balance, S1-S6 the scalar budgets against a well-mixed room. `--json` writes the same numbers.
 
 Judge a run by the field and by the bucket means, not by the last loss line. The commands are
 read-only.

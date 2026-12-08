@@ -274,13 +274,21 @@ def wall_report(field: RoomField, scenario: Dict, t: float, resolution: int = 20
             planes[axis] = np.array([value])
             gx, gy, gz = np.meshgrid(*planes, indexing="ij")
             pts = np.vstack((gx.flatten(), gy.flatten(), gz.flatten())).T.astype(np.float32)
-            pts = pts[~_inside_any_opening(pts, field.metadata)]
+            kept = ~_inside_any_opening(pts, field.metadata)
+            points_all, pts = pts, pts[kept]
             if len(pts) == 0:
                 continue
             velocity = field.at(pts, t, scenario)[:, 0:3]
+            plane_area = float(
+                np.prod([bounds[2 * i + 1] - bounds[2 * i] for i in range(3) if i != axis])
+            )
             faces[f"{'xyz'[axis]}-{'min' if side == 0 else 'max'}"] = {
                 "normal": float(np.mean(np.abs(velocity[:, axis]))),
                 "tangential": float(np.mean(np.linalg.norm(np.delete(velocity, axis, axis=1), axis=1))),
+                # The signed mean is the face's net flux driver, and its area is the wall portion:
+                # the plane minus the opening footprints the sample rejected.
+                "signed": float(np.mean(velocity[:, axis])),
+                "area": plane_area * float(len(pts)) / float(len(points_all)),
             }
     interior = field.at(field.grid(20), t, scenario)[:, 0:3]
     return {"faces": faces, "interior_speed": float(np.mean(np.linalg.norm(interior, axis=1)))}
@@ -421,6 +429,13 @@ def main() -> int:
          f"worst face {normal:.3f} m/s = {normal / interior:.2f} x interior ({interior:.3f})", results)
     gate("V2 no slip", tangential <= 0.30 * interior,
          f"worst face {tangential:.3f} m/s = {tangential / interior:.2f} x interior", results)
+
+    # V6 is the mass balance the user's fix targets: the wall portions of the six faces must carry no
+    # net flow. Air created here is what the advective transport turned into the scalar drift.
+    net_flux = sum(row["signed"] * row["area"] for row in walls["faces"].values())
+    opening_flow = box_model(field.metadata, scenario)["flow"]
+    gate("V6 wall flux balance", abs(net_flux) <= 0.10 * max(opening_flow, 1e-9),
+         f"net {net_flux:+.2f} m3/s through the envelope; the openings carry {opening_flow:.2f} m3/s", results)
 
     pts = field.grid(args.resolution)
     out = field.at(pts, args.time, scenario)

@@ -653,6 +653,9 @@ exchange terms and the sources inside them.</li>
 <td class="tight">3.0</td></tr>
 <tr><td>doors</td><td>Outlet speed and zero relative pressure</td><td class="tight">1.0</td></tr>
 <tr><td>initial condition</td><td>The nine probes at <i>t</i> = 0</td><td class="tight">1.0</td></tr>
+<tr><td>bulk</td><td>The room average against the average of the nine probes at <i>t</i> = 0</td>
+<td class="tight">1.0</td></tr>
+<tr><td>face flux</td><td>Each wall face's mean normal speed</td><td class="tight">1.0</td></tr>
 <tr><td>sealed</td><td>Zero diffusive CO2 flux at a shut window</td><td class="tight">1.0</td></tr>
 </tbody>
 </table>
@@ -660,6 +663,13 @@ exchange terms and the sources inside them.</li>
 <p>The window term carries weight 3 because the wall term competes with it. The tangential wall term is
 reported and not optimised, because a cell of half a metre cannot hold a boundary layer of one
 centimetre.</p>
+
+<p>The face flux term is a second, coarser statement of the wall condition. The pointwise term asks each
+point for zero normal speed. The face term asks each of the six faces for a zero mean, which is the part
+that makes air appear: when the mean is not zero the room creates or destroys air, and the transport then
+reports it as a scalar that no source produced. The face batch carries 8 000 points, and the batch is
+redrawn every iteration. Both the pointwise and the face term have weight 1.0, so neither hides the
+other.</p>
 
 <table>
 <caption>Table 15. The two stages of a run.</caption>
