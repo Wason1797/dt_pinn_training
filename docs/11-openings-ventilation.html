@@ -271,9 +271,18 @@ from a grid and not from finite differences. One point is not enough, because on
 by accident. The trainer therefore minimises the mean square of a residual over a batch of points, and
 that mean is a loss term.</p>
 
-<p>Four of the six equations below are written in the advective form, <i>u</i>&middot;&nabla;&phi;. That
-form conserves the scalar exactly where the flow is divergence free. Continuity is one of the six
-equations, so the network has to hold both at the same time.</p>
+<p>The three scalar equations are written in the conservative form,
+&nabla;&middot;(<i>u</i>&phi;). The two forms differ by &phi;&nabla;&middot;<i>u</i>, because
+&nabla;&middot;(<i>u</i>&phi;) = <i>u</i>&middot;&nabla;&phi; + &phi;&nabla;&middot;<i>u</i>. Continuity
+is a soft residual rather than a hard constraint, so the advective form would let the room create the
+scalar at the rate &phi;&nabla;&middot;<i>u</i> wherever the flow is not divergence free. The conservative
+form keeps the room's balance of that scalar closed. The transport is identical wherever the flow is
+divergence free.</p>
+
+<p>A run of this model also pins the room average. The nine probes fix the field at nine points. The
+trainer adds one data term that compares the volume average of the room to the average of those nine
+probes at <i>t</i> = 0, because the room must not sit at three times the value every sensor reports. It is
+a measurement, not a preference, and it has its own weight (<code>loss_weights.bulk</code>).</p>
 
 <h3>3.2 Continuity</h3>
 
@@ -709,6 +718,10 @@ family and the occupancy one, because both checkpoints declare the same 40-colum
 the range</td></tr>
 <tr><td class="tight">energy_exchange</td><td><code>true</code></td>
 <td>A reader that has to know whether the energy equation carries the exchange term</td></tr>
+<tr><td class="tight">scalar_form</td><td><code>conservative</code></td>
+<td>A reader that has to know which transport equation the weights were trained on</td></tr>
+<tr><td class="tight">bulk_ic</td><td><code>true</code></td>
+<td>A reader that has to know whether the room average was pinned to the probe average</td></tr>
 <tr><td class="tight">tau_ramp, inlet_floor</td><td>0.05 s, 0.001 m/s</td>
 <td>Nothing. They record the inlet condition</td></tr>
 <tr><td class="tight">gate_velocity</td><td>0.1 m/s</td><td>Nothing, for the same reason</td></tr>

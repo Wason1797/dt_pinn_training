@@ -243,6 +243,7 @@ def compute_mass_balance_residuals(
     co2_source_ppm_s: torch.Tensor | float = 0.0,
     temperature_source_k_s: torch.Tensor | float = 0.0,
     energy_exchange: torch.Tensor | None = None,
+    scalar_form: str = "advective",
 ) -> Dict[str, torch.Tensor]:
     """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
 
@@ -263,7 +264,17 @@ def compute_mass_balance_residuals(
     ``energy_exchange`` is the temperature of the air entering at each point, in degC. When it is
     given, the energy balance carries the same ventilation term as the moisture balance,
     ``(Q/V)(T_in - T)``. The default ``None`` adds nothing, which is what families 08-10 require.
+
+    ``scalar_form`` selects how the three scalars are transported. ``"advective"`` (the default, and
+    what families 08-10 were trained with) writes ``u.grad(c)``; ``"conservative"`` adds the missing
+    ``c div(u)`` so the residual is ``div(u c)``, which is the flux form. The two are identical where
+    the flow is divergence free, and the transport equations only conserve a scalar where it is, so a
+    family with a soft continuity residual must use the conservative form or it manufactures the
+    scalar at ``c div(u)``. Family 11 passes ``"conservative"``; the choice is recorded in the
+    checkpoint as ``scalar_form``.
     """
+    if scalar_form not in ("advective", "conservative"):
+        raise ValueError(f"scalar_form must be 'advective' or 'conservative', got {scalar_form!r}")
     u = out[:, 0:1]
     v = out[:, 1:2]
     w = out[:, 2:3]
@@ -313,6 +324,9 @@ def compute_mass_balance_residuals(
     # 4. Flow residuals. Buoyancy acts on the vertical component only, linearised about T_ambient:
     #    warmer-than-ambient air accelerates upwards, colder air downwards.
     res_continuity = u_x + v_y + w_z
+    # div(u c) = u.grad(c) + c div(u). The second term is what the advective form drops: it is the
+    # room manufacturing the scalar wherever the (soft) continuity residual is not zero.
+    correction = res_continuity if scalar_form == "conservative" else torch.zeros_like(res_continuity)
     res_mom_x = u_t + u * u_x + v * u_y + w * u_z + (1.0 / rho) * p_x - nu * laplace_u
     res_mom_y = v_t + u * v_x + v * v_y + w * v_z + (1.0 / rho) * p_y - nu * laplace_v
     res_mom_z = (
@@ -325,9 +339,12 @@ def compute_mass_balance_residuals(
         - beta * (temperature - t_ambient)
     )
 
-    # 5. CO2 dispersion, advective form. `co2_source_ppm_s` is what the people exhale at each point,
-    #    in ppm/s; it is zero by default, which reproduces the sourceless equation exactly.
-    res_transport = (c_t + u * c_x + v * c_y + w * c_z - D * laplace_c - co2_source_ppm_s) / c_ref
+    # 5. CO2 dispersion. `co2_source_ppm_s` is what the people exhale at each point, in ppm/s; it is
+    #    zero by default, which reproduces the sourceless equation exactly. `c * correction` turns the
+    #    advective form into the conservative one when the caller asks for it.
+    res_transport = (
+        c_t + u * c_x + v * c_y + w * c_z + c * correction - D * laplace_c - co2_source_ppm_s
+    ) / c_ref
 
     # 6. Energy: DT/Dt - alpha lap(T) = source + (Q/V)(T_in - T).
     #    The exchange term is the room-scale heat loss at the measured air-change rate. It is the
@@ -343,6 +360,7 @@ def compute_mass_balance_residuals(
         + u * temperature_x
         + v * temperature_y
         + w * temperature_z
+        + temperature * correction
         - alpha * laplace_temperature
         - temperature_source_k_s
         - exchange
@@ -355,6 +373,7 @@ def compute_mass_balance_residuals(
         + u * humidity_x
         + v * humidity_y
         + w * humidity_z
+        + humidity * correction
         - humidity_diffusivity * laplace_humidity
     )
     generation = moisture_generation_kg_s / (rho * room_volume_m3)

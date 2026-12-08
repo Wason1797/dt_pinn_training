@@ -294,7 +294,8 @@ the same factor.</p>
 <h2 id="equations">3. Equations</h2>
 <p>The trainer calculates five equations at each interior point. Each equation gives one residual. The
 trainer makes the residual small. The equations below use the advective form. The trainer does not use the
-conservative form of the CO2 equation.</p>
+conservative form of the CO2 equation here. The ventilated variant of this model does use it, because its
+continuity residual is too large for the advective form to keep the room's CO2 balance closed.</p>
 
 <p>The trainer calculates continuity as a separate residual. For this reason, a prediction that does not
 conserve mass gets a penalty in the continuity term. The trainer does not hide this error in the CO2

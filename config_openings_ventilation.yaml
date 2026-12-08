@@ -47,6 +47,10 @@ loss_weights:
   doors: 1.0
   ic: 1.0
   sealed: 1.0              # closed-window diffusive leak
+  # The room average against the average of the nine probes, at t = 0. A data term on a measured
+  # quantity, not a re-weighting: without it nothing constrains the bulk and the network fills a
+  # 444.8 m3 room at ~2000 ppm while every probe reads 700.
+  bulk: 1.0
 
 points:
   interior: 8000
@@ -193,3 +197,6 @@ schedule:
     # 3, not 1: the window condition is what the wall term competes with, and at weight 3 it is the
     # one term that improved under the rebalance (0.071 -> 0.049).
     windows: 3.0
+    # Kept in the fine-tune stage: the bulk mean is a data term and a stage that drops it would
+    # relearn the defective bulk it was added to fix.
+    bulk: 1.0

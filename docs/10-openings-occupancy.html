@@ -251,7 +251,9 @@ the width only sets where it appears.</p>
 <h2 id="equations">3. The equations</h2>
 
 <p>The model learns five equations at the same time. Each equation gives a residual. The training
-minimises the mean square of all residuals, together with the boundary and the initial conditions.
+minimises the mean square of all residuals, together with the boundary and the initial conditions. The
+three scalar equations are written in the advective form, <i>u</i>&middot;&nabla;&phi;, which is what this
+family was trained with. The ventilated model uses the conservative form instead.
 Every equation below comes with a table of its terms. A term has a physical meaning, and the network
 learns to respect that meaning and not only the number.</p>
 

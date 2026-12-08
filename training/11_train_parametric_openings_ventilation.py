@@ -319,6 +319,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     w_doors = float(cfg.loss_weights.doors)
     w_ic = float(cfg.loss_weights.ic)
     w_sealed = float(cfg.loss_weights.sealed)
+    # A new physical/data term, not a re-weighting: the interior mean against the probe mean.
+    # `get` with an explicit None test, because 0.0 is a legitimate "this term is off".
+    bulk_weight = cfg.loss_weights.get("bulk")
+    w_bulk = 1.0 if bulk_weight is None else float(bulk_weight)
     # Normal (penetration) is the only wall term that is paid for; the tangential residual is the
     # boundary layer a half-metre cell cannot resolve, so it is reported and left at weight 0 unless
     # a config asks for it. `walls` remains the fallback for the normal weight.
@@ -649,6 +653,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # the air entering as the flow-weighted mean of those windows' probes.
     x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in bounds)
     room_volume_m3 = (x_max - x_min) * (y_max - y_min) * (z_max - z_min)
+    # The volume average the bulk-IC term pins: a fixed lattice, so the mean is deterministic and the
+    # term measures the model rather than the sampler.
+    bulk_pts = room_mean_lattice(bounds).to(device)
     # The source shape must average to 1 over the room, or the configured rate means nothing. The
     # reference grid is fixed, so the normaliser does not change between iterations.
     source_grid = torch.tensor(
@@ -1066,12 +1073,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "probe_humidity": [probe_humidity_min, probe_humidity_max],
                 "n_people": [min_people, max_people],
             },
+            "scalar_form": "conservative",
+            "bulk_ic": w_bulk > 0.0,
             "tau_ramp": tau_ramp,
             "inlet_floor": inlet_floor,
             "flat_lr": lr,
             "loss_weights": {
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
-                "ic": w_ic, "sealed": w_sealed,
+                "ic": w_ic, "sealed": w_sealed, "bulk": w_bulk,
                 "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
             },
             "point_counts": {
@@ -1131,7 +1140,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential\n"
+                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk\n"
             )
 
     log.info(
@@ -1220,6 +1229,41 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + torch.mean(((out_ic[:, 6:7] - ic_humidity) / humidity_ref) ** 2)
             )
 
+            # 1b. The room mean must be the mean of the probes. Nine pinned points cannot determine a
+            #     444.8 m3 room, and without this the network fills the bulk with whatever the physics
+            #     tolerates - measured at ~2000 ppm while every probe read 700. A data term on a
+            #     measured quantity (the room average), not a re-weighting of an existing term.
+            #     One case per iteration: the spatial mean is exact, the case is a draw.
+            bulk_probes = sample_probe_values(1)
+            bulk_people = sample_people(1)
+            bulk_sealed = draw_sealed(bulk_people)
+            bulk_window = sample_window_velocities(1, bulk_people, bulk_sealed)
+            bulk_door = sample_door_velocities(1, bulk_sealed)
+            n_bulk = bulk_pts.shape[0]
+            out_bulk = forward(
+                assemble_features(
+                    bulk_pts,
+                    torch.zeros(n_bulk, 1, device=device, dtype=torch.float32),
+                    tuple(values.expand(n_bulk, -1) for values in bulk_probes),
+                    bulk_window.expand(n_bulk, -1),
+                    bulk_door.expand(n_bulk, -1),
+                    bulk_people.expand(n_bulk, -1),
+                )
+            )
+            probe_mean = torch.stack(
+                [
+                    bulk_probes[0].mean(),
+                    bulk_probes[1].mean(),
+                    probe_humidity_ratio(bulk_probes[1], bulk_probes[2]).mean(),
+                ]
+            )
+            bulk_mean = torch.mean(out_bulk[:, 4:7], dim=0)
+            loss_bulk = (
+                ((bulk_mean[0] - probe_mean[0]) / c_ref) ** 2
+                + ((bulk_mean[1] - probe_mean[1]) / t_ref_scale) ** 2
+                + ((bulk_mean[2] - probe_mean[2]) / humidity_ref) ** 2
+            )
+
             # 2. Walls: no penetration (normal) and no slip (tangential), kept separate. The
             #    sum is the old penalty, so equal weights reproduce it exactly; splitting them lets
             #    the optimiser pay for the failure it actually has instead of the one already solved.
@@ -1283,6 +1327,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 co2_source_ppm_s=co2_source,
                 temperature_source_k_s=temperature_source,
                 energy_exchange=inlet_temperature,
+                scalar_form="conservative",
             )
             loss_phy = (
                 torch.mean(res_dict["continuity"] ** 2)
@@ -1303,6 +1348,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + w_windows * loss_windows
                 + w_doors * loss_doors
                 + w_ic * loss_ic
+                + w_bulk * loss_bulk
                 + w_sealed * loss_sealed
             )
             total_loss.backward()
@@ -1322,8 +1368,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     r_win = loss_windows.item()
                     r_doors = loss_doors.item()
                     r_ic = loss_ic.item()
+                    r_bulk = loss_bulk.item()
                     r_sealed = loss_sealed.item()
-                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_sealed
+                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_bulk + r_sealed
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -1332,7 +1379,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         fh.write(
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
                             f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
-                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f}\n"
+                            f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_bulk:.8f}\n"
                         )
 
             if do_short:
@@ -1349,7 +1396,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"WLoss: {w_total:.5f} | RawSum: {raw_sum:.5f} | "
                     f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, t={r_walls_tangential:.5f}), "
-                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f} | "
+                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Bulk={r_bulk:.5f}, "
+                    f"Sealed={r_sealed:.5f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
                     f"Elapsed: {format_duration(elapsed)} | "
                     f"ETA: {format_duration(eta_seconds)}"
@@ -1543,6 +1591,26 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"Openings ventilation PINN training complete in {format_duration(total_time)}! "
         f"Saved final model to {os.path.join(output_dir, 'model_final.pth')}"
     )
+
+
+def room_mean_lattice(bounds: tuple, cells: int = 4) -> torch.Tensor:
+    """Cell centres of a ``cells**3`` lattice over the room: a deterministic volume average.
+
+    A random subsample adds noise to a mean; the lattice is fixed, so the bulk-IC term measures the
+    model and not the sampler. Every cell has the same volume, so every point carries the same weight.
+    """
+    x_min, x_max, y_min, y_max, z_min, z_max = (float(value) for value in bounds)
+
+    def axis(low: float, high: float) -> np.ndarray:
+        return low + (np.arange(cells) + 0.5) * (high - low) / cells
+
+    grid = np.stack(
+        np.meshgrid(
+            axis(x_min, x_max), axis(y_min, y_max), axis(z_min, z_max), indexing="ij"
+        ),
+        axis=-1,
+    ).reshape(-1, 3)
+    return torch.tensor(grid, dtype=torch.float32)
 
 
 @hydra.main(
