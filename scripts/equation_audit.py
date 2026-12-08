@@ -1,0 +1,480 @@
+#!/usr/bin/env python
+"""Audit a room PINN checkpoint: the equations, the boundaries, and the scalar budgets.
+
+Read-only. Answers, in this order: are the equations satisfied to a physical tolerance, is the flow
+consistent with the walls and openings, and do the scalars follow their budgets and the sensors.
+
+Every threshold is relative to the field's own scales (mean speed U, room length L, the field's own
+p50-p95 spreads), so a slow field is judged against the transport it actually carries.
+
+    python scripts/equation_audit.py CHECKPOINT.pth --people 0 --window 0 --door 0.5
+    python scripts/equation_audit.py CHECKPOINT.pth --people 40 --window 0 --door 0.5 --json a.json
+
+The residual equation is evaluated with the ventilation and source terms at zero (a shut, empty room),
+because the per-point ventilation field and the zone normaliser belong to the trainer: zeroing them
+leaves the pure PDE, which is what "is the equation satisfied" means.
+"""
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+from typing import Dict, List, Tuple
+
+import numpy as np
+import torch
+
+REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+if REPO_ROOT not in sys.path:
+    sys.path.insert(0, REPO_ROOT)
+
+from training.openings_inputs import probe_names  # noqa: E402
+from training.openings_physics import compute_mass_balance_residuals  # noqa: E402
+from training.openings_sources import people_sources  # noqa: E402
+
+AIR_DENSITY = 1.2
+
+
+def load_inference_module():
+    """Load the 40-column exporter by path: its name starts with a digit, so it is not importable."""
+    path = os.path.join(REPO_ROOT, "inference", "10_inference_openings_occupancy.py")
+    spec = importlib.util.spec_from_file_location("inference_openings", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def central_difference(evaluate, pts: np.ndarray, axis: int, h: float) -> np.ndarray:
+    """d(evaluate)/d(x_axis) by a central difference; ``evaluate`` maps (n, 3) points to (n, k)."""
+    forward = pts.copy()
+    forward[:, axis] += h
+    backward = pts.copy()
+    backward[:, axis] -= h
+    return (evaluate(forward) - evaluate(backward)) / (2.0 * h)
+
+
+def divergence_fd(evaluate, pts: np.ndarray, h: float) -> np.ndarray:
+    """div(u) from finite differences, as an independent check of the autograd residual."""
+    return sum(central_difference(evaluate, pts, axis, h)[:, axis] for axis in range(3))
+
+
+def self_test() -> List[Tuple[str, bool, str]]:
+    """Prove the derivative block measures what it claims, on fields with known derivatives."""
+
+    def uniform(pts):
+        return np.stack([np.ones(len(pts)), np.zeros(len(pts)), np.zeros(len(pts))], axis=1)
+
+    def linear_u(pts):
+        return np.stack([0.3 * pts[:, 0], np.zeros(len(pts)), np.zeros(len(pts))], axis=1)
+
+    def linear_c(pts):
+        return np.stack([0.5 * pts[:, 0]], axis=1)
+
+    pts = np.random.default_rng(0).uniform([0.0, 0.0, 0.0], [16.0, 9.0, 3.0], size=(500, 3))
+    uniform_div = float(np.mean(divergence_fd(uniform, pts, 1e-3)))
+    linear_div = float(np.mean(divergence_fd(linear_u, pts, 1e-3)))
+    linear_grad = float(np.mean(central_difference(linear_c, pts, 0, 1e-3)))
+    return [
+        ("self-test: a uniform flow has zero divergence", abs(uniform_div) < 1e-6, f"{uniform_div:.2e}"),
+        ("self-test: u = 0.3x has divergence 0.3", abs(linear_div - 0.3) < 1e-4, f"{linear_div:.4f}"),
+        ("self-test: d(0.5x)/dx = 0.5", abs(linear_grad - 0.5) < 1e-4, f"{linear_grad:.4f}"),
+    ]
+
+
+class RoomField:
+    """The served function, plus the differentiable form the residual functions need."""
+
+    def __init__(self, checkpoint: str, device: torch.device, nu: float, diffusivity: float) -> None:
+        self.inf = load_inference_module()
+        self.model, self.metadata = self.inf.load_model(checkpoint, device)
+        self.layout = self.inf.layout_of(self.metadata, int(self.model.in_features))
+        self.scaling = self.inf.scaling_from(self.metadata, self.layout)
+        self.device = device
+        self.nu = nu
+        self.diffusivity = diffusivity
+        self.num_windows = int(self.metadata["num_windows"])
+        self.num_doors = int(self.metadata["num_doors"])
+
+    # ---- scenarios -------------------------------------------------------------------------
+    def scenario(self, co2: float, temperature: float, humidity: float,
+                 window: float, door: float, people: float | None) -> Dict:
+        """Every probe reads the same value and every opening the same speed."""
+        return {
+            "probes": {"co2": np.full(9, co2, np.float32),
+                       "temperature": np.full(9, temperature, np.float32),
+                       "humidity": np.full(9, humidity, np.float32)},
+            "windows": np.full(self.num_windows, window, np.float32),
+            "doors": np.full(self.num_doors, door, np.float32),
+            "people": None if people is None else float(people),
+        }
+
+    @property
+    def takes_people(self) -> bool:
+        return "n_people" in self.layout
+
+    # ---- points ----------------------------------------------------------------------------
+    def grid(self, resolution: int) -> np.ndarray:
+        xmin, xmax, ymin, ymax, zmin, zmax = (float(v) for v in self.metadata["bounds"])
+        gx, gy, gz = np.mgrid[xmin:xmax:complex(0, resolution),
+                              ymin:ymax:complex(0, resolution),
+                              zmin:zmax:complex(0, resolution)]
+        return np.vstack((gx.flatten(), gy.flatten(), gz.flatten())).T.astype(np.float32)
+
+    # ---- evaluation ------------------------------------------------------------------------
+    def at(self, pts: np.ndarray, t: float, scenario: Dict) -> np.ndarray:
+        """Seven channels, through the exporter's own numpy assembly."""
+        features = self.inf.build_features(
+            np.asarray(pts, dtype=np.float32), float(t), scenario["probes"],
+            scenario["windows"], scenario["doors"], self.layout,
+            scaling=self.scaling, people=scenario["people"],
+        )
+        return self.inf.predict_in_batches(self.model, features, self.device)
+
+    def features_torch(self, pts: np.ndarray, t: float, scenario: Dict):
+        """The same vector as ``build_features``, differentiable, plus the coordinate leaves."""
+        coords = torch.tensor(
+            np.asarray(pts, dtype=np.float32), dtype=torch.float32, device=self.device
+        ).requires_grad_(True)
+        time = torch.full(
+            (coords.shape[0], 1), float(t), dtype=torch.float32, device=self.device
+        ).requires_grad_(True)
+        columns = {"x": coords[:, 0:1], "y": coords[:, 1:2], "z": coords[:, 2:3], "t": time}
+        n = coords.shape[0]
+        for quantity, values in scenario["probes"].items():
+            for name, value in zip(probe_names(list(self.layout), quantity), values):
+                columns[name] = torch.full(
+                    (n, 1), float(value), dtype=torch.float32, device=self.device
+                )
+        for k, value in enumerate(scenario["windows"], start=1):
+            columns[f"window_{k}_velocity"] = torch.full(
+                (n, 1), float(value), dtype=torch.float32, device=self.device
+            )
+        for k, value in enumerate(scenario["doors"], start=1):
+            columns[f"door_{k}_velocity"] = torch.full(
+                (n, 1), float(value), dtype=torch.float32, device=self.device
+            )
+        if "n_people" in self.layout:
+            if scenario["people"] is None:
+                raise ValueError("this checkpoint takes n_people: pass --people")
+            columns["n_people"] = torch.full(
+                (n, 1), float(scenario["people"]), dtype=torch.float32, device=self.device
+            )
+        features = torch.cat([columns[name] for name in self.layout], dim=1)
+        scale = torch.as_tensor(self.scaling[0], dtype=torch.float32, device=self.device)
+        offset = torch.as_tensor(self.scaling[1], dtype=torch.float32, device=self.device)
+        return coords, time, features * scale + offset
+
+    def residuals(self, pts: np.ndarray, t: float, scenario: Dict) -> Dict[str, torch.Tensor]:
+        """The equations on this field, with the ventilation and source terms at zero.
+
+        Zero is deliberate: the per-point ventilation field and the zone normaliser belong to the
+        trainer, so a shut, empty room makes every non-PDE term vanish and the residuals are the law.
+        """
+        coords, time, features = self.features_torch(pts, t, scenario)
+        out = self.model(features)
+        return compute_mass_balance_residuals(
+            coords=coords, t=time, out=out, nu=self.nu, rho=1.0, D=self.diffusivity,
+            humidity_diffusivity=float(self.metadata.get("humidity_diffusivity", self.diffusivity)),
+            ventilation=torch.zeros_like(time), outdoor_ratio=torch.zeros_like(time),
+            moisture_generation_kg_s=0.0, condensation_kg_s=0.0,
+            room_volume_m3=float(self.metadata["room_volume_m3"]),
+            humidity_ref=float(self.metadata.get("humidity_ref_kg_per_kg", 0.007)),
+            beta=float(self.metadata.get("beta", 0.0334)),
+            t_ambient=float(self.metadata.get("t_ambient", 21.0)),
+            alpha=float(self.metadata.get("t_alpha", 0.005)),
+            t_ref=float(self.metadata.get("t_ref_scale", 5.0)),
+            c_ref=float(self.metadata.get("c_ref", 1000.0)),
+        )
+
+    def check_same_vector(self, scenario: Dict, t: float = 300.0) -> float:
+        """The largest gap between the numpy and the torch assembly; must be ~0."""
+        pts = self.grid(6)
+        torch_features = self.features_torch(pts, t, scenario)[2].detach().cpu().numpy()
+        numpy_features = self.inf.build_features(
+            pts, t, scenario["probes"], scenario["windows"], scenario["doors"], self.layout,
+            scaling=self.scaling, people=scenario["people"],
+        )
+        return float(np.max(np.abs(torch_features - numpy_features)))
+
+
+def equation_report(field: RoomField, scenario: Dict, t: float, resolution: int,
+                    h: float = 2e-3) -> Dict:
+    """Each equation's residual in its physical unit, divided by the field's own transport scale."""
+    pts = field.grid(resolution)
+    out = field.at(pts, t, scenario)
+    speed = np.linalg.norm(out[:, 0:3], axis=1)
+    mean_speed = float(np.mean(speed))
+    length = float(field.metadata["bounds"][1]) - float(field.metadata["bounds"][0])
+
+    res = field.residuals(pts, t, scenario)
+    with torch.no_grad():
+        continuity = float(res["continuity"].abs().mean())
+        momentum = [float(res[f"momentum_{axis}"].pow(2).mean().sqrt()) for axis in "xyz"]
+        transport = float(res["transport"].abs().mean()) * float(field.metadata.get("c_ref", 1000.0))
+        energy = float(res["energy"].abs().mean()) * float(field.metadata.get("t_ref_scale", 5.0))
+        humidity = float(res["humidity"].abs().mean()) * float(
+            field.metadata.get("humidity_ref_kg_per_kg", 0.007))
+    divergence = float(np.mean(np.abs(divergence_fd(lambda p: field.at(p, t, scenario)[:, 0:3],
+                                                    pts, h))))
+
+    def spread(channel: int) -> float:
+        values = out[:, channel]
+        return float(np.percentile(values, 95) - np.percentile(values, 5)) or 1.0
+
+    return {
+        "mean_speed": mean_speed, "length": length, "nu": field.nu,
+        "diffusivity": field.diffusivity,
+        "continuity": continuity, "continuity_scale": mean_speed / length,
+        "divergence_fd": divergence,
+        "momentum": momentum, "momentum_scale": mean_speed ** 2 / length,
+        "transport_ppm_s": transport, "transport_scale": mean_speed * spread(4) / length,
+        "energy_k_s": energy, "energy_scale": mean_speed * spread(5) / length,
+        "humidity_kg_kg_s": humidity, "humidity_scale": mean_speed * spread(6) / length,
+    }
+
+
+def _opening_axis(bounds: List[float]) -> int:
+    """The thin axis of an opening box is its normal."""
+    extents = [bounds[1] - bounds[0], bounds[3] - bounds[2], bounds[5] - bounds[4]]
+    return int(np.argmin(extents))
+
+
+def opening_report(field: RoomField, scenario: Dict, t: float) -> Dict:
+    """Inward speed at the window and door planes against what the scenario asked for.
+
+    Both kinds of opening sit on y-faces and both flows run along -y in this model, so ``-v_y`` is the
+    inward speed for both.
+    """
+    rows = {}
+    offsets = np.array([[0.0, 0.0, 0.0], [0.1, 0.0, 0.0], [-0.1, 0.0, 0.0],
+                        [0.0, 0.0, 0.1], [0.0, 0.0, -0.1]], dtype=np.float32)
+    for key, centers, velocities in (("window", field.metadata["window_centers"], scenario["windows"]),
+                                     ("door", field.metadata["door_centers"], scenario["doors"])):
+        speeds = []
+        for center in centers:
+            out = field.at(np.array(center, dtype=np.float32) + offsets, t, scenario)
+            speeds.append(float(np.mean(-out[:, 1])))
+        rows[key] = {"measured": float(np.mean(speeds)), "asked": float(np.mean(velocities)),
+                     "per_opening": speeds}
+    return rows
+
+
+def wall_report(field: RoomField, scenario: Dict, t: float, resolution: int = 20) -> Dict:
+    """Normal and tangential speed on the six room faces, with the opening footprints removed."""
+    bounds = [float(v) for v in field.metadata["bounds"]]
+    faces = {}
+    for axis in range(3):
+        for side, value in ((0, bounds[2 * axis]), (1, bounds[2 * axis + 1])):
+            planes = [np.linspace(bounds[0], bounds[1], resolution),
+                      np.linspace(bounds[2], bounds[3], resolution),
+                      np.linspace(bounds[4], bounds[5], resolution)]
+            planes[axis] = np.array([value])
+            gx, gy, gz = np.meshgrid(*planes, indexing="ij")
+            pts = np.vstack((gx.flatten(), gy.flatten(), gz.flatten())).T.astype(np.float32)
+            pts = pts[~_inside_any_opening(pts, field.metadata)]
+            if len(pts) == 0:
+                continue
+            velocity = field.at(pts, t, scenario)[:, 0:3]
+            faces[f"{'xyz'[axis]}-{'min' if side == 0 else 'max'}"] = {
+                "normal": float(np.mean(np.abs(velocity[:, axis]))),
+                "tangential": float(np.mean(np.linalg.norm(np.delete(velocity, axis, axis=1), axis=1))),
+            }
+    interior = field.at(field.grid(20), t, scenario)[:, 0:3]
+    return {"faces": faces, "interior_speed": float(np.mean(np.linalg.norm(interior, axis=1)))}
+
+
+def _inside_any_opening(pts: np.ndarray, metadata: Dict, margin: float = 0.05) -> np.ndarray:
+    inside = np.zeros(len(pts), dtype=bool)
+    for bounds in list(metadata.get("window_bounds") or []) + list(metadata.get("door_bounds") or []):
+        low = np.array([bounds[0], bounds[2], bounds[4]], dtype=np.float32) - margin
+        high = np.array([bounds[1], bounds[3], bounds[5]], dtype=np.float32) + margin
+        inside |= np.all((pts >= low) & (pts <= high), axis=1)
+    return inside
+
+
+def variance_explained(values: np.ndarray, pts: np.ndarray, axis: int, bins: int = 24) -> float:
+    """1 - (variance left once the field is replaced by its mean per bin of one coordinate).
+
+    1.0 means the field is a pure function of that coordinate (vertical sheets).
+    """
+    edges = np.linspace(pts[:, axis].min(), pts[:, axis].max(), bins + 1)
+    index = np.clip(np.digitize(pts[:, axis], edges) - 1, 0, bins - 1)
+    means = np.array([values[index == k].mean() if np.any(index == k) else values.mean()
+                      for k in range(bins)])
+    total = float(np.sum((values - values.mean()) ** 2))
+    residual = float(np.sum((values - means[index]) ** 2))
+    return 1.0 - residual / total if total > 0 else 0.0
+
+
+def box_model(metadata: Dict, scenario: Dict) -> Dict[str, float]:
+    """The rates and the time constant of a well-mixed room: independent of the network's field."""
+    volume = float(metadata["room_volume_m3"])
+    window_area = sum((b[1] - b[0]) * (b[5] - b[4]) for b in metadata["window_bounds"])
+    door_area = sum((b[1] - b[0]) * (b[5] - b[4]) for b in metadata["door_bounds"])
+    # Flow is speed x area summed over the openings. Every opening of a kind carries the same speed in
+    # this scenario, so the mean speed times the total area is that sum (a sum of speeds times the
+    # total area would double-count two doors at 0.5 m/s as one door at 1.0 m/s).
+    flow = (float(np.mean(scenario["windows"])) * window_area
+            + float(np.mean(scenario["doors"])) * door_area)
+    rates = people_sources(torch.tensor([float(scenario["people"] or 0.0)]), volume)
+    return {
+        "air_changes": flow / volume,
+        "flow": flow,
+        "source_co2": float(rates.co2_ppm_s),
+        "source_temperature": float(rates.temperature_k_s),
+        "source_humidity": float(rates.moisture_kg_s) / (AIR_DENSITY * volume),
+        "inlet_co2": float(np.mean(scenario["probes"]["co2"])),
+        "inlet_temperature": float(np.mean(scenario["probes"]["temperature"])),
+    }
+
+
+def box_curves(budget: Dict, start: Dict[str, float], times: np.ndarray) -> Dict[str, np.ndarray]:
+    """The box-model trajectory from the model's own t = 0 means, so the IC error stays separate."""
+    k = budget["air_changes"]
+    decay = np.exp(-k * times) if k > 0 else np.ones_like(times)
+    co2_equilibrium = budget["inlet_co2"] + budget["source_co2"] / k if k > 0 else start["co2"]
+    t_equilibrium = (budget["inlet_temperature"] + budget["source_temperature"] / k
+                     if k > 0 else start["temperature"])
+    return {
+        "co2": co2_equilibrium + (start["co2"] - co2_equilibrium) * decay,
+        "temperature": t_equilibrium + (start["temperature"] - t_equilibrium) * decay,
+        "humidity": start["humidity"] + budget["source_humidity"] * times,
+    }
+
+
+def scalar_report(field: RoomField, scenario: Dict, t_max: float, resolution: int) -> Dict:
+    """Interior means over time, the probe values at t=0, and the box model to compare against."""
+    times = np.linspace(0.0, t_max, 5)
+    pts = field.grid(resolution)
+    means = {"co2": [], "temperature": [], "humidity": []}
+    for t in times:
+        out = field.at(pts, t, scenario)
+        means["co2"].append(float(np.mean(out[:, 4])))
+        means["temperature"].append(float(np.mean(out[:, 5])))
+        means["humidity"].append(float(np.mean(out[:, 6])))
+    probes = np.array(field.metadata["probe_positions"], dtype=np.float32)
+    at_probes = field.at(probes, 0.0, scenario)
+    budget = box_model(field.metadata, scenario)
+    start = {key: means[key][0] for key in means}
+    return {"times": times, "means": {k: np.array(v) for k, v in means.items()},
+            "at_probes_t0": at_probes, "budget": budget, "box": box_curves(budget, start, times)}
+
+
+def gate(name: str, ok: bool, detail: str, results: List[Dict]) -> None:
+    results.append({"gate": name, "ok": bool(ok), "detail": detail})
+    print(f"{'PASS' if ok else 'FAIL'} {name} | {detail}")
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser(description="Audit a room PINN checkpoint for physicality.")
+    parser.add_argument("checkpoint", help="path to a model_*.pth written by an openings trainer")
+    parser.add_argument("--people", type=int, default=0, help="occupant count (0)")
+    parser.add_argument("--window", type=float, default=0.0, help="window speed in m/s, 0 = shut (0)")
+    parser.add_argument("--door", type=float, default=0.5, help="door outlet speed in m/s (0.5)")
+    parser.add_argument("--co2", type=float, default=700.0, help="probe CO2 in ppm (700)")
+    parser.add_argument("--temperature", type=float, default=21.0, help="probe temperature in degC (21)")
+    parser.add_argument("--humidity", type=float, default=45.0, help="probe relative humidity, 0-100 (45)")
+    parser.add_argument("--time", type=float, default=300.0, help="evaluation time in seconds (300)")
+    parser.add_argument("--resolution", type=int, default=24, help="grid cells per axis (24)")
+    parser.add_argument("--nu", type=float, default=0.01, help="kinematic viscosity from the config (0.01)")
+    parser.add_argument("--diffusivity", type=float, default=0.005,
+                        help="CO2 diffusivity from the config (0.005)")
+    parser.add_argument("--json", type=str, default=None, help="also write the numbers to this path")
+    parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"])
+    args = parser.parse_args()
+
+    device = load_inference_module().select_device(args.device)
+    field = RoomField(args.checkpoint, device, nu=args.nu, diffusivity=args.diffusivity)
+    scenario = field.scenario(args.co2, args.temperature, args.humidity, args.window, args.door,
+                              float(args.people) if field.takes_people else None)
+
+    results: List[Dict] = []
+    eq = equation_report(field, scenario, args.time, args.resolution)
+    gate("A1 continuity", eq["continuity"] <= 0.10 * eq["continuity_scale"],
+         f"mean|div u| {eq['continuity']:.2e} 1/s = {eq['continuity'] / eq['continuity_scale']:.2f} x U/L"
+         f" (finite-difference check {eq['divergence_fd']:.2e})", results)
+    worst = max(eq["momentum"]) / eq["momentum_scale"]
+    gate("A2 momentum", worst <= 0.25, f"worst component {worst:.2f} x U^2/L", results)
+    gate("A3 CO2 transport", eq["transport_ppm_s"] <= 0.10 * eq["transport_scale"],
+         f"{eq['transport_ppm_s']:.2f} ppm/s = "
+         f"{eq['transport_ppm_s'] / eq['transport_scale']:.2f} x U dc/L", results)
+    gate("A4 energy", eq["energy_k_s"] <= 0.25 * eq["energy_scale"],
+         f"{eq['energy_k_s']:.2e} K/s = {eq['energy_k_s'] / eq['energy_scale']:.2f} x U dT/L", results)
+    gate("A5 humidity", eq["humidity_kg_kg_s"] <= 0.25 * eq["humidity_scale"],
+         f"{eq['humidity_kg_kg_s']:.2e} kg/kg/s = "
+         f"{eq['humidity_kg_kg_s'] / eq['humidity_scale']:.2f} x U dW/L", results)
+
+    openings = opening_report(field, scenario, args.time)
+    for key, name in (("window", "V3 window inlet"), ("door", "V4 door outlet")):
+        row = openings[key]
+        ok = row["asked"] == 0.0 or abs(row["measured"] - row["asked"]) <= 0.10 * abs(row["asked"])
+        gate(name, ok, f"measured {row['measured']:.3f} m/s, asked {row['asked']:.3f}", results)
+
+    walls = wall_report(field, scenario, args.time)
+    interior = walls["interior_speed"]
+    normal = max(row["normal"] for row in walls["faces"].values())
+    tangential = max(row["tangential"] for row in walls["faces"].values())
+    gate("V1 no penetration", normal <= 0.05 * interior,
+         f"worst face {normal:.3f} m/s = {normal / interior:.2f} x interior ({interior:.3f})", results)
+    gate("V2 no slip", tangential <= 0.30 * interior,
+         f"worst face {tangential:.3f} m/s = {tangential / interior:.2f} x interior", results)
+
+    pts = field.grid(args.resolution)
+    out = field.at(pts, args.time, scenario)
+    explained = max(variance_explained(out[:, 4], pts, 0),
+                    variance_explained(np.linalg.norm(out[:, 0:3], axis=1), pts, 0))
+    gate("V5 not a function of x", explained <= 0.70, f"x explains {explained:.2f} of the variance", results)
+
+    scalar = scalar_report(field, scenario, args.time, args.resolution)
+    worst_probe = float(np.max(np.abs(scalar["at_probes_t0"][:, 4] - args.co2)) / max(args.co2, 1.0))
+    gate("S1 probe IC", worst_probe <= 0.05, f"worst probe off by {worst_probe * 100:.1f} %", results)
+    bulk = scalar["means"]["co2"][0]
+    gate("S2 bulk equals the probe mean", abs(bulk - args.co2) <= 0.10 * max(args.co2, 1.0),
+         f"interior mean {bulk:.0f} ppm vs probes {args.co2:.0f}", results)
+    for key, name, threshold in (("co2", "S3 CO2 budget", 0.20),
+                                 ("temperature", "S5 temperature budget", 0.30),
+                                 ("humidity", "S6 humidity budget", 0.30)):
+        measured, expected = scalar["means"][key], scalar["box"][key]
+        span = float(np.max(expected) - np.min(expected)) or 1.0
+        deviation = float(np.max(np.abs(measured - expected))) / span
+        digits = {"co2": 1, "temperature": 2, "humidity": 5}[key]
+        gate(name, deviation <= threshold,
+             f"max deviation {deviation * 100:.0f} %; measured {np.round(measured, digits).tolist()} vs "
+             f"box {np.round(expected, digits).tolist()}", results)
+
+    if field.takes_people and args.people > 0:
+        empty = field.scenario(args.co2, args.temperature, args.humidity, args.window, args.door, 0.0)
+        empty_scalar = scalar_report(field, empty, args.time, args.resolution)
+        measured = scalar["means"]["co2"][-1] - empty_scalar["means"]["co2"][-1]
+        budget = scalar["budget"]
+        k = budget["air_changes"]
+        expected = budget["source_co2"] / k * (1.0 - np.exp(-k * args.time)) if k > 0 else float("inf")
+        ok = expected > 0 and abs(measured - expected) <= 0.30 * expected
+        gate("S4 people response", ok,
+             f"measured {measured:+.2f} ppm, box model {expected:+.2f} ppm at t={args.time:.0f} s", results)
+
+    if args.json:
+        with open(args.json, "w", encoding="utf-8") as handle:
+            json.dump({"checkpoint": args.checkpoint,
+                       "scenario": {"people": args.people, "window": args.window,
+                                    "door": args.door, "co2": args.co2, "time": args.time},
+                       "equations": eq,
+                       "velocity": {"interior_speed": interior, "x_variance_explained": explained},
+                       "walls": walls, "openings": openings,
+                       "means": {"times": scalar["times"].tolist(),
+                                 **{k: v.tolist() for k, v in scalar["means"].items()},
+                                 "box": {k: v.tolist() for k, v in scalar["box"].items()}},
+                       "gates": results}, handle, indent=2)
+        print(f"wrote {args.json}")
+
+    failed = [row["gate"] for row in results if not row["ok"]]
+    print(f"\n{len(results) - len(failed)}/{len(results)} gates passed"
+          + (f"; failed: {', '.join(failed)}" if failed else ""))
+    return 1 if failed else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
