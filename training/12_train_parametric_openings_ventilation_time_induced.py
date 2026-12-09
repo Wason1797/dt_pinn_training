@@ -1974,7 +1974,7 @@ def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str,
     if os.path.exists(csv_path):
         command += ["--csv", csv_path]
     try:
-        subprocess.run(
+        finished = subprocess.run(
             command,
             cwd=REPO_ROOT,
             check=False,
@@ -1984,7 +1984,13 @@ def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str,
         with open(summary_path, encoding="utf-8") as handle:
             report = json.load(handle)
     except Exception as error:  # a missing CSV or a failed comparison must not stop training
-        print(f"[eval {iteration}] measurement comparison failed: {error}")
+        # Say why. Swallowing the child's stderr turned "the comparison crashed" into "failed", which
+        # cost a diagnosis round: the exit status and its last lines are the whole message.
+        detail = ""
+        if "finished" in locals() and finished is not None:
+            tail = (finished.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-4:]
+            detail = f" (exit {finished.returncode}): " + " | ".join(tail)
+        print(f"[eval {iteration}] measurement comparison failed{detail or ': ' + str(error)}")
         return summary
     print(
         f"[eval {iteration}] measured: k_measured={float(report['k_measured_median']):.2e} 1/s "
