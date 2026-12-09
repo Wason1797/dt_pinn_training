@@ -171,6 +171,17 @@ physics:
   t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
 
 max_iters: 60000
+evaluation:
+  every: 10000
+  people: [0, 40]
+  timeout_s: 900
+  # Graded at 16^3 points with 2048-point residual blocks: a whole-grid second-order graph is the
+  # largest allocation this project makes and competes with the run for the same physical memory.
+  resolution: 16
+  chunk: 2048
+  # The measured room, for the comparison that runs beside the audit. null = audit only.
+  measurements: data/sensor_data_room1_20261202T1112_20261209T1113.csv
+  slices: 40
 log_every: 10
 snapshot_every: 1000
 snapshot_resolution: 35

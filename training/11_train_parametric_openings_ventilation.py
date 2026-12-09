@@ -49,8 +49,12 @@ reported and left unweighted instead of being paid for.
 All configuration lives in config_openings_finetune.yaml at the repo root.
 """
 
+import csv
+import gc
+import json
 import os
 import signal
+import subprocess
 import sys
 import time
 from copy import deepcopy
@@ -1723,6 +1727,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     extra_metadata=extra_meta,
                 )
 
+                evaluate_every = int(cfg.get("evaluation", {}).get("every", 0))
+                if evaluate_every > 0 and i % evaluate_every == 0:
+                    evaluate_checkpoint(
+                        os.path.join(output_dir, f"model_checkpoint_{i:05d}.pth"), i, cfg
+                    )
+
             if stop_requested["flag"]:
                 interrupted_at = i
                 break
@@ -1800,6 +1810,147 @@ def room_mean_lattice(bounds: tuple, cells: int = 4) -> torch.Tensor:
         axis=-1,
     ).reshape(-1, 3)
     return torch.tensor(grid, dtype=torch.float32)
+
+
+def release_device_memory() -> None:
+    """Hand the training graph's cached device blocks back before an audit runs.
+
+    The audit is a separate process that differentiates a grid twice, and Metal keeps freed blocks in its
+    cache instead of returning them: without this the audit's second-order graph has to fit beside the
+    trainer's cached ones, which is what once pushed the machine into swap. Called on both sides of the
+    evaluation, so training resumes from its checkpoint with the memory it had.
+    """
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
+def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str, Any]:
+    """Compare the checkpoint with the measured room, in the same never-raising subprocess way.
+
+    The audit says whether the field solves the equations; this says whether it moves the way the room
+    moved. Both run from the same scripts the finished run is graded with, so a run cannot look healthy
+    in the log and fail the gate afterwards.
+    """
+    summary: Dict[str, Any] = {}
+    measurements = settings.get("measurements")
+    if not measurements:
+        return summary
+    summary_path = os.path.join(os.path.dirname(path), f"measurements_i{iteration:06d}.json")
+    command = [
+        sys.executable,
+        os.path.join(REPO_ROOT, "scripts", "compare_to_measurements.py"),
+        path,
+        "--slices",
+        str(int(settings.get("slices", 40))),
+        "--json",
+        summary_path,
+    ]
+    csv_path = os.path.join(REPO_ROOT, str(measurements))
+    if os.path.exists(csv_path):
+        command += ["--csv", csv_path]
+    try:
+        subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            timeout=int(settings.get("timeout_s", 900)),
+        )
+        with open(summary_path, encoding="utf-8") as handle:
+            report = json.load(handle)
+    except Exception as error:  # a missing CSV or a failed comparison must not stop training
+        print(f"[eval {iteration}] measurement comparison failed: {error}")
+        return summary
+    print(
+        f"[eval {iteration}] measured: k_measured={float(report['k_measured_median']):.2e} 1/s "
+        f"k_model={float(report['k_model_median']):.2e} 1/s ratio {float(report['ratio']):.2f} "
+        f"co2_mae {float(report['co2_mae_ppm']):.0f} ppm over {int(report['slices'])} slices"
+    )
+    return {
+        "k_measured": f"{float(report['k_measured_median']):.3e}",
+        "k_model": f"{float(report['k_model_median']):.3e}",
+        "tau_ratio": f"{float(report['ratio']):.3f}",
+        "co2_mae_ppm": f"{float(report['co2_mae_ppm']):.1f}",
+        "measurements_pass": "yes" if report.get("passed") else "no",
+    }
+
+
+def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
+    """Audit the checkpoint that was just written, and compare it with the room, in subprocesses.
+
+    Never raises: a failed evaluation must not end a multi-hour training run. The scripts it calls are
+    the ones that judge the finished run, so what the log prints here is what the run will be graded on.
+    """
+    settings = cfg.get("evaluation", {}) or {}
+    timeout_s = int(settings.get("timeout_s", 900))
+    # Training stops here: the loop yields at a checkpoint boundary, the device cache is released, the
+    # audit and the measured comparison run one at a time against the file that was just written, and
+    # the loop resumes. Nothing heavy is ever resident beside the training graph.
+    release_device_memory()
+    measured = measure_against_room(path, iteration, settings)
+    rows = []
+    for people in settings.get("people", [0]):
+        report_path = os.path.join(
+            os.path.dirname(path), f"audit_i{iteration:06d}_p{int(people)}.json"
+        )
+        command = [
+            sys.executable,
+            os.path.join(REPO_ROOT, "scripts", "equation_audit.py"),
+            path,
+            "--people",
+            str(int(people)),
+            # A room is incompressible: scoring a checkpoint on outflow with no inflow measures the
+            # scenario, not the model. --balanced derives the window speed from the door's.
+            "--balanced",
+            # Grading a checkpoint, not publishing a field: 16^3 points with a bounded residual block
+            # keeps the audit's second-order graph small enough to run beside the trainer.
+            "--resolution",
+            str(int(settings.get("resolution", 16))),
+            "--chunk",
+            str(int(settings.get("chunk", 2048))),
+            "--json",
+            report_path,
+        ]
+        try:
+            subprocess.run(command, cwd=REPO_ROOT, check=False, capture_output=True, timeout=timeout_s)
+            with open(report_path, encoding="utf-8") as handle:
+                report = json.load(handle)
+        except Exception as error:  # a broken audit must not stop training
+            print(f"[eval {iteration}] people={people} failed: {error}")
+            continue
+        gates = report["gates"]
+        passed = sum(1 for gate in gates if gate["ok"])
+        detail = {gate["gate"].split()[0]: gate["detail"] for gate in gates}
+        rows.append(
+            {
+                "iteration": iteration,
+                "people": int(people),
+                "passed": passed,
+                "total": len(gates),
+                "A1": detail.get("A1", ""),
+                "A2": detail.get("A2", ""),
+                "V5": detail.get("V5", ""),
+                "V6": detail.get("V6", ""),
+                "V7": detail.get("V7", ""),
+                "S3": detail.get("S3", ""),
+                "S4": detail.get("S4", ""),
+                **measured,
+            }
+        )
+        print(
+            f"[eval {iteration}] people={int(people)}: {passed}/{len(gates)} gates | "
+            f"{detail.get('A1', '')[:58]} | {detail.get('V7', '')[:46]}"
+        )
+    if rows:
+        history = os.path.join(os.path.dirname(path), "audit_history.csv")
+        fresh = not os.path.exists(history)
+        with open(history, "a", newline="", encoding="utf-8") as handle:
+            writer = csv.DictWriter(handle, fieldnames=list(rows[0]))
+            if fresh:
+                writer.writeheader()
+            writer.writerows(rows)
+    release_device_memory()
 
 
 @hydra.main(
