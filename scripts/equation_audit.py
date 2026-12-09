@@ -317,11 +317,21 @@ def variance_explained(values: np.ndarray, pts: np.ndarray, axis: int, bins: int
     return 1.0 - residual / total if total > 0 else 0.0
 
 
+def opening_area(bounds: List[List[float]]) -> float:
+    """Total area of a kind of opening, from each body's bounds rectangle.
+
+    One convention for the box model and for ``--balanced``: both ask "how much air does this pair of
+    speeds move", and two different area formulas in one file is how a scenario that looks balanced
+    ends up unbalanced.
+    """
+    return sum((b[1] - b[0]) * (b[5] - b[4]) for b in bounds)
+
+
 def box_model(metadata: Dict, scenario: Dict) -> Dict[str, float]:
     """The rates and the time constant of a well-mixed room: independent of the network's field."""
     volume = float(metadata["room_volume_m3"])
-    window_area = sum((b[1] - b[0]) * (b[5] - b[4]) for b in metadata["window_bounds"])
-    door_area = sum((b[1] - b[0]) * (b[5] - b[4]) for b in metadata["door_bounds"])
+    window_area = opening_area(metadata["window_bounds"])
+    door_area = opening_area(metadata["door_bounds"])
     # Flow is speed x area summed over the openings. Every opening of a kind carries the same speed in
     # this scenario, so the mean speed times the total area is that sum (a sum of speeds times the
     # total area would double-count two doors at 0.5 m/s as one door at 1.0 m/s).
@@ -382,6 +392,13 @@ def main() -> int:
     parser.add_argument("--people", type=int, default=0, help="occupant count (0)")
     parser.add_argument("--window", type=float, default=0.0, help="window speed in m/s, 0 = shut (0)")
     parser.add_argument("--door", type=float, default=0.5, help="door outlet speed in m/s (0.5)")
+    parser.add_argument(
+        "--balanced",
+        action="store_true",
+        help="Derive the window speed from the door speed so the scenario satisfies continuity "
+        "(window flow == door flow). A room is incompressible; --window 0 --door 0.5 asks for "
+        "outflow with no inflow, which no field can satisfy.",
+    )
     parser.add_argument("--co2", type=float, default=700.0, help="probe CO2 in ppm (700)")
     parser.add_argument("--temperature", type=float, default=21.0, help="probe temperature in degC (21)")
     parser.add_argument("--humidity", type=float, default=45.0, help="probe relative humidity, 0-100 (45)")
@@ -396,7 +413,29 @@ def main() -> int:
 
     device = load_inference_module().select_device(args.device)
     field = RoomField(args.checkpoint, device, nu=args.nu, diffusivity=args.diffusivity)
-    scenario = field.scenario(args.co2, args.temperature, args.humidity, args.window, args.door,
+    window_speed = args.window
+    if args.balanced:
+        window_area = opening_area(field.metadata["window_bounds"])
+        door_area = opening_area(field.metadata["door_bounds"])
+        if window_area <= 0.0:
+            raise ValueError("the checkpoint's window bounds carry no area; cannot balance")
+        # The trainer's relation: a door passes discharge x its geometric area, because the air loses
+        # momentum crossing the room, so the window flux it must carry is discharge * A_door * v_door.
+        # A checkpoint trained before the tie has no coefficient: 1.0 is then the loss-free reading.
+        discharge = float(field.metadata.get("door_discharge", 1.0))
+        door_flow = args.door * discharge * door_area
+        window_speed = door_flow / window_area
+        print(
+            f"--balanced: {args.door:.3f} m/s through {door_area:.2f} m2 of door at a discharge of "
+            f"{discharge:g} = {door_flow:.2f} m3/s, so {window_speed:.3f} m/s through "
+            f"{window_area:.2f} m2 of window"
+        )
+    print(
+        f"scenario: people={args.people}, windows={window_speed:.3f} m/s, doors={args.door:.3f} m/s, "
+        f"probes={args.co2:.0f} ppm, t={args.time:.0f} s"
+        + ("" if args.balanced else " (unbalanced speeds: the opening flows differ)")
+    )
+    scenario = field.scenario(args.co2, args.temperature, args.humidity, window_speed, args.door,
                               float(args.people) if field.takes_people else None)
 
     results: List[Dict] = []
@@ -434,8 +473,15 @@ def main() -> int:
     # net flow. Air created here is what the advective transport turned into the scalar drift.
     net_flux = sum(row["signed"] * row["area"] for row in walls["faces"].values())
     opening_flow = box_model(field.metadata, scenario)["flow"]
+    balance_note = (
+        ""
+        if args.balanced
+        else " (scenario unbalanced: the openings do not carry the same flow, so a non-zero net flux "
+        "is expected)"
+    )
     gate("V6 wall flux balance", abs(net_flux) <= 0.10 * max(opening_flow, 1e-9),
-         f"net {net_flux:+.2f} m3/s through the envelope; the openings carry {opening_flow:.2f} m3/s", results)
+         f"net {net_flux:+.2f} m3/s through the envelope; the openings carry {opening_flow:.2f} m3/s"
+         + balance_note, results)
 
     pts = field.grid(args.resolution)
     out = field.at(pts, args.time, scenario)
@@ -444,13 +490,22 @@ def main() -> int:
     gate("V5 not a function of x", explained <= 0.70, f"x explains {explained:.2f} of the variance", results)
 
     # V7 is the defect this family exists to fix: a field that does not move is an exact solution of the
-    # transport equation, so every equation gate can look acceptable while the room is frozen.
+    # transport equation, so every equation gate can look acceptable while the room is frozen. It only
+    # means something where air actually moves or somebody is breathing: an empty, shut room at 300 s is
+    # supposed to be flat, and demanding motion there would reward a model that invents it.
+    moves_air = window_speed > 0.0 or args.door > 0.0
+    breathes = bool(field.takes_people and args.people > 0)
     out_early = field.at(pts, 0.0, scenario)
     moved = float(np.mean(np.abs(out[:, 4] - out_early[:, 4])))
     explained_early = variance_explained(out_early[:, 4], pts, 0)
-    gate("V7 the field evolves in time", moved >= 50.0,
-         f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm; x explains {explained_early:.2f} at t=0, "
-         f"{explained:.2f} at the end", results)
+    if moves_air or breathes:
+        gate("V7 the field evolves in time", moved >= 50.0,
+             f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm; x explains {explained_early:.2f} at "
+             f"t=0, {explained:.2f} at the end", results)
+    else:
+        gate("V7 the field is still with no air and no people", moved < 50.0,
+             f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm with every opening shut and nobody in "
+             f"the room; x explains {explained_early:.2f} at t=0, {explained:.2f} at the end", results)
 
     scalar = scalar_report(field, scenario, args.time, args.resolution)
     # The probes are the checkpoint's own initial condition, not the air coming in the window. This
@@ -506,7 +561,7 @@ def main() -> int:
                        f"box {np.round(expected, digits).tolist()}", results)
 
     if field.takes_people and args.people > 0:
-        empty = field.scenario(args.co2, args.temperature, args.humidity, args.window, args.door, 0.0)
+        empty = field.scenario(args.co2, args.temperature, args.humidity, window_speed, args.door, 0.0)
         empty_scalar = scalar_report(field, empty, args.time, args.resolution)
         measured = scalar["means"]["co2"][-1] - empty_scalar["means"]["co2"][-1]
         budget = scalar["budget"]
@@ -519,8 +574,9 @@ def main() -> int:
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump({"checkpoint": args.checkpoint,
-                       "scenario": {"people": args.people, "window": args.window,
-                                    "door": args.door, "co2": args.co2, "time": args.time},
+                       "scenario": {"people": args.people, "window": window_speed,
+                                    "door": args.door, "balanced": bool(args.balanced),
+                                    "co2": args.co2, "time": args.time},
                        "equations": eq,
                        "velocity": {"interior_speed": interior, "x_variance_explained": explained},
                        "walls": walls, "openings": openings,
