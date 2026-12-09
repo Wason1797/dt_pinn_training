@@ -32,8 +32,11 @@ arch:
   # 416 (16-aligned) and 420 (4-aligned, not 8) are indistinguishable, so alignment is NOT the cause -
   # an earlier version of this comment said it was, and the 416/420 pair refuted it. What costs is width
   # at or above 412, plus a first-run penalty 384 does not show: 8-26 s against a flat 5 s is 1.6x at
-  # the wide nets' best and 6x at their worst. 384 is exactly 3 x 128, so the next candidate if the
-  # gates say the network is capacity-limited is 512 (4 x 128), not a width in between.
+  # the wide nets' best and 6x at their worst. 512 was measured too, and settles it: 1,733,799 params,
+  # 45 s for its first block and 210 s/iteration after (4 m 16 s for two iterations), i.e. 42x 384 -
+  # 30 000 iterations would be 73 days. So 384 is a working-set sweet spot and everything above it is
+  # on a cliff that gets steeper, not a tile-alignment artifact: 512 is a whole number of 128-tiles and
+  # is the worst of the four. Nothing between 384 and 512 is worth trying.
   layer_size: 384
   # Family 12: the time-induced modulation. Both lifts start at zero, so step 0 is exactly the plain
   # tanh MLP; the code is the compact embedding of arXiv:2601.20361 section 3.2.
