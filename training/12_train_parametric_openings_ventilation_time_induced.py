@@ -1524,9 +1524,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # 2. Walls: no penetration (normal) and no slip (tangential), kept separate. The
             #    sum is the old penalty, so equal weights reproduce it exactly; splitting them lets
             #    the optimiser pay for the failure it actually has instead of the one already solved.
+            # Each wall residual is divided by the bar its own audit gate uses - V1 asks for 0.05 x the
+            # interior speed, V2 for 0.30 x - so a term reads 1.0 exactly where the gate would fail.
+            # Unnormalised, the wall term was a raw (m/s)^2 of order 0.05 in an argument with terms of
+            # order 10, and no-penetration was never really in the argument. The reference is the mean
+            # interior speed of this batch, which is what V1 and V2 divide by too.
+            interior_speed = torch.linalg.norm(out_interior[:, 0:3], dim=1).mean().clamp_min(1e-3)
             wall_residuals = wall_velocity_residuals(out_walls, wall_normals)
-            loss_walls_normal = torch.mean(wall_residuals["normal"] ** 2)
-            loss_walls_tangential = torch.mean(torch.sum(wall_residuals["tangential"] ** 2, dim=1))
+            loss_walls_normal = torch.mean((wall_residuals["normal"] / (0.05 * interior_speed)) ** 2)
+            loss_walls_tangential = torch.mean(
+                (torch.linalg.norm(wall_residuals["tangential"], dim=1) / (0.30 * interior_speed)) ** 2
+            )
             loss_walls = loss_walls_normal + loss_walls_tangential
 
             # 2b. Mass balance on the envelope, as an area-weighted face average rather than point by
@@ -1545,11 +1553,19 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             on_envelope = torch.from_numpy(wall_on_envelope).to(device)
             net_flow = torch.zeros((), device=device)
             envelope_area = 0.0
+            face_violations: List[torch.Tensor] = []
             for face in range(6):
                 area = float(wall_face_envelope_area[face])
                 selected = (face_of_point == face) & on_envelope
                 if area <= 0.0 or not bool(selected.any()):
                     continue
+                # V1's own quantity, per face. It has to be per face: the mean over every wall point is
+                # ~81 % obstacle faces, and the two envelope faces carrying the openings were averaged
+                # away - at 11 000 iterations the y faces stood at 1.02 and 0.86 x the interior speed
+                # while the six-face mean read 0.35 and the loss read 0.05.
+                face_violations.append(
+                    (wall_normal_speed[selected].abs().mean() / (0.05 * interior_speed)) ** 2
+                )
                 net_flow = net_flow + wall_normal_speed[selected].mean() * area
                 envelope_area += area
             # Normalised by the air the openings admit - the scale the audit's V6 uses (|net| <= 0.10
@@ -1561,6 +1577,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 if envelope_area > 0.0
                 else torch.zeros((), device=device)
             )
+            # The per-face penalty joins no-penetration under the same weight: it is the same physical
+            # constraint, measured the way the gate measures it.
+            if face_violations:
+                loss_walls_normal = loss_walls_normal + torch.stack(face_violations).mean()
+                loss_walls = loss_walls_normal + loss_walls_tangential
 
             # 3. Windows: measured inflow, measured inlet air, both gated by the velocity itself
             window_res = window_boundary_residuals(
