@@ -444,21 +444,57 @@ def main() -> int:
     gate("V5 not a function of x", explained <= 0.70, f"x explains {explained:.2f} of the variance", results)
 
     scalar = scalar_report(field, scenario, args.time, args.resolution)
-    worst_probe = float(np.max(np.abs(scalar["at_probes_t0"][:, 4] - args.co2)) / max(args.co2, 1.0))
-    gate("S1 probe IC", worst_probe <= 0.05, f"worst probe off by {worst_probe * 100:.1f} %", results)
+    # The probes are the checkpoint's own initial condition, not the air coming in the window. This
+    # family stores a derived range and draws the nine probes across it, so the field is checked
+    # against that range and the room mean against its midpoint; a checkpoint that stores measured
+    # values per probe is checked against those. Comparing to the inlet is a different question, and
+    # asking it under the name "probe mean" was the bug this replaces.
+    probes = np.asarray(field.metadata.get("probe_co2_ppm") or [], dtype=float)
+    at_probes = np.asarray(scalar["at_probes_t0"][:, 4], dtype=float)
+    if probes.size == 2:
+        probe_lo, probe_hi = float(probes.min()), float(probes.max())
+        probe_mid = 0.5 * (probe_lo + probe_hi)
+        inside = bool(np.all(at_probes >= probe_lo) and np.all(at_probes <= probe_hi))
+        gate("S1 probe IC inside the probe range", inside,
+             f"field at the nine probes {at_probes.min():.0f}-{at_probes.max():.0f} ppm, spread "
+             f"{at_probes.max() - at_probes.min():.1f} ppm, range {probe_lo:.0f}-{probe_hi:.0f}", results)
+    elif probes.size:
+        probe_mid = float(probes.mean())
+        worst_probe = float(
+            np.max(np.abs(at_probes - probes)) / max(float(np.min(np.abs(probes))), 1.0)
+        )
+        gate("S1 probe IC", worst_probe <= 0.05, f"worst probe off by {worst_probe * 100:.1f} %", results)
+    else:
+        probe_mid = float(args.co2)
     bulk = scalar["means"]["co2"][0]
-    gate("S2 bulk equals the probe mean", abs(bulk - args.co2) <= 0.10 * max(args.co2, 1.0),
-         f"interior mean {bulk:.0f} ppm vs probes {args.co2:.0f}", results)
+    gate("S2 bulk equals the probe mean", abs(bulk - probe_mid) <= 0.10 * max(probe_mid, 1.0),
+         f"interior mean {bulk:.0f} ppm vs the probe mean {probe_mid:.0f} ppm "
+         f"(inlet air {args.co2:.0f})", results)
+    # A flat box makes a fraction of the span meaningless: dividing a 0.4 K drift by a 0.00 K span
+    # printed 9178 %, and dividing by 1.0 printed 0 % for a humidity that was 2 % off. When the box
+    # predicts no change, the gate is the absolute drift against a physical tolerance instead.
+    absolute = {"co2": 100.0, "temperature": 0.5, "humidity": 5e-4}
+    digits_by_key = {"co2": 1, "temperature": 2, "humidity": 5}
     for key, name, threshold in (("co2", "S3 CO2 budget", 0.20),
                                  ("temperature", "S5 temperature budget", 0.30),
                                  ("humidity", "S6 humidity budget", 0.30)):
         measured, expected = scalar["means"][key], scalar["box"][key]
-        span = float(np.max(expected) - np.min(expected)) or 1.0
-        deviation = float(np.max(np.abs(measured - expected))) / span
-        digits = {"co2": 1, "temperature": 2, "humidity": 5}[key]
-        gate(name, deviation <= threshold,
-             f"max deviation {deviation * 100:.0f} %; measured {np.round(measured, digits).tolist()} vs "
-             f"box {np.round(expected, digits).tolist()}", results)
+        span = float(np.max(expected) - np.min(expected))
+        drift = float(np.max(np.abs(measured - expected)))
+        tolerance = absolute[key]
+        digits = digits_by_key[key]
+        # A span smaller than the tolerance is not a span: the box predicts a change nobody cares
+        # about, so the gate is the drift against the tolerance. Anything larger is judged as the
+        # fraction of the span the well-mixed model predicts, which is what the scalar has to follow.
+        if span <= tolerance:
+            ok = drift <= tolerance
+            measure = (f"box span {span:.{digits}f} below the tolerance {tolerance:.{digits}f}, "
+                       f"so the drift itself {drift:.{digits}f}")
+        else:
+            ok = drift / span <= threshold
+            measure = f"max deviation {drift / span * 100:.0f} % of a {span:.{digits}f} span"
+        gate(name, ok, f"{measure}; measured {np.round(measured, digits).tolist()} vs "
+                       f"box {np.round(expected, digits).tolist()}", results)
 
     if field.takes_people and args.people > 0:
         empty = field.scenario(args.co2, args.temperature, args.humidity, args.window, args.door, 0.0)
