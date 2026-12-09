@@ -52,13 +52,13 @@ optimizer:
 loss_weights:
   phy: 1.0
   walls: 1.0
-  # No-penetration is the wall term that is optimised. The tangential residual starts at 0.3 and the
-  # fine-tune raises it to 0.7 (`schedule.loss_weights`). It used to be 0, on the argument that it is
+  # No-penetration is the wall term that is optimised. The tangential residual starts at 0.1 and the
+  # fine-tune raises it to 0.9 (`schedule.loss_weights`). It used to be 0, on the argument that it is
   # boundary-layer truncation rather than a violation - but the audit's V2 measures the worst face at
   # 1.80 x the interior speed, which is not a truncation, and a weight of zero is why nothing opposed
   # it. `walls` is the fallback for walls_normal.
   walls_normal: 1.0
-  walls_tangential: 0.3
+  walls_tangential: 0.1
   # 3, not 1: the window/door conditions are the ones the wall term competes with, so they are
   # weighted to hold their ground instead of being sacrificed.
   windows: 3.0
@@ -270,7 +270,7 @@ schedule:
     # 1.61 -> 1.21, while the tangential half stayed at 0.12 whatever it was weighted: a half-metre
     # cell cannot hold a centimetre boundary layer, so it is reported, not paid for.
     walls_normal: 1.0
-    walls_tangential: 0.7
+    walls_tangential: 0.9
     # 3, not 1: the window condition is what the wall term competes with, and at weight 3 it is the
     # one term that improved under the rebalance (0.071 -> 0.049).
     windows: 3.0
