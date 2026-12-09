@@ -12,8 +12,11 @@ Maps, in raw physical units:
      n_people        0..60)
         -> (u, v, w, p, c [ppm], T [degC], W [kg/kg])
 
-The CO2 equation is the advective form dc/dt + u.grad(c) - D lap(c) = S(x)
-(training/openings_physics.py), and the energy equation carries the sensible heat of the same people.
+The CO2 equation is the conservative form dc/dt + div(u c) - D lap(c) = S(x) + (Q/V)(c_in - c)
+(training/openings_physics.py, `scalar_form="conservative"` and `scalar_exchange=True`): the flux form,
+because a soft continuity residual otherwise manufactures the scalar at c div(u), plus the room-scale
+exchange with the inlet air, without which a barely moving field is static by construction. The energy
+equation carries the sensible heat of the same people and the same exchange for heat.
 S is the count times 0.010 g/s of CO2, concentrated at the seated breathing plane in a Gaussian whose
 room average is the rate (training/openings_sources.py). The people also add moisture to the humidity
 balance. Continuity is its own residual, so a compressible prediction is penalised there instead of
@@ -504,12 +507,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     def tie_openings(window_velocity: torch.Tensor, sealed: torch.Tensor):
         """Window speeds and the outlet speed that carries exactly the inflow they admit.
 
-        A room is incompressible, so what the windows admit has to leave through the doors. The two are
-        proportional, never equal: the windows admit ``Q`` and the doors discharge ``Q`` at a speed set
-        by their *effective* area, ``door_discharge`` x the geometric one, because the air loses
-        momentum crossing the room and a door passes less flux than its area suggests. So the outlet
-        runs ``1 / door_discharge`` faster than a loss-free door would need - the loss shows up as speed,
-        not as air left over for the walls to absorb, which is what the audit's V6 measures.
+        A room is incompressible, so what the windows admit has to leave through the doors. The door
+        boundary pins a *speed* over the geometric area the mesh gives it, so the flux the model is
+        asked to discharge is ``v_door * A_door`` and that must equal ``Q_window``: ``door_discharge``
+        therefore has to stay 1.0 while the boundary condition is a velocity. A value below 1 would ask
+        for 25 % more air out than in at 0.8, which the walls would have to supply - the exact defect
+        this tie exists to remove (audit V6). Momentum lost crossing the room belongs in the pressure
+        field, not in the mass balance. The coefficient is kept as the single place a future
+        flux-conditioned door would set its effective area, and the trainer refuses anything that is not
+        a loss (0, 1].
 
         Sampling the two independently was the defect: a case could ask for more outlet than its
         windows admitted, which makes continuity unsatisfiable. With the tie, a sealed or all-shut case
@@ -1238,6 +1244,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # How the outlet relates to the inflow: Q_door = door_discharge * A_door * v_door, with the
             # window flux equal to Q_door. Recorded so the audit and the twin can reproduce the pair.
             "door_discharge": door_discharge,
+            # The mesh areas the trainer used, so a service that has no door station can derive the
+            # outlet the way the run did instead of guessing zero.
+            "window_area_m2": [float(areas.sum()) for areas in windows_areas],
+            "door_area_m2": door_area_total_m2,
             "num_windows": num_windows,
             "num_doors": num_doors,
             "dropped_window_bodies": 2,
@@ -1650,7 +1660,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             if do_short or do_block:
                 # .item() forces a device sync on MPS, so only fetch inside the logging branches
                 with torch.no_grad():
-                    r_phy = loss_phy.item()
+                    # loss_phy carries the causal weight, so it is not comparable across weightings:
+                    # the CSV's raw_phy column is the unweighted sum of the seven residuals.
+                    r_phy_causal = loss_phy.item()
+                    r_phy = sum(
+                        torch.mean(residual**2).item() for residual in res_dict.values()
+                    )
                     r_walls = loss_walls.item()
                     r_walls_normal = loss_walls_normal.item()
                     r_walls_tangential = loss_walls_tangential.item()
@@ -1712,7 +1727,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
-                    f"    Phy={w_phy*r_phy:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
+                    f"    Phy={w_phy*r_phy_causal:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
                     f"Walls(n)={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
                     f"Walls(t)={w_walls_tangential*r_walls_tangential:.5f} "
                     f"(w={w_walls_tangential:g}), "
@@ -1860,7 +1875,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         log.info(
             f"Training stopped by user after iteration {interrupted_at} "
             f"({format_duration(elapsed)} this session). Saved {interrupted_path}\n"
-            f"  Resume with: .venv/bin/python training/11_train_parametric_openings_ventilation.py "
+            f"  Resume with: .venv/bin/python training/12_train_parametric_openings_ventilation_time_induced.py "
             f"resume={os.path.join(output_dir, 'model_latest.pth')}"
         )
         return
@@ -1983,6 +1998,12 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
             # A room is incompressible: scoring a checkpoint on outflow with no inflow measures the
             # scenario, not the model. --balanced derives the window speed from the door's.
             "--balanced",
+            # Grading a checkpoint, not publishing a field: 16^3 points with a bounded residual block
+            # keeps the audit's second-order graph small enough to run beside the trainer.
+            "--resolution",
+            str(int(settings.get("resolution", 16))),
+            "--chunk",
+            str(int(settings.get("chunk", 2048))),
             "--json",
             report_path,
         ]

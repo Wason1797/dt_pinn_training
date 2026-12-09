@@ -8,6 +8,7 @@ import pathlib
 import sys
 
 import torch
+import yaml
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
@@ -80,21 +81,21 @@ def check_openings_tie():
 
     Re-implemented rather than imported: the trainer's copy is a closure over the parsed geometry, and
     the point of the guard is that the two agree about what "tied" means. Air is incompressible, so what
-    the six windows admit has to leave through the two doors. The two speeds are proportional with a
-    loss, not equal: the door's effective through-flow area is `discharge` x its geometric one, because
-    air loses momentum crossing the room, so the same flux leaves faster. Otherwise continuity is
-    unsatisfiable and the wall datum invents the difference (the audit's V6).
+    the six windows admit has to leave through the two doors, and the door boundary pins a *speed* over
+    the geometric area: `v_door = Q_window / A_door` exactly. Anything that scales that, such as a
+    discharge coefficient below 1, would ask the walls for the difference (the audit's V6), which is why
+    the shipped config is held at 1.0 here as well.
     """
     torch.manual_seed(0)
     num_windows, num_doors = 6, 2
     window_area = torch.tensor([5.04] * num_windows).view(1, -1)
     door_area = 2 * 9.39
     v_max = 5.0
-    discharge = 0.8
+    discharge = 1.0
 
-    def tie(window_velocity, sealed):
+    def tie(window_velocity, sealed, coefficient=discharge):
         total_flow = (window_velocity * window_area).sum(dim=1, keepdim=True)
-        speed = total_flow / (discharge * door_area)
+        speed = total_flow / (coefficient * door_area)
         excess = (speed / max(v_max, 1e-9)).clamp(min=1.0)
         scale = 1.0 / excess
         door_velocity = (speed * scale * (1.0 - sealed)).expand(-1, num_doors)
@@ -104,26 +105,20 @@ def check_openings_tie():
     window = torch.rand(256, num_windows) * v_max * (1.0 - sealed)
     tied_window, door = tie(window, sealed)
     inflow = (tied_window * window_area).sum(dim=1)
-    outflow = door[:, 0] * discharge * door_area
+    outflow = door[:, 0] * door_area
     # Relative, because the identity is exact in real arithmetic and float32 leaves ~1e-6 of the flow:
     # an absolute threshold either fails on rounding or is too loose to prove anything.
     gap = float((inflow - outflow).abs().max()) / max(float(inflow.abs().max()), 1e-9)
-    check("the tie conserves air through the effective area", gap < 1e-5,
-          f"max |Qin - Qout| is {gap:.2e} of the inflow")
+    check("the tie conserves air", gap < 1e-5, f"max |Qin - Qout| is {gap:.2e} of the inflow")
+    check(
+        "the outlet speed is Q_window / A_door, not a discounted one",
+        bool(((door[:, 0] - inflow / door_area).abs() <= 1e-5 * (inflow.abs() + 1.0)).all()),
+        "a discharge below 1 asks the walls for the difference",
+    )
     check(
         "the tie keeps both sides inside [0, v_max]",
         bool((door >= 0).all() and (door <= v_max * (1.0 + 1e-5)).all() and (tied_window >= 0).all()),
         f"outlet max {float(door.max()):.2f} m/s, window max {float(tied_window.max()):.2f} m/s",
-    )
-    # Proportional with a loss: the outlet carries the inflow, but at 1/discharge the speed a loss-free
-    # door would need for the same flux. Equal speeds would mean the momentum loss was not modelled.
-    open_case = sealed.squeeze(1) < 0.5
-    loss_free = (tied_window * window_area).sum(dim=1) / door_area
-    ratio = (door[:, 0] / loss_free.clamp(min=1e-9))[open_case]
-    check(
-        "the outlet runs faster than a loss-free door by 1/discharge",
-        bool(ratio.numel() == 0) or float((ratio - 1.0 / discharge).abs().max()) < 1e-5,
-        f"speed ratio {float(ratio.mean()):.3f} against 1/{discharge} = {1.0 / discharge:.3f}",
     )
     shut = sealed.squeeze(1) > 0.5
     check(
@@ -146,6 +141,18 @@ def check_openings_tie():
         float(tied_strong.max()) < v_max and float(strong_door.max()) <= v_max + 1e-6,
         f"windows {float(strong.max()):.2f} -> {float(tied_strong.max()):.2f} m/s, "
         f"outlet {float(strong_door.max()):.2f} m/s",
+    )
+    # The coefficient the run actually uses. A file value below 1 means the model is asked to discharge
+    # more air than it admits, so it is a config error, not a modelling choice, while the door boundary
+    # pins a speed.
+    config = yaml.safe_load(
+        (pathlib.Path(__file__).resolve().parents[1] / "config_openings_time_induced.yaml").read_text()
+    )
+    shipped = float(config["physics"]["door_discharge"])
+    check(
+        "the shipped door_discharge is 1.0",
+        shipped == 1.0,
+        f"config_openings_time_induced.yaml has {shipped:g}: the velocity boundary needs 1.0",
     )
 
 

@@ -95,12 +95,12 @@ physics:
   v_min: 0.0
   v_max: 5.0
   # The door outlet is not drawn: it is derived from the window inflow, because air that comes in has
-  # to leave. Momentum is what does not survive the trip - the air slows and spreads crossing the room -
-  # so a door passes less flux than its geometric area suggests: its effective through-flow area is
-  # `door_discharge` x the real one, and the same volume leaves proportionally faster. The two are
-  # therefore proportional with a loss, never equal: at 0.8 the outlet runs 1.25x the speed a
-  # loss-free door would need. 1.0 disables the loss.
-  door_discharge: 0.8
+  # to leave. The door boundary pins a SPEED over the geometric door area, so the flux the model is
+  # asked to discharge is v_door * A_door and this coefficient has to stay 1.0: at 0.8 the doors would
+  # ask for 25 % more air out than the windows admit, the walls would have to supply it, and the audit's
+  # V6 would fail by construction. Momentum lost crossing the room shows up in the pressure field, not
+  # in the mass balance. The knob is kept for a future flux-conditioned door and must stay in (0, 1].
+  door_discharge: 1.0
   # Probe ranges, taken from the room's own history rather than guessed
   # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
   #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
@@ -179,6 +179,11 @@ evaluation:
   every: 10000
   people: [0, 40]
   timeout_s: 900
+  # The audit runs beside the trainer, so it is graded at 16^3 points with 2048-point residual blocks:
+  # a whole-grid second-order graph is the largest allocation this project makes and competes with the
+  # run for the same physical memory.
+  resolution: 16
+  chunk: 2048
   # The measured room, for the comparison that runs beside the audit: the trainer calls
   # scripts/compare_to_measurements.py on the checkpoint and appends its summary columns to
   # audit_history.csv. null = audit only. Forty slices cost a couple of minutes, not per snapshot.

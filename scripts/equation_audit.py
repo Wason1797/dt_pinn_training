@@ -18,6 +18,7 @@ leaves the pure PDE, which is what "is the equation satisfied" means.
 import argparse
 import importlib.util
 import json
+import math
 import os
 import sys
 from typing import Dict, List, Tuple
@@ -189,6 +190,40 @@ class RoomField:
             c_ref=float(self.metadata.get("c_ref", 1000.0)),
         )
 
+    def residual_means(
+        self, pts: np.ndarray, t: float, scenario: Dict, chunk: int = 2048
+    ) -> Dict[str, float]:
+        """The reduced residual norms, one block of points at a time.
+
+        Differentiating the field twice through the network builds a second-order graph, and building it
+        for a whole 24^3 grid at once is one of the largest allocations this project makes - on unified
+        memory it competes with a running trainer for the same physical RAM. Every quantity here is a
+        mean, so chunking changes the peak and nothing else.
+        """
+        sums = {"continuity": 0.0, "transport": 0.0, "energy": 0.0, "humidity": 0.0,
+                "momentum_x": 0.0, "momentum_y": 0.0, "momentum_z": 0.0}
+        count = 0
+        for start in range(0, len(pts), max(chunk, 1)):
+            block = np.asarray(pts[start : start + chunk], dtype=np.float32)
+            res = self.residuals(block, t, scenario)
+            with torch.no_grad():
+                sums["continuity"] += float(res["continuity"].abs().sum())
+                for axis in "xyz":
+                    sums[f"momentum_{axis}"] += float(res[f"momentum_{axis}"].pow(2).sum())
+                sums["transport"] += float(res["transport"].abs().sum())
+                sums["energy"] += float(res["energy"].abs().sum())
+                sums["humidity"] += float(res["humidity"].abs().sum())
+            count += len(block)
+            del res
+        n = float(max(count, 1))
+        return {
+            "continuity": sums["continuity"] / n,
+            "momentum": [math.sqrt(sums[f"momentum_{axis}"] / n) for axis in "xyz"],
+            "transport": sums["transport"] / n,
+            "energy": sums["energy"] / n,
+            "humidity": sums["humidity"] / n,
+        }
+
     def check_same_vector(self, scenario: Dict, t: float = 300.0) -> float:
         """The largest gap between the numpy and the torch assembly; must be ~0."""
         pts = self.grid(6)
@@ -201,7 +236,7 @@ class RoomField:
 
 
 def equation_report(field: RoomField, scenario: Dict, t: float, resolution: int,
-                    h: float = 2e-3) -> Dict:
+                    h: float = 2e-3, chunk: int = 2048) -> Dict:
     """Each equation's residual in its physical unit, divided by the field's own transport scale."""
     pts = field.grid(resolution)
     out = field.at(pts, t, scenario)
@@ -209,14 +244,12 @@ def equation_report(field: RoomField, scenario: Dict, t: float, resolution: int,
     mean_speed = float(np.mean(speed))
     length = float(field.metadata["bounds"][1]) - float(field.metadata["bounds"][0])
 
-    res = field.residuals(pts, t, scenario)
-    with torch.no_grad():
-        continuity = float(res["continuity"].abs().mean())
-        momentum = [float(res[f"momentum_{axis}"].pow(2).mean().sqrt()) for axis in "xyz"]
-        transport = float(res["transport"].abs().mean()) * float(field.metadata.get("c_ref", 1000.0))
-        energy = float(res["energy"].abs().mean()) * float(field.metadata.get("t_ref_scale", 5.0))
-        humidity = float(res["humidity"].abs().mean()) * float(
-            field.metadata.get("humidity_ref_kg_per_kg", 0.007))
+    res = field.residual_means(pts, t, scenario, chunk=chunk)
+    continuity = res["continuity"]
+    momentum = res["momentum"]
+    transport = res["transport"] * float(field.metadata.get("c_ref", 1000.0))
+    energy = res["energy"] * float(field.metadata.get("t_ref_scale", 5.0))
+    humidity = res["humidity"] * float(field.metadata.get("humidity_ref_kg_per_kg", 0.007))
     divergence = float(np.mean(np.abs(divergence_fd(lambda p: field.at(p, t, scenario)[:, 0:3],
                                                     pts, h))))
 
@@ -407,6 +440,12 @@ def main() -> int:
     parser.add_argument("--nu", type=float, default=0.01, help="kinematic viscosity from the config (0.01)")
     parser.add_argument("--diffusivity", type=float, default=0.005,
                         help="CO2 diffusivity from the config (0.005)")
+    parser.add_argument(
+        "--chunk",
+        type=int,
+        default=2048,
+        help="points per residual block; bounds the second-order graph's peak memory (2048)",
+    )
     parser.add_argument("--json", type=str, default=None, help="also write the numbers to this path")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"])
     args = parser.parse_args()
@@ -439,7 +478,7 @@ def main() -> int:
                               float(args.people) if field.takes_people else None)
 
     results: List[Dict] = []
-    eq = equation_report(field, scenario, args.time, args.resolution)
+    eq = equation_report(field, scenario, args.time, args.resolution, chunk=args.chunk)
     gate("A1 continuity", eq["continuity"] <= 0.10 * eq["continuity_scale"],
          f"mean|div u| {eq['continuity']:.2e} 1/s = {eq['continuity'] / eq['continuity_scale']:.2f} x U/L"
          f" (finite-difference check {eq['divergence_fd']:.2e})", results)
