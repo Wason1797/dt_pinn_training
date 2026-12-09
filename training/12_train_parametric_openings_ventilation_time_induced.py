@@ -944,7 +944,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             door_velocity,
             people,
         )
-        return coords, t, features, normals, envelope_np
+        # The scale the envelope balance is judged against: the air the openings admit. The tie pins
+        # the doors to the same volumetric flow, so the openings carry twice the window flow. Each wall
+        # point carries its own scenario, so this is averaged over the same points net_flow averages.
+        opening_flow = float((2.0 * (window_velocity * window_area_m2).sum(dim=1)).mean())
+        return coords, t, features, normals, envelope_np, max(opening_flow, 1e-6)
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
@@ -1438,8 +1442,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             current_step["iteration"] = i
             optimizer.zero_grad()
 
-            wall_coords, wall_t, inp_walls, wall_normals, wall_on_envelope = sample_walls(
-                pts_walls, i
+            wall_coords, wall_t, inp_walls, wall_normals, wall_on_envelope, opening_flow = (
+                sample_walls(pts_walls, i)
             )
             (
                 window_features,
@@ -1545,8 +1549,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     continue
                 net_flow = net_flow + wall_normal_speed[selected].mean() * area
                 envelope_area += area
+            # Normalised by the air the openings admit - the scale the audit's V6 uses (|net| <= 0.10
+            # x opening flow). Dividing by the envelope area put a 15 m3/s leak at 1.1e-3 beside loss
+            # terms of order 1, so the penalty could not bind: the net flux drifted from -11 to -15 m3/s
+            # while every other term improved.
             loss_face_flux = (
-                (net_flow / envelope_area) ** 2
+                (net_flow / opening_flow) ** 2
                 if envelope_area > 0.0
                 else torch.zeros((), device=device)
             )
