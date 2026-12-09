@@ -31,8 +31,10 @@ not a literal index, is what the inference client trusts (training/openings_inpu
 
 This file is the ventilated variant of 10_train_parametric_openings_occupancy.py: the same 40-input
 layout and the same people sources, plus the room-scale heat exchange (Q/V)(T_in - T), the window
-inlet temperature condition, and the sealed-room draw. A door at zero speed means the room is sealed,
-and a sealed case closes every window too. All differences are in config_openings_ventilation.yaml.
+inlet temperature condition, and the sealed-room draw. The room is incompressible, so the door outlet
+is not drawn: it is derived from the window inflow (`tie_openings`), which makes the flux balance an
+identity instead of a residual. A sealed case has no inflow and therefore no outlet. All differences
+are in config_openings_time_induced.yaml.
 
     stage 1  trains from scratch for ``schedule.base_fraction`` of ``max_iters`` (default: half).
     stage 2  resumes that checkpoint and spends the rest of the budget fine-tuning.
@@ -351,6 +353,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     t_max = float(cfg.physics.t_max)
     v_min = float(cfg.physics.v_min)
     v_max = float(cfg.physics.v_max)
+    # How much of the window inflow survives the trip to the doors: the outlet's effective through-flow
+    # area is this fraction of its geometric one, so the same volume leaves proportionally faster.
+    door_discharge = float(cfg.physics.get("door_discharge", 1.0))
+    if not 0.0 < door_discharge <= 1.0:
+        raise ValueError(
+            f"physics.door_discharge must be in (0, 1], got {door_discharge}: it is a loss, not a gain"
+        )
     probe_co2_min, probe_co2_max = (float(v) for v in cfg.physics.probe_co2_ppm)
     # Measured distributions (Phase 6B). Absent means the old uniform draw over [min, max].
     probe_co2_quantiles = [float(v) for v in (cfg.physics.get("probe_co2_quantiles") or [])]
@@ -485,6 +494,35 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         torch.tensor(body.compute_cell_sizes().cell_data["Area"], dtype=torch.float32)
         for body in door_bodies
     ]
+    window_area_m2 = torch.tensor(
+        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
+    ).view(1, -1)
+    door_area_total_m2 = float(sum(float(areas.sum()) for areas in door_areas))
+    if door_area_total_m2 <= 0.0:
+        raise ValueError("the door bodies carry no area; the outlet flux cannot be derived")
+
+    def tie_openings(window_velocity: torch.Tensor, sealed: torch.Tensor):
+        """Window speeds and the outlet speed that carries exactly the inflow they admit.
+
+        A room is incompressible, so what the windows admit has to leave through the doors. The two are
+        proportional, never equal: the windows admit ``Q`` and the doors discharge ``Q`` at a speed set
+        by their *effective* area, ``door_discharge`` x the geometric one, because the air loses
+        momentum crossing the room and a door passes less flux than its area suggests. So the outlet
+        runs ``1 / door_discharge`` faster than a loss-free door would need - the loss shows up as speed,
+        not as air left over for the walls to absorb, which is what the audit's V6 measures.
+
+        Sampling the two independently was the defect: a case could ask for more outlet than its
+        windows admitted, which makes continuity unsatisfiable. With the tie, a sealed or all-shut case
+        derives a zero outlet without a special case, and the windows are scaled down when the derived
+        door speed would leave [v_min, v_max], which makes the sampled ventilation door-limited - what
+        the geometry says it is.
+        """
+        total_flow = (window_velocity * window_area_m2).sum(dim=1, keepdim=True)  # m3/s
+        speed = total_flow / (door_discharge * door_area_total_m2)
+        excess = (speed / max(v_max, 1e-9)).clamp(min=1.0)
+        scale = 1.0 / excess
+        door_velocity = (speed * scale * (1.0 - sealed)).expand(-1, num_doors)
+        return window_velocity * scale, door_velocity
 
     # Identify any internal obstacle bodies (columns + furniture), then build the surface a no-slip
     # condition belongs on: the interior air volume's own boundary plus those obstacles, with the
@@ -558,6 +596,32 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             if share > 0
         )
     )
+    # Which wall cells bound the room and which belong to an internal obstacle. The surface carries
+    # both, and an obstacle's +y face is filed under y-min by the rule above: it shares the normal
+    # direction but it is not the envelope, so letting the two share a face mean lets penetration of
+    # the shell cancel against an obstacle. The obstacles are solid bodies inside the room, so a cell
+    # whose centre lies inside one of their boxes is that obstacle's face; everything else bounds the
+    # room. No hardcoded plane, and it follows the geometry if the furniture moves.
+    wall_is_envelope = np.ones(len(wall_cell_centres), dtype=bool)
+    for body in obstacle_bodies:
+        low = np.array([body.bounds[0], body.bounds[2], body.bounds[4]], dtype=np.float64) - 0.02
+        high = np.array([body.bounds[1], body.bounds[3], body.bounds[5]], dtype=np.float64) + 0.02
+        wall_is_envelope &= ~np.all(
+            (wall_cell_centres >= low) & (wall_cell_centres <= high), axis=1
+        )
+    wall_face_envelope_area = np.zeros(len(wall_face_names), dtype=np.float64)
+    for label in range(len(wall_face_names)):
+        cells = (wall_face_of_cell == label) & wall_is_envelope
+        wall_face_envelope_area[label] = float(wall_cell_areas[cells].sum())
+    log.info(
+        "Envelope (own area of each face's area, obstacles excluded): "
+        + ", ".join(
+            f"{name} {wall_face_envelope_area[label]:.1f} of {wall_face_areas[label]:.1f} m2"
+            for label, name in enumerate(wall_face_names)
+            if wall_face_areas[label] > 0
+        )
+        + f"; {int((~wall_is_envelope).sum())} of {len(wall_cell_centres)} wall cells are obstacle faces"
+    )
 
     layout = build_input_layout(num_windows, num_doors, with_occupants=True)
 
@@ -595,11 +659,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         histogram.record(people, flags)
         velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
         return velocity * (1.0 - flags)
-
-    def sample_door_velocities(n_points: int, sealed: torch.Tensor):
-        """Outlet speeds for the two doors; a sealed room holds both at zero."""
-        velocity = v_min + torch.rand(n_points, num_doors, device=device) * (v_max - v_min)
-        return velocity * (1.0 - sealed)
 
     def draw_probe(n_rows: int, values, low: float, high: float, spread: float):
         """Probe readings, following the measured distribution when one is configured.
@@ -730,9 +789,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     source_normaliser = float(
         gaussian_source_shape(source_grid, center, source_sigma_m).mean()
     )
-    window_area_m2 = torch.tensor(
-        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
-    ).view(1, -1)
+
     def ventilation_of(
         window_velocity: torch.Tensor,
         probe_ratio: torch.Tensor,
@@ -758,7 +815,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """The probes report RH; the balance is linear in W, so convert with their own temperature."""
         return relative_humidity_to_ratio_torch(probe_humidity, probe_temperature, pressure_pa)
 
-    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None}
+    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None, "envelope": None}
 
     def draw_wall_cells(n_points: int) -> torch.Tensor:
         """Cell indices with a per-face quota, so no face is starved by area alone."""
@@ -787,6 +844,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         The drawn points are reused for `points.walls_refresh_every` iterations so the term stops
         being a fresh random estimate every step; the times are still redrawn, so coverage of the
         horizon does not collapse.
+
+        Each point also carries whether its cell bounds the room, so the face-flux term can hold the
+        envelope alone to zero: an obstacle's face shares a normal direction with a wall but no air
+        enters the room through it, and the two must not cancel.
         """
         key = iteration // walls_refresh_every
         stale = (
@@ -796,14 +857,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         if stale:
             cells = draw_wall_cells(n_points)
+            cell_index = cells.detach().cpu().numpy()
             wall_batch["points"] = np.asarray(
                 sample_random_points_on_cells(mesh_walls, cells).detach().cpu().numpy(),
                 dtype=np.float32,
             )
-            wall_batch["normals"] = wall_cell_normals[cells.detach().cpu().numpy()]
+            wall_batch["normals"] = wall_cell_normals[cell_index]
+            wall_batch["envelope"] = wall_is_envelope[cell_index]
             wall_batch["key"] = key
         points = wall_batch["points"]
         normals_np = wall_batch["normals"]
+        envelope_np = wall_batch["envelope"]
         if wall_opening_footprints:
             # Oversample and reject the points inside an opening, so the drawn batch is always the
             # requested size and the openings never receive a no-slip condition.
@@ -821,34 +885,48 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     )
                     keep &= ~inside
                 if keep.sum() >= n_points:
-                    points, normals_np = points[keep][:n_points], normals_np[keep][:n_points]
+                    points, normals_np, envelope_np = (
+                        points[keep][:n_points],
+                        normals_np[keep][:n_points],
+                        envelope_np[keep][:n_points],
+                    )
                     wall_batch["points"], wall_batch["normals"] = points, normals_np
+                    wall_batch["envelope"] = envelope_np
                     break
                 extra = draw_wall_cells(int(n_points) + 32)
+                extra_index = extra.detach().cpu().numpy()
                 more = np.asarray(
                     sample_random_points_on_cells(mesh_walls, extra).detach().cpu().numpy(),
                     dtype=np.float32,
                 )
                 points = np.concatenate([points, more], axis=0)
-                normals_np = np.concatenate([normals_np, wall_cell_normals[extra.cpu().numpy()]])
+                normals_np = np.concatenate([normals_np, wall_cell_normals[extra_index]])
+                envelope_np = np.concatenate(
+                    [envelope_np, wall_is_envelope[extra_index]]
+                )
                 wall_batch["points"], wall_batch["normals"] = points, normals_np
+                wall_batch["envelope"] = envelope_np
             points = wall_batch["points"][:n_points]
             normals_np = wall_batch["normals"][:n_points]
+            envelope_np = wall_batch["envelope"][:n_points]
         coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
         normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
         t, _ = sample_times(n_points)
         t.requires_grad_(True)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t,
             sample_probe_values(n_points),
-            sample_window_velocities(n_points, people, sealed),
-            sample_door_velocities(n_points, sealed),
+            window_velocity,
+            door_velocity,
             people,
         )
-        return coords, t, features, normals
+        return coords, t, features, normals, envelope_np
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
@@ -896,6 +974,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         window_v = torch.cat(velocity_batches, dim=0)
         people = torch.cat(people_batches, dim=0)
         sealed = torch.cat(sealed_batches, dim=0)
+        # One tie for the whole batch, before anything reads the velocities: the window boundary, the
+        # door outlet and the features must all see the same, mass-balanced pair.
+        window_v, door_v = tie_openings(window_v, sealed)
         # Each point's own window column: the through-flow it is subject to.
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
@@ -910,7 +991,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             t,
             probes,
             window_v,
-            sample_door_velocities(pts.shape[0], sealed),
+            door_v,
             people,
         )
         # An open window starts at the 1 mm/s floor and reaches its measured speed within the ramp,
@@ -932,13 +1013,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             t, _ = sample_times(n_points_per_door)
             people_batch = sample_people(n_points_per_door)
             sealed = draw_sealed(people_batch)
-            door_velocity = sample_door_velocities(n_points_per_door, sealed)
+            # The outlet is a property of the case, not of the door: sample the windows for these same
+            # points and take the door half of the tie.
+            window_velocity, door_velocity = tie_openings(
+                sample_window_velocities(n_points_per_door, people_batch, sealed), sealed
+            )
             feature_batches.append(
                 assemble_features(
                     pts,
                     t,
                     sample_probe_values(n_points_per_door),
-                    sample_window_velocities(n_points_per_door, people_batch, sealed),
+                    window_velocity,
                     door_velocity,
                     people_batch,
                 )
@@ -1009,13 +1094,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         probes = sample_probe_values(n_points)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
-        window_velocity = sample_window_velocities(n_points, people, sealed)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t,
             probes,
             window_velocity,
-            sample_door_velocities(n_points, sealed),
+            door_velocity,
             people,
         )
         ventilation, outdoor_ratio, inlet_temperature, inlet_co2 = ventilation_of(
@@ -1056,12 +1143,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         people = sample_people(n_points)
         sealed = draw_sealed(people)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t_zero,
             probes,
-            sample_window_velocities(n_points, people, sealed),
-            sample_door_velocities(n_points, sealed),
+            window_velocity,
+            door_velocity,
             people,
         )
         return features, co2_target, temperature_target, ratio_target
@@ -1145,6 +1235,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "t_max": t_max,
             "v_min": v_min,
             "v_max": v_max,
+            # How the outlet relates to the inflow: Q_door = door_discharge * A_door * v_door, with the
+            # window flux equal to Q_door. Recorded so the audit and the twin can reproduce the pair.
+            "door_discharge": door_discharge,
             "num_windows": num_windows,
             "num_doors": num_doors,
             "dropped_window_bodies": 2,
@@ -1322,7 +1415,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             current_step["iteration"] = i
             optimizer.zero_grad()
 
-            wall_coords, wall_t, inp_walls, wall_normals = sample_walls(pts_walls, i)
+            wall_coords, wall_t, inp_walls, wall_normals, wall_on_envelope = sample_walls(
+                pts_walls, i
+            )
             (
                 window_features,
                 window_pts,
@@ -1368,8 +1463,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             bulk_probes = sample_probe_values(1)
             bulk_people = sample_people(1)
             bulk_sealed = draw_sealed(bulk_people)
-            bulk_window = sample_window_velocities(1, bulk_people, bulk_sealed)
-            bulk_door = sample_door_velocities(1, bulk_sealed)
+            bulk_window, bulk_door = tie_openings(
+                sample_window_velocities(1, bulk_people, bulk_sealed), bulk_sealed
+            )
             n_bulk = bulk_pts.shape[0]
             out_bulk = forward(
                 assemble_features(
@@ -1403,25 +1499,32 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             loss_walls_tangential = torch.mean(torch.sum(wall_residuals["tangential"] ** 2, dim=1))
             loss_walls = loss_walls_normal + loss_walls_tangential
 
-            # 2b. Mass balance on the envelope, as a face average rather than point by point. The
-            #     pointwise term fights a boundary layer a half-metre cell cannot hold; the face mean
-            #     is the part a smooth field can close, and it is the quantity that creates air: the
-            #     audit measures +2.05 m3/s through the walls on the 2026-12-05 checkpoint. Every face
-            #     is a sealed wall once the opening footprints are removed, so every face's mean is
-            #     held at zero. Same unit, (m/s)^2, as the pointwise term, so the two stand beside
-            #     each other instead of one replacing the other.
+            # 2b. Mass balance on the envelope, as an area-weighted face average rather than point by
+            #     point. The pointwise term fights a boundary layer a half-metre cell cannot hold; the
+            #     face average is the part a smooth field can close, and it is the quantity that
+            #     creates air: the audit measures +2.05 m3/s through the walls on the 2026-12-05
+            #     checkpoint. Every envelope face is a sealed wall once the opening footprints are
+            #     removed, so the net flow across all six of them is held at zero, weighted by each
+            #     face's own area. Obstacle surfaces are excluded: they share a normal direction with
+            #     a wall but air cannot enter the room through them, and averaging the two together
+            #     let wall penetration cancel against an obstacle's face.
             wall_normal_speed = torch.sum(out_walls[:, 0:3] * wall_normals, dim=1)
             dominant = torch.argmax(wall_normals.abs(), dim=1)
             sign = torch.sign(wall_normals.gather(1, dominant.view(-1, 1)).squeeze(1))
             face_of_point = 2 * dominant + (sign < 0).long()
-            face_means = [
-                wall_normal_speed[face_of_point == face].mean()
-                for face in range(6)
-                if bool((face_of_point == face).any())
-            ]
+            on_envelope = torch.from_numpy(wall_on_envelope).to(device)
+            net_flow = torch.zeros((), device=device)
+            envelope_area = 0.0
+            for face in range(6):
+                area = float(wall_face_envelope_area[face])
+                selected = (face_of_point == face) & on_envelope
+                if area <= 0.0 or not bool(selected.any()):
+                    continue
+                net_flow = net_flow + wall_normal_speed[selected].mean() * area
+                envelope_area += area
             loss_face_flux = (
-                torch.mean(torch.stack(face_means) ** 2)
-                if face_means
+                (net_flow / envelope_area) ** 2
+                if envelope_area > 0.0
                 else torch.zeros((), device=device)
             )
 
@@ -1806,15 +1909,66 @@ def room_mean_lattice(bounds: tuple, cells: int = 4) -> torch.Tensor:
     return torch.tensor(grid, dtype=torch.float32)
 
 
-def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
-    """Audit the checkpoint that was just written, in a subprocess.
+def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str, Any]:
+    """Compare the checkpoint with the measured room, in the same never-raising subprocess way.
 
-    Never raises: a failed evaluation must not end a multi-hour training run. The script it calls is the
-    same one that judges the finished run, so what the log prints here is exactly what the run will be
-    graded on.
+    The audit says whether the field solves the equations; this says whether it moves the way the room
+    moved. Both run from the same scripts the finished run is graded with, so a run cannot look healthy
+    in the log and fail the gate afterwards.
+    """
+    summary: Dict[str, Any] = {}
+    measurements = settings.get("measurements")
+    if not measurements:
+        return summary
+    summary_path = os.path.join(os.path.dirname(path), f"measurements_i{iteration:06d}.json")
+    command = [
+        sys.executable,
+        os.path.join(REPO_ROOT, "scripts", "compare_to_measurements.py"),
+        path,
+        "--slices",
+        str(int(settings.get("slices", 40))),
+        "--json",
+        summary_path,
+    ]
+    csv_path = os.path.join(REPO_ROOT, str(measurements))
+    if os.path.exists(csv_path):
+        command += ["--csv", csv_path]
+    try:
+        subprocess.run(
+            command,
+            cwd=REPO_ROOT,
+            check=False,
+            capture_output=True,
+            timeout=int(settings.get("timeout_s", 900)),
+        )
+        with open(summary_path, encoding="utf-8") as handle:
+            report = json.load(handle)
+    except Exception as error:  # a missing CSV or a failed comparison must not stop training
+        print(f"[eval {iteration}] measurement comparison failed: {error}")
+        return summary
+    print(
+        f"[eval {iteration}] measured: k_measured={float(report['k_measured_median']):.2e} 1/s "
+        f"k_model={float(report['k_model_median']):.2e} 1/s ratio {float(report['ratio']):.2f} "
+        f"co2_mae {float(report['co2_mae_ppm']):.0f} ppm over {int(report['slices'])} slices"
+    )
+    return {
+        "k_measured": f"{float(report['k_measured_median']):.3e}",
+        "k_model": f"{float(report['k_model_median']):.3e}",
+        "tau_ratio": f"{float(report['ratio']):.3f}",
+        "co2_mae_ppm": f"{float(report['co2_mae_ppm']):.1f}",
+        "measurements_pass": "yes" if report.get("passed") else "no",
+    }
+
+
+def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
+    """Audit the checkpoint that was just written, and compare it with the room, in subprocesses.
+
+    Never raises: a failed evaluation must not end a multi-hour training run. The scripts it calls are
+    the ones that judge the finished run, so what the log prints here is what the run will be graded on.
     """
     settings = cfg.get("evaluation", {}) or {}
     timeout_s = int(settings.get("timeout_s", 900))
+    measured = measure_against_room(path, iteration, settings)
     rows = []
     for people in settings.get("people", [0]):
         report_path = os.path.join(
@@ -1826,6 +1980,9 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
             path,
             "--people",
             str(int(people)),
+            # A room is incompressible: scoring a checkpoint on outflow with no inflow measures the
+            # scenario, not the model. --balanced derives the window speed from the door's.
+            "--balanced",
             "--json",
             report_path,
         ]
@@ -1852,6 +2009,7 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
                 "V7": detail.get("V7", ""),
                 "S3": detail.get("S3", ""),
                 "S4": detail.get("S4", ""),
+                **measured,
             }
         )
         print(

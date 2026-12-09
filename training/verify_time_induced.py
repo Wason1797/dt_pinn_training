@@ -75,6 +75,80 @@ def check_quantile_draw():
     )
 
 
+def check_openings_tie():
+    """The trainer derives the door outlet from the window inflow; assert the identity it relies on.
+
+    Re-implemented rather than imported: the trainer's copy is a closure over the parsed geometry, and
+    the point of the guard is that the two agree about what "tied" means. Air is incompressible, so what
+    the six windows admit has to leave through the two doors. The two speeds are proportional with a
+    loss, not equal: the door's effective through-flow area is `discharge` x its geometric one, because
+    air loses momentum crossing the room, so the same flux leaves faster. Otherwise continuity is
+    unsatisfiable and the wall datum invents the difference (the audit's V6).
+    """
+    torch.manual_seed(0)
+    num_windows, num_doors = 6, 2
+    window_area = torch.tensor([5.04] * num_windows).view(1, -1)
+    door_area = 2 * 9.39
+    v_max = 5.0
+    discharge = 0.8
+
+    def tie(window_velocity, sealed):
+        total_flow = (window_velocity * window_area).sum(dim=1, keepdim=True)
+        speed = total_flow / (discharge * door_area)
+        excess = (speed / max(v_max, 1e-9)).clamp(min=1.0)
+        scale = 1.0 / excess
+        door_velocity = (speed * scale * (1.0 - sealed)).expand(-1, num_doors)
+        return window_velocity * scale, door_velocity
+
+    sealed = (torch.rand(256, 1) < 0.3).to(torch.float32)
+    window = torch.rand(256, num_windows) * v_max * (1.0 - sealed)
+    tied_window, door = tie(window, sealed)
+    inflow = (tied_window * window_area).sum(dim=1)
+    outflow = door[:, 0] * discharge * door_area
+    # Relative, because the identity is exact in real arithmetic and float32 leaves ~1e-6 of the flow:
+    # an absolute threshold either fails on rounding or is too loose to prove anything.
+    gap = float((inflow - outflow).abs().max()) / max(float(inflow.abs().max()), 1e-9)
+    check("the tie conserves air through the effective area", gap < 1e-5,
+          f"max |Qin - Qout| is {gap:.2e} of the inflow")
+    check(
+        "the tie keeps both sides inside [0, v_max]",
+        bool((door >= 0).all() and (door <= v_max * (1.0 + 1e-5)).all() and (tied_window >= 0).all()),
+        f"outlet max {float(door.max()):.2f} m/s, window max {float(tied_window.max()):.2f} m/s",
+    )
+    # Proportional with a loss: the outlet carries the inflow, but at 1/discharge the speed a loss-free
+    # door would need for the same flux. Equal speeds would mean the momentum loss was not modelled.
+    open_case = sealed.squeeze(1) < 0.5
+    loss_free = (tied_window * window_area).sum(dim=1) / door_area
+    ratio = (door[:, 0] / loss_free.clamp(min=1e-9))[open_case]
+    check(
+        "the outlet runs faster than a loss-free door by 1/discharge",
+        bool(ratio.numel() == 0) or float((ratio - 1.0 / discharge).abs().max()) < 1e-5,
+        f"speed ratio {float(ratio.mean()):.3f} against 1/{discharge} = {1.0 / discharge:.3f}",
+    )
+    shut = sealed.squeeze(1) > 0.5
+    check(
+        "a sealed case has no outlet",
+        float(door[shut].abs().max()) == 0.0 if bool(shut.any()) else True,
+        f"{int(shut.sum())} sealed cases",
+    )
+    _, no_door = tie(torch.zeros(8, num_windows), torch.zeros(8, 1))
+    check(
+        "all windows shut means no outlet, sealed flag or not",
+        float(no_door.abs().max()) == 0.0,
+        "a room cannot discharge air it never admitted",
+    )
+    # Door-limited ventilation is the consequence the trainer wants: the windows are scaled down, so
+    # the sampled air change never asks the doors for a speed outside their range.
+    strong = torch.full((1, num_windows), v_max)
+    tied_strong, strong_door = tie(strong, torch.zeros(1, 1))
+    check(
+        "the windows are scaled down when the doors would be too fast",
+        float(tied_strong.max()) < v_max and float(strong_door.max()) <= v_max + 1e-6,
+        f"windows {float(strong.max()):.2f} -> {float(tied_strong.max()):.2f} m/s, "
+        f"outlet {float(strong_door.max()):.2f} m/s",
+    )
+
+
 def main():
     torch.manual_seed(0)
     model = TimeInducedMLP(
@@ -134,6 +208,7 @@ def main():
 
     check_causal_band()
     check_quantile_draw()
+    check_openings_tie()
 
     total = sum(p.numel() for p in model.parameters())
     backbone = sum(p.numel() for p in model.linears.parameters())
