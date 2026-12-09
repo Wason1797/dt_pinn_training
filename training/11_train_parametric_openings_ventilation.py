@@ -351,6 +351,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # inside the glass and reports the room). The exchange is multiplied by the window flow, so a sealed
     # room exchanges nothing at all.
     ambient_co2 = float(cfg.physics.get("ambient_co2_ppm", 420.0))
+    # The door boundary pins a speed over the geometric area, so the outlet carries the window inflow
+    # only at 1.0; anything below asks the doors for more air than the windows admit.
+    door_discharge = float(cfg.physics.get("door_discharge", 1.0))
+    if not 0.0 < door_discharge <= 1.0:
+        raise ValueError(
+            f"physics.door_discharge must be in (0, 1], got {door_discharge}: it is a loss, not a gain"
+        )
     probe_co2_min, probe_co2_max = (float(v) for v in cfg.physics.probe_co2_ppm)
     probe_temperature_min, probe_temperature_max = (
         float(value) for value in cfg.physics.probe_temperature_c
@@ -478,6 +485,33 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         torch.tensor(body.compute_cell_sizes().cell_data["Area"], dtype=torch.float32)
         for body in door_bodies
     ]
+    window_area_m2 = torch.tensor(
+        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
+    ).view(1, -1)
+    door_area_total_m2 = float(sum(float(areas.sum()) for areas in door_areas))
+    if door_area_total_m2 <= 0.0:
+        raise ValueError("the door bodies carry no area; the outlet flux cannot be derived")
+
+    def tie_openings(window_velocity: torch.Tensor, sealed: torch.Tensor):
+        """Window speeds and the outlet speed that carries exactly the inflow they admit.
+
+        A room is incompressible, so what the windows admit has to leave through the doors. The door
+        boundary pins a speed over the geometric area the mesh gives it, so the flux asked of the model
+        is ``v_door * A_door`` and ``door_discharge`` has to stay 1.0: below it the doors discharge more
+        air than the windows admit and the walls supply the difference - the leak V6 measures. Momentum
+        lost crossing the room belongs in the pressure field, not the mass balance.
+
+        Sampling the two independently was the defect: a case could ask for more outlet than its windows
+        admitted, which makes continuity unsatisfiable. A sealed or all-shut case derives a zero outlet
+        with no special case, and the windows are scaled down when the derived door speed would leave
+        [v_min, v_max], which makes the sampled ventilation door-limited.
+        """
+        total_flow = (window_velocity * window_area_m2).sum(dim=1, keepdim=True)  # m3/s
+        speed = total_flow / (door_discharge * door_area_total_m2)
+        excess = (speed / max(v_max, 1e-9)).clamp(min=1.0)
+        scale = 1.0 / excess
+        door_velocity = (speed * scale * (1.0 - sealed)).expand(-1, num_doors)
+        return window_velocity * scale, door_velocity
 
     # Identify any internal obstacle bodies (columns + furniture), then build the surface a no-slip
     # condition belongs on: the interior air volume's own boundary plus those obstacles, with the
@@ -615,11 +649,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
         return velocity * (1.0 - flags)
 
-    def sample_door_velocities(n_points: int, sealed: torch.Tensor):
-        """Outlet speeds for the two doors; a sealed room holds both at zero."""
-        velocity = v_min + torch.rand(n_points, num_doors, device=device) * (v_max - v_min)
-        return velocity * (1.0 - sealed)
-
     def sample_probe_values(n_points: int):
         """Nine CO2, nine temperature and nine humidity readings per case, in probe order.
 
@@ -705,9 +734,6 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     source_normaliser = float(
         gaussian_source_shape(source_grid, center, source_sigma_m).mean()
     )
-    window_area_m2 = torch.tensor(
-        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
-    ).view(1, -1)
     def ventilation_of(
         window_velocity: torch.Tensor,
         probe_ratio: torch.Tensor,
@@ -822,12 +848,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t,
             sample_probe_values(n_points),
-            sample_window_velocities(n_points, people, sealed),
-            sample_door_velocities(n_points, sealed),
+            window_velocity,
+            door_velocity,
             people,
         )
         return coords, t, features, normals, envelope_np
@@ -879,6 +908,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         window_v = torch.cat(velocity_batches, dim=0)
         people = torch.cat(people_batches, dim=0)
         sealed = torch.cat(sealed_batches, dim=0)
+        # One tie for the batch, before anything reads the velocities: the window boundary, the door
+        # outlet and the features must all see the same mass-balanced pair.
+        window_v, door_v = tie_openings(window_v, sealed)
         # Each point's own window column: the through-flow it is subject to.
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
@@ -893,7 +925,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             t,
             probes,
             window_v,
-            sample_door_velocities(pts.shape[0], sealed),
+            door_v,
             people,
         )
         # An open window starts at the 1 mm/s floor and reaches its measured speed within the ramp,
@@ -915,13 +947,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             t = torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32) * t_max
             people_batch = sample_people(n_points_per_door)
             sealed = draw_sealed(people_batch)
-            door_velocity = sample_door_velocities(n_points_per_door, sealed)
+            # The outlet is a property of the case, not of the door: sample the windows for these same
+            # points and take the door half of the tie.
+            window_velocity, door_velocity = tie_openings(
+                sample_window_velocities(n_points_per_door, people_batch, sealed), sealed
+            )
             feature_batches.append(
                 assemble_features(
                     pts,
                     t,
                     sample_probe_values(n_points_per_door),
-                    sample_window_velocities(n_points_per_door, people_batch, sealed),
+                    window_velocity,
                     door_velocity,
                     people_batch,
                 )
@@ -957,13 +993,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         probes = sample_probe_values(n_points)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
-        window_velocity = sample_window_velocities(n_points, people, sealed)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t,
             probes,
             window_velocity,
-            sample_door_velocities(n_points, sealed),
+            door_velocity,
             people,
         )
         ventilation, outdoor_ratio, inlet_temperature = ventilation_of(
@@ -993,12 +1031,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         people = sample_people(n_points)
         sealed = draw_sealed(people)
+        window_velocity, door_velocity = tie_openings(
+            sample_window_velocities(n_points, people, sealed), sealed
+        )
         features = assemble_features(
             coords,
             t_zero,
             probes,
-            sample_window_velocities(n_points, people, sealed),
-            sample_door_velocities(n_points, sealed),
+            window_velocity,
+            door_velocity,
             people,
         )
         return features, co2_target, temperature_target, ratio_target
@@ -1113,6 +1154,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "energy_exchange": True,
             "scalar_exchange": True,
             "ambient_co2_ppm": ambient_co2,
+            "door_discharge": door_discharge,
+            # The mesh areas the trainer used, so a service without a door station can derive the outlet
+            # the way the run did instead of guessing zero.
+            "window_area_m2": [float(areas.sum()) for areas in windows_areas],
+            "door_area_m2": door_area_total_m2,
             # What the network is valid for, so the twin can warn instead of silently extrapolating.
             "input_ranges": {
                 "velocity": [v_min, v_max],
@@ -1288,8 +1334,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             bulk_probes = sample_probe_values(1)
             bulk_people = sample_people(1)
             bulk_sealed = draw_sealed(bulk_people)
-            bulk_window = sample_window_velocities(1, bulk_people, bulk_sealed)
-            bulk_door = sample_door_velocities(1, bulk_sealed)
+            bulk_window, bulk_door = tie_openings(
+                sample_window_velocities(1, bulk_people, bulk_sealed), bulk_sealed
+            )
             n_bulk = bulk_pts.shape[0]
             out_bulk = forward(
                 assemble_features(

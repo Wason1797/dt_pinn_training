@@ -90,6 +90,10 @@ physics:
   # glass and reports the room, so a sealed room reading its own PPM is not evidence of clean air
   # arriving. The exchange is multiplied by the window flow, so a sealed room exchanges nothing.
   ambient_co2_ppm: 420.0
+  # The door outlet is derived from the window inflow; see the tie_openings docstring. Must stay 1.0:
+  # the velocity boundary over the geometric door area cannot carry a discharge loss without creating
+  # the mass imbalance V6 measures.
+  door_discharge: 1.0
   # Probe ranges, taken from the room's own history rather than guessed
   # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
   #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
