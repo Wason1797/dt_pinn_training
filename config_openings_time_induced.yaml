@@ -101,6 +101,12 @@ physics:
   # V6 would fail by construction. Momentum lost crossing the room shows up in the pressure field, not
   # in the mass balance. The knob is kept for a future flux-conditioned door and must stay in (0, 1].
   door_discharge: 1.0
+  # What flows in through an open window: outside air, not the reading of the station standing 70 cm
+  # inside the glass. The window probe columns stay measured values - they are the model's t = 0 anchor -
+  # but the room-scale exchange pulls toward this constant, and it is multiplied by the window flow, so a
+  # sealed room exchanges nothing at all. A room whose windows read its own PPM is sealed; a room with an
+  # open window ventilates toward ~420 ppm whether or not its sensor noticed.
+  ambient_co2_ppm: 420.0
   # Probe ranges, taken from the room's own history rather than guessed
   # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
   #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
@@ -109,14 +115,20 @@ physics:
   # From data/sensor_data_room1_20261202T1112_20261209T1113.csv, one week, seven stations, p1 - p99.
   # The old [388, 3759] was a min-max over a much longer history whose midpoint is 2073 ppm against a
   # measured median of 536, which is why every family before this one sat at 2 k ppm.
-  probe_co2_ppm: [425.0, 1348.7]
-  probe_temperature_c: [17.0, 24.0]
-  probe_humidity_pct: [27.9, 48.8]
+  # The valid ranges are the measured p1 - max of the same week (43 236 samples), not p1 - p99: every
+  # station reading inside the week has to land inside the model's envelope, or the highest-CO2 events -
+  # the ones this family exists to reproduce - are clamped in training and warned about when served.
+  probe_co2_ppm: [425.0, 1983.0]
+  probe_temperature_c: [17.0, 25.4]
+  probe_humidity_pct: [27.9, 55.6]
   # Uniform in probability, linear in value: the draw follows the measured shape instead of its edges.
-  probe_co2_quantiles: [425.0, 442.0, 536.0, 860.0, 1348.7]
-  probe_co2_quantile_probs: [0.01, 0.10, 0.50, 0.90, 0.99]
-  probe_temperature_quantiles: [17.0, 19.0, 19.9, 21.0, 24.0]
-  probe_humidity_quantiles: [27.9, 30.6, 35.4, 41.9, 48.8]
+  # The last knot is p99.9, so 1 % of the draws land in the 1 349 - 1 745 ppm tail that the p99 knot
+  # used to stop at (the measured p99.9 is 1 745.3, max 1 983). All three tables share the prob list,
+  # so they all carry the same six knots.
+  probe_co2_quantiles: [425.0, 442.0, 536.0, 860.0, 1348.7, 1745.3]
+  probe_co2_quantile_probs: [0.01, 0.10, 0.50, 0.90, 0.99, 0.999]
+  probe_temperature_quantiles: [17.0, 19.0, 19.9, 21.0, 24.0, 24.6]
+  probe_humidity_quantiles: [27.9, 30.6, 35.4, 41.9, 48.8, 54.2]
   # A closed window is exactly zero velocity, so training samples the two cases directly: a
   # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
   closed_probability: 0.4

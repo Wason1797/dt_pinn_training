@@ -17,12 +17,11 @@ Conventions, each of which was a wrong answer first:
 
   G              (44.01 / 24.05) * 1e-6 = 1.83e-3 g m-3 ppm-1. Molar volume at 20 degC is 24.05 L/mol,
                  so 1 ppm = 1.83 mg/m3. (44.01 / 0.02405e-6 is 1.83e9, which is not a concentration.)
-  inlet          the flow-weighted CO2 of the window stations, which is exactly the `window_k_co2`
-                 column the model is fed: one number is both the inlet condition and the probe's t = 0
-                 anchor, so both sides are fitted toward the same concentration and the ratio compares
-                 rates, not offsets. `--outdoor-co2` is used only when every window is shut. A slice
-                 whose room is within 30 ppm of its inlet is skipped: with no gradient there is no
-                 decay to fit and the time constant would be noise.
+  inlet          the outdoor concentration (`--outdoor-co2`, 420 ppm), which is what the trainer's
+                 exchange term pulls toward. The window probe columns are the model's t = 0 anchor, not
+                 its inlet: that sensor stands 70 cm inside the glass and reports the room, so a sealed
+                 room reading its own PPM is not evidence of clean air arriving. A slice whose room is
+                 within 30 ppm of the outdoor level is skipped: no gradient, no decay to fit.
   tau            k = -ln(max(C_end - C_out, eps) / (C0 - C_out)) / 300 s, inverted to tau = 1/k. tau is
                  the time constant; the half-life is tau * ln 2 and is not what this compares.
   probes         nine values in checkpoint order: probe_0 = station 9, window_1..6 = stations 1..6, and
@@ -428,7 +427,6 @@ def main() -> int:
     high_errors: List[float] = []
     temperature_errors: List[float] = []
     changes: List[float] = []
-    inlet_gradients: List[float] = []
     counts: List[float] = []
     offsets: List[float] = []
     skipped_near_inlet = 0
@@ -454,34 +452,23 @@ def main() -> int:
                     state[CENTRE_STATION] = centred
         c0 = float(np.mean([start[station][1] for station in stations]))
         c_end = float(np.mean([end[station][1] for station in stations]))
-        # The air entering the room, exactly as the model is told it: the window stations' readings,
-        # flow-weighted by their own speeds. Below a 30 ppm gradient nothing is being ventilated and a
-        # time constant fitted from the wobble would be noise.
-        speeds = np.array([abs(start[k][4] or 0.0) for k in WINDOW_STATIONS], dtype=np.float64)
-        readings = np.array([start[k][1] for k in WINDOW_STATIONS], dtype=np.float64)
-        inlet = (
-            float((speeds * readings).sum() / speeds.sum())
-            if float(speeds.sum()) > 1e-6
-            else args.outdoor_co2
-        )
-        inlet_gradients.append(c0 - inlet)
+        # Below a 30 ppm gradient over the outdoor level nothing is being ventilated and a time constant
+        # fitted from the wobble would be noise.
         if c0 - args.outdoor_co2 < NO_GRADIENT_PPM:
             skipped_near_inlet += 1
             continue
-        # Two different driving concentrations, each correct for its own side and not interchangeable:
-        # the measured room decays toward the outdoor level, while the model decays toward the inlet it
-        # is handed - `window_k_co2`, which the stations read 70 cm inside the glass and which is often
-        # room air. The ratio compares the two time constants; when the model's own inlet is nearly its
-        # starting level no decay is possible for it, and `inlet_gradient` in the summary says so.
+        # One driving concentration for both sides, because the model is now trained the same way: the
+        # exchange pulls toward `physics.ambient_co2_ppm`, and the window probe columns are only the
+        # t = 0 anchor. The ratio therefore compares two time constants of the same physical process.
         k_measured = decay_rate(c0, c_end, args.outdoor_co2)
-        people = occupancy_from(volume, k_measured, inlet, c0, c_end)
+        people = occupancy_from(volume, k_measured, args.outdoor_co2, c0, c_end)
         scenario = model_state(metadata, layout, start, round(float(people)), v_min, v_max)
         predicted = predict_at_probes(
             half, metadata, layout, scaling, probe_positions, scenario, (0.0, SLICE_SECONDS), device
         )
         model_c0 = float(np.mean(predicted[0][:, 4]))
         model_end = float(np.mean(predicted[1][:, 4]))
-        k_model = decay_rate(model_c0, model_end, inlet)
+        k_model = decay_rate(model_c0, model_end, args.outdoor_co2)
         offsets.append(max(abs(start[station][0] - when) for station in stations))
         counts.append(people)
         # Every slice contributes its 300 s change, decaying or not: a room filling up is the state a
@@ -509,7 +496,7 @@ def main() -> int:
         tau_model = math.inf if k_model <= 0 else 1.0 / k_model
         ratio = tau_model / tau_measured if math.isfinite(tau_model) else math.inf
         print(
-            f"{when:9.0f} {c0:6.0f} {c_end:6.0f} {inlet:6.0f} {k_measured:9.2e} {tau_measured:9.0f} "
+            f"{when:9.0f} {c0:6.0f} {c_end:6.0f} {args.outdoor_co2:6.0f} {k_measured:9.2e} {tau_measured:9.0f} "
             f"{k_model:9.2e} {tau_model:9.0f} {ratio:6.2f} {people:4.0f} {point_error:6.1f} "
             f"{changes[-1]:+6.1f}"
         )
@@ -546,7 +533,6 @@ def main() -> int:
         "co2_mae_high_ppm": float(np.mean(high_errors)) if high_errors else 0.0,
         "t_mae_k": float(np.mean(temperature_errors)),
         "dc_mae_ppm": float(np.mean(np.abs(changes))),
-        "inlet_gradient_ppm": float(np.median(inlet_gradients)),
         "occupancy_mean": float(np.mean(counts)),
         "sample_offset_s": float(np.max(offsets)) if offsets else 0.0,
         "acceptance": list(ACCEPTANCE),
@@ -558,8 +544,7 @@ def main() -> int:
         f"(accepted {ACCEPTANCE[0]:g}-{ACCEPTANCE[1]:g}) | co2 mae {summary['co2_mae_ppm']:.1f} ppm "
         f"({summary['co2_mae_high_ppm']:.1f} above {HIGH_CO2_PPM:.0f}) | 300 s change mae "
         f"{summary['dc_mae_ppm']:.1f} ppm | t mae {summary['t_mae_k']:.2f} K | occupancy mean "
-        f"{summary['occupancy_mean']:.1f} | model inlet {summary['inlet_gradient_ppm']:.0f} ppm below "
-        f"the room | worst sample offset {summary['sample_offset_s']:.0f} s"
+        f"{summary['occupancy_mean']:.1f} | worst sample offset {summary['sample_offset_s']:.0f} s"
     )
     print("PASS" if passed else "FAIL: the model does not decay like the room it was trained on")
     if args.json:

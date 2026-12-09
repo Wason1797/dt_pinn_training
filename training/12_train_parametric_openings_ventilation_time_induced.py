@@ -15,8 +15,12 @@ Maps, in raw physical units:
 The CO2 equation is the conservative form dc/dt + div(u c) - D lap(c) = S(x) + (Q/V)(c_in - c)
 (training/openings_physics.py, `scalar_form="conservative"` and `scalar_exchange=True`): the flux form,
 because a soft continuity residual otherwise manufactures the scalar at c div(u), plus the room-scale
-exchange with the inlet air, without which a barely moving field is static by construction. The energy
-equation carries the sensible heat of the same people and the same exchange for heat.
+exchange with the air that is actually entering, without which a barely moving field is static by
+construction. For CO2 that air is the ambient concentration (``physics.ambient_co2_ppm``), not the window
+station's own reading: the sensor stands 70 cm inside the glass and reports the room, and the term is
+multiplied by the window flow, so a sealed room exchanges nothing. The energy equation carries the
+sensible heat of the same people and the same exchange for heat, toward the flow-weighted window
+temperature.
 S is the count times 0.010 g/s of CO2, concentrated at the seated breathing plane in a Gaussian whose
 room average is the rate (training/openings_sources.py). The people also add moisture to the humidity
 balance. Continuity is its own residual, so a compressible prediction is penalised there instead of
@@ -55,6 +59,7 @@ All configuration lives in config_openings_finetune.yaml at the repo root.
 """
 
 import csv
+import gc
 import json
 import os
 import signal
@@ -358,6 +363,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     v_max = float(cfg.physics.v_max)
     # How much of the window inflow survives the trip to the doors: the outlet's effective through-flow
     # area is this fraction of its geometric one, so the same volume leaves proportionally faster.
+    # What an open window admits. Not the window station's reading: that sensor stands 70 cm inside the
+    # glass and reports the room, so a sealed room reading its own PPM is not evidence of clean air
+    # arriving. The exchange term is multiplied by the window flow, so a sealed room exchanges nothing.
+    ambient_co2 = float(cfg.physics.get("ambient_co2_ppm", 420.0))
     door_discharge = float(cfg.physics.get("door_discharge", 1.0))
     if not 0.0 < door_discharge <= 1.0:
         raise ValueError(
@@ -1244,6 +1253,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # How the outlet relates to the inflow: Q_door = door_discharge * A_door * v_door, with the
             # window flux equal to Q_door. Recorded so the audit and the twin can reproduce the pair.
             "door_discharge": door_discharge,
+            "ambient_co2_ppm": ambient_co2,
             # The mesh areas the trainer used, so a service that has no door station can derive the
             # outlet the way the run did instead of guessing zero.
             "window_area_m2": [float(areas.sum()) for areas in windows_areas],
@@ -1593,7 +1603,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 co2_source_ppm_s=co2_source,
                 temperature_source_k_s=temperature_source,
                 energy_exchange=inlet_temperature,
-                co2_exchange=inlet_co2,
+                # The flow-weighted window reading is kept in the tuple for logging and for the
+                # backport, but it is NOT the inlet: see ambient_co2 above.
+                co2_exchange=ambient_co2,
                 scalar_exchange=True,
                 scalar_form="conservative",
             )
@@ -1924,6 +1936,19 @@ def room_mean_lattice(bounds: tuple, cells: int = 4) -> torch.Tensor:
     return torch.tensor(grid, dtype=torch.float32)
 
 
+def release_device_memory() -> None:
+    """Hand the training graph's cached device blocks back before an audit runs.
+
+    The audit is a separate process that differentiates a grid twice, and Metal keeps freed blocks in its
+    cache instead of returning them: without this the audit's second-order graph has to fit beside the
+    trainer's cached ones, which is what once pushed the machine into swap. Called on both sides of the
+    evaluation, so training resumes from its checkpoint with the memory it had.
+    """
+    gc.collect()
+    if torch.backends.mps.is_available():
+        torch.mps.empty_cache()
+
+
 def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str, Any]:
     """Compare the checkpoint with the measured room, in the same never-raising subprocess way.
 
@@ -1983,6 +2008,10 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
     """
     settings = cfg.get("evaluation", {}) or {}
     timeout_s = int(settings.get("timeout_s", 900))
+    # Training stops here: the loop yields at a checkpoint boundary, the device cache is released, the
+    # audit and the measured comparison run one at a time against the file that was just written, and
+    # the loop resumes. Nothing heavy is ever resident beside the training graph.
+    release_device_memory()
     measured = measure_against_room(path, iteration, settings)
     rows = []
     for people in settings.get("people", [0]):
@@ -2045,6 +2074,7 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
             if fresh:
                 writer.writeheader()
             writer.writerows(rows)
+    release_device_memory()
 
 
 @hydra.main(

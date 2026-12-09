@@ -377,7 +377,9 @@ def box_model(metadata: Dict, scenario: Dict) -> Dict[str, float]:
         "source_co2": float(rates.co2_ppm_s),
         "source_temperature": float(rates.temperature_k_s),
         "source_humidity": float(rates.moisture_kg_s) / (AIR_DENSITY * volume),
-        "inlet_co2": float(np.mean(scenario["probes"]["co2"])),
+        # What an open window admits, per the trainer: the ambient concentration, not the station
+        # reading 70 cm inside the glass. The box model decays toward it, and S3 is judged against that.
+        "inlet_co2": float(metadata.get("ambient_co2_ppm", 420.0)),
         "inlet_temperature": float(np.mean(scenario["probes"]["temperature"])),
     }
 
