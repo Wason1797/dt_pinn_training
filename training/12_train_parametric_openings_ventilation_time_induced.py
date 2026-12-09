@@ -948,7 +948,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         # the doors to the same volumetric flow, so the openings carry twice the window flow. Each wall
         # point carries its own scenario, so this is averaged over the same points net_flow averages.
         opening_flow = float((2.0 * (window_velocity * window_area_m2).sum(dim=1)).mean())
-        return coords, t, features, normals, envelope_np, max(opening_flow, 1e-6)
+        # 0.05 m3/s is ~1 % of the flow these openings carry, and it is a floor only for a batch whose
+        # openings are all shut: without it a sealed sample that leaks divides by 1e-6 and pays 1e12,
+        # which is a gradient explosion rather than a constraint.
+        return coords, t, features, normals, envelope_np, max(opening_flow, 0.05)
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
