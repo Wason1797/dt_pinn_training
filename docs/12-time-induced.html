@@ -196,9 +196,13 @@ room does exactly that.</p>
 
 <h2 id="judge">How to judge a run</h2>
 <p>The loss is not the verdict. Three things are, all on the finished checkpoint:</p>
-<pre><code>.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 0  --json audit_p0.json
-.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 40 --json audit_p40.json
-.venv/bin/python scripts/compare_to_measurements.py --checkpoint &lt;ckpt&gt; --csv data/&lt;dump&gt;.csv --out report.md</code></pre>
+<pre><code>.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 0  --balanced --json audit_p0.json
+.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 40 --balanced --json audit_p40.json
+.venv/bin/python scripts/compare_to_measurements.py &lt;ckpt&gt; --csv data/&lt;dump&gt;.csv --json report.json</code></pre>
+<p><code>--balanced</code> derives the window speed from the requested door speed so the scenario satisfies
+continuity. The default pair (<code>--window 0 --door 0.5</code>) asks for 2.2 m³/s of outflow with no
+inflow, which no field can satisfy: it measures the scenario, not the model, and it is why <code>V6</code>
+used to look unfixable.</p>
 <p><code>V7 the field evolves in time</code> is the gate this family exists to move: it fails when the
 room-mean CO2 moves less than 50 ppm over 300 s, which is how every previous family failed. <code>S3</code>
 says whether the decay matches the well-mixed box, and the measured comparison says whether it matches the
@@ -214,14 +218,30 @@ the cheap solution). Attribution comes from when a gate moves in the 10 k audit 
 construction.</li>
 <li><b>The feature-gain lift is not the paper's weight modulation.</b> It controls a layer's response
 scale, not its spatial frequency. Weight modulation remains the option if a narrow network is ever tried.</li>
-<li><b>Window and door flow are sampled independently</b>, so a sampled case can demand more inflow than its
-openings admit. An incompressible room needs equal inflow and outflow, and the difference is what the wall
-datum has to absorb — which is very likely why <code>V6</code> stays large. Deriving the door speed from the
-window flow is the next modelling step and is <i>not</i> in this family.</li>
+<li><b>The door outlet is derived from the window inflow</b> (<code>tie_openings</code>): the windows admit
+<code>Q</code> and the doors discharge the same <code>Q</code> at <code>Q / A_door</code>, because the door
+boundary pins a speed over the geometric area the mesh gives it. <code>physics.door_discharge</code> exists
+for a future flux-conditioned door and must stay 1.0 — at 0.8 the doors would discharge 25 % more air than
+the windows admit and the walls would have to supply it, which is precisely the <code>V6</code> leak. A
+sealed or all-shut case derives a zero outlet with no special case, and the windows are scaled down when the
+derived door speed would leave <code>[v_min, v_max]</code>, so the sampled ventilation is door-limited.</li>
+<li><b>The envelope's face flux is held to zero over the room's own walls only.</b> The wall surface carries
+the obstacle faces too, and an obstacle's <code>+y</code> face shares a normal direction with the
+<code>y-min</code> wall: averaging them let wall penetration cancel against furniture. The term is now the
+area-weighted net flow across the six envelope faces, in <code>(m/s)²</code>.</li>
 <li><b>No door station and no occupancy column.</b> Doors stay at the sampled default; occupancy is inferred
 from the CO2 balance in the evaluation, with the same 0.010 g/s per person the model uses.</li>
-<li><b>Not servable by the twin yet.</b> <code>digital_twin/model/pinn_model.py</code> builds a
-<code>FullyConnected</code>; a family-12 checkpoint needs the loader branch before it can be deployed.</li>
+<li><b>Servable by the twin.</b> <code>digital_twin/model/pinn_model.py</code> reads
+<code>model_config.time_induced</code> and builds <code>TimeInducedMLP</code>; the caller still sends 40 named
+columns and receives seven channels, and <code>tests/test_digital_twin_time_induced.py</code> holds that
+contract. What the twin cannot do yet is <i>derive</i> a door speed when no station is mapped to a door: the
+checkpoint records both opening areas, but <code>derive_openings</code> still falls back to zero.</li>
+<li><b>The inlet column carries room air, not outside air.</b> <code>window_k_co2</code> is both the inlet
+condition and that probe's measured <code>t = 0</code> value, and the station reads 70 cm inside the glass:
+on the measured record it sits ~32 ppm below the room mean while the room is decaying 200 ppm in 300 s.
+A model trained on that column has almost nothing to decay toward, so the measured comparison's
+<code>tau_model / tau_measured</code> cannot land in band until the inlet is fed the air that is actually
+entering. This is a contract question, not a bug in the trainer.</li>
 </ul>
 
 </main>
