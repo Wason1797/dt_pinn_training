@@ -23,9 +23,18 @@
 
 arch:
   num_layers: 6
-  # 256 was enough for the 13-input model; this one also predicts CO2, temperature and humidity, which
-  # need more room. 412 is the comparison default - a 512 run exists to measure against.
-  layer_size: 412
+  # 384, measured rather than preferred. Four iterations per arm, two rounds each, sequential, machine
+  # otherwise idle; per-iteration from the in-log deltas:
+  #     384   5 s   5 s   5 s   5 s       (also the only shape that never pays a cold-run penalty)
+  #     412  32 s  13 s  12 s   9 s
+  #     416  21 s  21 s  13 s   8 s
+  #     420  20 s  26 s   8 s   8 s
+  # 416 (16-aligned) and 420 (4-aligned, not 8) are indistinguishable, so alignment is NOT the cause -
+  # an earlier version of this comment said it was, and the 416/420 pair refuted it. What costs is width
+  # at or above 412, plus a first-run penalty 384 does not show: 8-26 s against a flat 5 s is 1.6x at
+  # the wide nets' best and 6x at their worst. 384 is exactly 3 x 128, so the next candidate if the
+  # gates say the network is capacity-limited is 512 (4 x 128), not a width in between.
+  layer_size: 384
   # Family 12: the time-induced modulation. Both lifts start at zero, so step 0 is exactly the plain
   # tanh MLP; the code is the compact embedding of arXiv:2601.20361 section 3.2.
   code_dim: 64
