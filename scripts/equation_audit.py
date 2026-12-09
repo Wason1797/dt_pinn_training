@@ -443,6 +443,15 @@ def main() -> int:
                     variance_explained(np.linalg.norm(out[:, 0:3], axis=1), pts, 0))
     gate("V5 not a function of x", explained <= 0.70, f"x explains {explained:.2f} of the variance", results)
 
+    # V7 is the defect this family exists to fix: a field that does not move is an exact solution of the
+    # transport equation, so every equation gate can look acceptable while the room is frozen.
+    out_early = field.at(pts, 0.0, scenario)
+    moved = float(np.mean(np.abs(out[:, 4] - out_early[:, 4])))
+    explained_early = variance_explained(out_early[:, 4], pts, 0)
+    gate("V7 the field evolves in time", moved >= 50.0,
+         f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm; x explains {explained_early:.2f} at t=0, "
+         f"{explained:.2f} at the end", results)
+
     scalar = scalar_report(field, scenario, args.time, args.resolution)
     # The probes are the checkpoint's own initial condition, not the air coming in the window. This
     # family stores a derived range and draws the nine probes across it, so the field is checked

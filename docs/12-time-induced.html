@@ -1,0 +1,230 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The time-induced model (family 12)</title>
+<style>
+:root{
+  --ink:#16202b; --muted:#55636f; --line:#dde4eb; --bg:#fff; --panel:#f5f8fa;
+  --accent:#0f6b62; --accent-soft:#e7f3f1; --warn:#9a4b07; --warn-soft:#fdf4e9;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:0 26px;display:grid;
+  grid-template-columns:236px minmax(0,1fr);gap:40px}
+nav{position:sticky;top:0;align-self:start;padding:26px 0;font-size:13px}
+nav .brand{font-weight:700;margin-bottom:12px;font-size:13.5px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0 3px 10px;
+  border-left:2px solid transparent}
+nav a:hover{color:var(--accent);border-left-color:var(--accent)}
+main{padding:30px 0 90px;min-width:0}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:40px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:24px 0 6px}
+p{margin:9px 0}
+ul,ol{margin:9px 0;padding-left:22px}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);
+  border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:12px 14px;overflow-x:auto;font-size:12.5px;line-height:1.5}
+pre code{background:none;border:0;padding:0}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+caption{caption-side:top;text-align:left;color:var(--muted);font-size:12.5px;padding:0 0 6px}
+td.tight code{white-space:nowrap}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:13px 16px;margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;
+  font-size:16px;line-height:2.05;overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+  letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.frac{display:inline-flex;flex-direction:column;vertical-align:.12em;text-align:center;
+  margin:0 .16em;font-size:.94em}
+.frac .num{padding:0 .3em;border-bottom:1px solid var(--ink)}
+.frac .den{padding:0 .3em}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.warn{border-left:3px solid var(--warn);background:var(--warn-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.fn{border:1px solid var(--line);border-radius:8px;padding:11px 14px;margin:10px 0}
+.fn h4{margin:0;font-family:var(--mono);font-size:13px;font-weight:600;
+  color:var(--accent);word-break:break-word}
+.fn dl{display:grid;grid-template-columns:74px minmax(0,1fr);gap:2px 12px;
+  margin:7px 0 0;font-size:13.8px}
+.fn dt{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em;
+  padding-top:3px}
+.fn dd{margin:0}
+.pipe{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:14px 0;font-size:12.8px}
+.pipe span{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:4px 11px}
+.pipe b{color:var(--muted);font-weight:400}
+@media (max-width:900px){
+  .wrap{grid-template-columns:1fr;gap:0}
+  nav{position:static;border-bottom:1px solid var(--line);padding:14px 0}
+  nav a{display:inline-block;border-left:0;padding:2px 10px 2px 0}
+}
+@media print{nav{display:none}.wrap{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+  <div class="brand">Family 12</div>
+  <a href="#what">What it is</a>
+  <a href="#before">What came before</a>
+  <a href="#network">The network</a>
+  <a href="#equations">The equation change</a>
+  <a href="#interface">Interface</a>
+  <a href="#mechanisms">Mechanisms</a>
+  <a href="#initial">Initial conditions</a>
+  <a href="#judge">How to judge a run</a>
+  <a href="#limits">Limits</a>
+</nav>
+<main>
+
+<h1>The time-induced model</h1>
+<p class="sub">Family 12. The equations of family 11, a network whose hidden layers follow a learned function
+of time, and an initial condition drawn from the room's measured distribution. The caller's contract does
+not change.</p>
+
+<h2 id="what">What it is</h2>
+<p>Family 12 trains the ventilated room with time removed from the backbone and re-introduced as a
+parameter: <code>u(x,t) = f(x; theta(t))</code>, where a small embedding network turns the time column into
+a 64-number code and one affine lift per hidden layer turns that code into a per-unit scale and shift. The
+trainer is <code>training/12_train_parametric_openings_ventilation_time_induced.py</code>, the config
+<code>config_openings_time_induced.yaml</code>, the module <code>training/time_induced.py</code>.</p>
+
+<h2 id="before">What families 08–11 were doing</h2>
+<p>Measured on their checkpoints with <code>scripts/equation_audit.py</code>, not inferred from the loss.</p>
+<table>
+<thead><tr><th>Symptom</th><th>Measurement</th></tr></thead>
+<tbody>
+<tr><td>The field is frozen in time</td><td>room-mean CO2 at 0 / 75 / 150 / 225 / 300 s reads
+2067.4 → 2071.7 → 2071.8 → 2071.8 → 2071.7 ppm; the well-mixed box for the same scenario decays
+2067 → 1003 ppm. <b>+4 ppm against −1064 ppm expected</b>.</td></tr>
+<tr><td>The field is nearly uniform in x</td><td><code>V5</code> = 0.97 — x alone explains 97 % of the
+variance of the CO2 and of the speed. A field flat in x is an exact solution of the transport equation,
+which is why it and the frozen field appear together.</td></tr>
+<tr><td>The cheap solution shows in the loss</td><td><code>raw_ic</code> = 0.97–1.02 against
+<code>raw_phy</code> = 0.056: the optimiser prefers being wrong at the nine probes by ~1000 ppm to building
+the gradients the initial condition asks for.</td></tr>
+<tr><td>The bulk term worked, and that was the problem</td><td><code>S2</code> passed: interior mean
+2068 ppm against a probe mean of 2074 ppm — because the probes were drawn uniformly over
+<code>[388, 3759]</code>, whose midpoint is 2073. The measured room median is <b>536 ppm</b>. The model was
+obeying its data.</td></tr>
+<tr><td>One equation win was a denominator</td><td><code>A2</code> 97 → 21 looked like a 4.5× improvement,
+but the mean speed rose 0.043 → 0.112 m/s, so the normaliser <code>U²/L</code> grew 6.3×: the absolute
+momentum residual went <i>up</i>, 0.0115 → 0.0173 m/s².</td></tr>
+<tr><td>Air is invented at the envelope</td><td>net flow through the wall portions of the six faces
+−3.65 m³/s against 2.23 m³/s through the openings; the door sits at 0.40 m/s where 0.50 was asked.</td></tr>
+<tr><td>No people response</td><td>40 people move the room mean by −0.02 ppm where the box model says
++76 ppm.</td></tr>
+</tbody>
+</table>
+
+<h2 id="network">The network</h2>
+<pre><code>z(t)   = tanh( e(t) )                       e: 1 -> 32 -> 32 -> 64, GELU
+s_k, b_k = W_k z + b_k                      one lift per hidden layer
+h_k    = tanh(A_k h_{k-1} + c_k) * (1 + s_k) + b_k
+u      = f(x; theta(t))                     backbone: 39 -> 6 x 412 [tanh] -> 7</code></pre>
+<p>Both lifts initialise to zero, so at step 0 the module is <b>bit-identical</b> to the plain tanh MLP it
+wraps — the run starts from the family-11 function, not from a random one. The verifier asserts it:</p>
+<pre><code>PASS init equals a plain tanh MLP | max |difference| 0.000e+00
+PASS du/dt matches a central difference | relative gap 4.98e-04
+parameter count: 1,189,799 (backbone 870,151)</code></pre>
+<p>The lift is applied to feature gains rather than to the weight matrices on purpose. Every point carries
+its own time, so per-sample weights would be <code>(n, out, in)</code> floats: at 8 000 points and width 412
+that is 8 000 × 412 × 412 × 4 B ≈ 5.4 GB per layer per forward, times six layers and backward. A gain on the
+features gives the same direct control of a layer's spatial response that TINN argues an input-only shift
+cannot provide (arXiv:2601.20361, §3.1).</p>
+
+<h2 id="equations">The equation change</h2>
+<p>One term is added, and it is not a weight: dispersion gains the room-scale exchange that the other two
+scalars already carried.</p>
+<pre><code>energy    openings_physics.py:  ventilation * (T_in - T)      residual carries - exchange
+humidity  openings_physics.py:  ventilation * (W_out - W)     residual carries - exchange
+CO2       openings_physics.py:  ventilation * (c_in - c)      added by family 12, same sign convention</code></pre>
+<p>Without it a scalar moves only if the resolved velocity carries it, and in a barely moving field it is
+static by construction — which is the 2067 → 2072 ppm above. The term is behind
+<code>scalar_exchange=False</code>, so families 08–11 keep their checkpoint semantics bit for bit; family 12
+passes <code>True</code> and records <code>scalar_exchange: true</code>. The sign matches the energy and
+moisture balances: the residual subtracts the exchange, so a room above the inlet concentration decays
+toward it.</p>
+
+<h2 id="interface">Interface</h2>
+<p>Unchanged, and deliberately so. The caller passes one tensor of 40 columns and receives 7 channels.
+Column 3 is time; the module removes it before the backbone (<code>39</code> input units) and uses it only
+to build the code. <code>input_layout</code> still has 40 names, <code>model_config["in_features"]</code>
+is still 40, and <code>layout_of</code>, <code>scaling_from</code> and the twin's layout check needed no
+edit.</p>
+
+<h2 id="mechanisms">Mechanisms, and what is on</h2>
+<table>
+<thead><tr><th>Mechanism</th><th>Key</th><th>Default</th><th>What it does</th></tr></thead>
+<tbody>
+<tr><td>Time-induced modulation</td><td><code>arch.code_dim</code> 64, <code>arch.embedding_width</code> 32</td><td>on</td><td>The network's hidden features follow a learned function of time instead of receiving it.</td></tr>
+<tr><td>Binned time sampling</td><td><code>sampling.time_bins</code> 20</td><td>on</td><td>Residual averages per part of the horizon; <code>1</code> reproduces the old uniform draw.</td></tr>
+<tr><td>Causal weighting</td><td><code>loss_weights.causal</code> 1.2, <code>causal_band</code> 1.5</td><td>on</td><td>A residual later in the horizon is paid for only after the earlier part has been reduced. Clamped to [1/1.5, 1.5], so nothing is scaled by more than 1.5×.</td></tr>
+<tr><td>Horizon curriculum</td><td><code>schedule.horizon_warmup_iters</code> 8000</td><td>on</td><td>The horizon grows from one bin to <code>t_max</code> over that many iterations.</td></tr>
+<tr><td>CO2 exchange</td><td><code>scalar_exchange</code></td><td>on</td><td>Room-scale exchange for CO2, matching energy and humidity.</td></tr>
+<tr><td>In-training audit</td><td><code>evaluation.every</code> 10000</td><td>on</td><td>Audits each snapshot, prints one line, appends to <code>audit_history.csv</code>.</td></tr>
+<tr><td>L-BFGS tail</td><td>—</td><td>not implemented</td><td>The loss is not the bottleneck; the paper's LM is not reproducible at 1.2 M parameters (a Jacobian that size is not a laptop operation).</td></tr>
+</tbody>
+</table>
+
+<h2 id="initial">Initial conditions from the measured distribution</h2>
+<p>One week of the room, 43 236 rows, seven stations:</p>
+<table>
+<thead><tr><th>quantity</th><th>p1</th><th>p10</th><th>p50</th><th>p90</th><th>p99</th></tr></thead>
+<tbody>
+<tr><td>CO2 ppm</td><td>425.0</td><td>442.0</td><td>536.0</td><td>860.0</td><td>1348.7</td></tr>
+<tr><td>temperature °C</td><td>17.0</td><td>19.0</td><td>19.9</td><td>21.0</td><td>24.0</td></tr>
+<tr><td>RH %</td><td>27.9</td><td>30.6</td><td>35.4</td><td>41.9</td><td>48.8</td></tr>
+</tbody>
+</table>
+<p>The draw is uniform in probability and linear in value, so it follows that shape rather than its edges:
+a uniform draw over <code>[425, 1349]</code> would still put the room at a mean of 887 ppm against a median
+of 536. One room level is drawn and the nine probes receive small independent offsets (40 ppm for CO2), because
+independently drawing nine probes makes a uniformly elevated room essentially impossible while the measured
+room does exactly that.</p>
+
+<h2 id="judge">How to judge a run</h2>
+<p>The loss is not the verdict. Three things are, all on the finished checkpoint:</p>
+<pre><code>.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 0  --json audit_p0.json
+.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 40 --json audit_p40.json
+.venv/bin/python scripts/compare_to_measurements.py --checkpoint &lt;ckpt&gt; --csv data/&lt;dump&gt;.csv --out report.md</code></pre>
+<p><code>V7 the field evolves in time</code> is the gate this family exists to move: it fails when the
+room-mean CO2 moves less than 50 ppm over 300 s, which is how every previous family failed. <code>S3</code>
+says whether the decay matches the well-mixed box, and the measured comparison says whether it matches the
+room. A run where V7 passes and S3 still fails has motion but not the right motion.</p>
+<p>Every 10 000 iterations the trainer audits what it just saved and prints
+<code>[eval N] people=… : P/M gates | …</code>, so the trajectory of the gates is in the log and in
+<code>audit_history.csv</code>.</p>
+
+<h2 id="limits">Limits and open questions</h2>
+<ul>
+<li><b>Several things changed at once</b> (the user's decision, after incremental changes kept converging to
+the cheap solution). Attribution comes from when a gate moves in the 10 k audit history, not from
+construction.</li>
+<li><b>The feature-gain lift is not the paper's weight modulation.</b> It controls a layer's response
+scale, not its spatial frequency. Weight modulation remains the option if a narrow network is ever tried.</li>
+<li><b>Window and door flow are sampled independently</b>, so a sampled case can demand more inflow than its
+openings admit. An incompressible room needs equal inflow and outflow, and the difference is what the wall
+datum has to absorb — which is very likely why <code>V6</code> stays large. Deriving the door speed from the
+window flow is the next modelling step and is <i>not</i> in this family.</li>
+<li><b>No door station and no occupancy column.</b> Doors stay at the sampled default; occupancy is inferred
+from the CO2 balance in the evaluation, with the same 0.010 g/s per person the model uses.</li>
+<li><b>Not servable by the twin yet.</b> <code>digital_twin/model/pinn_model.py</code> builds a
+<code>FullyConnected</code>; a family-12 checkpoint needs the loader branch before it can be deployed.</li>
+</ul>
+
+</main>
+</div>
+</body>
+</html>

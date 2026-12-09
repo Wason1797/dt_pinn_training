@@ -100,24 +100,35 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
     skip_connections = bool(model_config.get("skip_connections", False))
     weight_norm = bool(model_config.get("weight_norm", False))
 
-    print(
-        f"Rebuilding FullyConnected({in_features} -> {num_layers} x {layer_size} "
-        f"[{activation}] -> {out_features}), skip_connections={skip_connections}, "
-        f"weight_norm={weight_norm}"
-    )
+    if isinstance(model_config.get("time_induced"), dict):
+        from training.time_induced import time_induced_from_config
 
-    model = FullyConnected(
-        in_features=in_features,
-        out_features=out_features,
-        num_layers=num_layers,
-        layer_size=layer_size,
-        activation_fn=activation,
-        skip_connections=skip_connections,
-        weight_norm=weight_norm,
-    ).to(device)
+        print(
+            f"Rebuilding TimeInducedMLP({in_features} -> {num_layers} x {layer_size} -> {out_features}), "
+            f"code_dim={model_config['time_induced'].get('code_dim')}"
+        )
+        model: torch.nn.Module = time_induced_from_config(model_config)
+    else:
+        print(
+            f"Rebuilding FullyConnected({in_features} -> {num_layers} x {layer_size} "
+            f"[{activation}] -> {out_features}), skip_connections={skip_connections}, "
+            f"weight_norm={weight_norm}"
+        )
+        model = FullyConnected(
+            in_features=in_features,
+            out_features=out_features,
+            num_layers=num_layers,
+            layer_size=layer_size,
+            activation_fn=activation,
+            skip_connections=skip_connections,
+            weight_norm=weight_norm,
+        )
 
+    model = model.to(device)
     model.load_state_dict(state_dict)
     model.eval()
+    # Applied after both branches: the humidity channel is predicted as W / scale and every consumer
+    # (audit, exporters) needs the physical kg/kg, not just the FullyConnected path.
     humidity_scale = metadata.get("humidity_output_scale")
     if humidity_scale is not None:
         model = _ScaledHumidity(model, float(humidity_scale))

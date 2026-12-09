@@ -241,8 +241,10 @@ def compute_mass_balance_residuals(
     t_ref: float,
     c_ref: float = 1000.0,
     co2_source_ppm_s: torch.Tensor | float = 0.0,
+    co2_exchange: torch.Tensor | float | None = None,
     temperature_source_k_s: torch.Tensor | float = 0.0,
     energy_exchange: torch.Tensor | None = None,
+    scalar_exchange: bool = False,
     scalar_form: str = "advective",
 ) -> Dict[str, torch.Tensor]:
     """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
@@ -342,8 +344,27 @@ def compute_mass_balance_residuals(
     # 5. CO2 dispersion. `co2_source_ppm_s` is what the people exhale at each point, in ppm/s; it is
     #    zero by default, which reproduces the sourceless equation exactly. `c * correction` turns the
     #    advective form into the conservative one when the caller asks for it.
+    #
+    #    `scalar_exchange` adds the room-scale exchange with the inlet air, `(Q/V)(c_in - c)`: the same
+    #    term the energy balance carries for heat (`energy_exchange`) and the moisture balance carries
+    #    for vapour. Without it a scalar can only move if the resolved velocity carries it, so in a
+    #    barely moving field it is static by construction - which is what CO2 did, 2067 -> 2072 ppm
+    #    over 300 s while the box model decays to 1003 ppm. Default off so that every checkpoint
+    #    trained before this existed keeps its semantics bit for bit.
+    exchange_co2 = (
+        ventilation * (co2_exchange - c)
+        if (scalar_exchange and co2_exchange is not None)
+        else 0.0
+    )
     res_transport = (
-        c_t + u * c_x + v * c_y + w * c_z + c * correction - D * laplace_c - co2_source_ppm_s
+        c_t
+        + u * c_x
+        + v * c_y
+        + w * c_z
+        + c * correction
+        - D * laplace_c
+        - co2_source_ppm_s
+        - exchange_co2
     ) / c_ref
 
     # 6. Energy: DT/Dt - alpha lap(T) = source + (Q/V)(T_in - T).

@@ -1,0 +1,240 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# LIVE config, read ONLY by training/11_train_parametric_openings_ventilation.py.
+#
+# 40 inputs = (x, y, z, t) + 35 measured columns + n_people:
+#   6 windows * (velocity, co2, temperature, humidity)
+#   2 doors   * (velocity, co2, temperature, humidity)
+#   1 centre probe * (co2, temperature, humidity)
+# One measurement, one column: a window probe sits 70 cm inside the glass, so its reading is both the
+# inlet condition and the initial value - there is no separate inlet column.
+# A closed window is velocity 0. Outputs: u, v, w, p, co2_ppm, temperature_c, humidity_pct.
+#
+# YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
+#
+# What this model adds to the equations:
+#   * energy:  dT/dt + u.grad(T) - alpha lap(T) = source + (Q/V)(T_in - T)
+#     Q/V comes from the sampled window areas and speeds; T_in is the flow-weighted window probe
+#     temperature. A sealed room has Q = 0 and loses no heat by ventilation.
+#   * windows: the measured temperature is an inlet boundary condition, gated by the window speed.
+#   * doors:   always outlets, one direction only. Zero speed means the room is sealed, and a sealed
+#     case closes every window too.
+
+arch:
+  num_layers: 6
+  # 256 was enough for the 13-input model; this one also predicts CO2, temperature and humidity, which
+  # need more room. 412 is the comparison default - a 512 run exists to measure against.
+  layer_size: 412
+  # Family 12: the time-induced modulation. Both lifts start at zero, so step 0 is exactly the plain
+  # tanh MLP; the code is the compact embedding of arXiv:2601.20361 section 3.2.
+  code_dim: 64
+  embedding_width: 32
+  activation: tanh
+  skip_connections: false
+  weight_norm: false
+
+optimizer:
+  lr: 1.0e-3
+
+loss_weights:
+  phy: 1.0
+  walls: 1.0
+  # No-penetration is the wall term that is optimised; the tangential residual is reported only
+  # (weight 0), because it is boundary-layer truncation rather than a violation. `walls` is the
+  # fallback for walls_normal.
+  walls_normal: 1.0
+  walls_tangential: 0.0
+  # 3, not 1: the window/door conditions are the ones the wall term competes with, so they are
+  # weighted to hold their ground instead of being sacrificed.
+  windows: 3.0
+  doors: 1.0
+  ic: 1.0
+  sealed: 1.0              # closed-window diffusive leak
+  # The room average against the average of the nine probes, at t = 0. A data term on a measured
+  # quantity, not a re-weighting: without it nothing constrains the bulk and the network fills a
+  # 444.8 m3 room at ~2000 ppm while every probe reads 700.
+  bulk: 1.0
+  # Each wall face's mean normal speed, squared (m/s)^2. The pointwise no-penetration term cannot
+  # resolve a boundary layer in a half-metre cell; the face average is the part a smooth field can
+  # close, and it is what makes air appear - measured at +2.05 m3/s through the envelope.
+  face_flux: 1.0
+  # On for this family: several things change at once by decision, and the coefficients stay in the
+  # agreed 1.1-1.5 band. The weight is clamped to [1/causal_band, causal_band].
+  causal: 1.2
+  causal_band: 1.5
+
+points:
+  interior: 8000
+  # 4x the old 2000: the wall pool covers 438 m2, so 2000 points sit 0.47 m apart - the same order
+  # as the leak between samples that the audit measures at the faces.
+  walls: 8000
+  # 1 = a fresh draw every step. At 2000 points a fresh draw put a variance floor under the wall loss;
+  # at 8000 the estimator's noise halves, which is what makes a per-step refresh affordable. A batch
+  # reused for 500 iterations is also a sample the network can fit, which is how a sealed wall leaks.
+  walls_refresh_every: 1
+  # Floor on a face's share of a wall batch, so a small face is not starved by area alone.
+  walls_face_min_share: 0.08
+  windows_per_window: 200
+  doors_per_door: 200
+  ic: 2000                 # sampled at the nine probe positions, not in the interior
+
+probes:
+  # Nine CO2 probe positions, in model order: probe_0 = room centre, probe_window_1..6 =
+  # windows west -> east, probe_door_1..2 = doors. Set `explicit` to measured [x, y, z] triples
+  # (metres) and the list is used verbatim - no code change, and the checkpoint records exactly
+  # what was used.
+  explicit: null
+  # Used when `explicit` is null: 33 cm below the ceiling, 70 cm inside each opening.
+  drop_from_roof: 0.33
+  standoff: 0.70
+
+physics:
+  t_max: 300.0             # 5 minutes; the room's stations report every 60-67 s (meas. cadence)
+  # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
+  v_min: 0.0
+  v_max: 5.0
+  # Probe ranges, taken from the room's own history rather than guessed
+  # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
+  #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
+  #   scd41_temperature min 15.94, p50 23.9, p99 29.9, max 30.58 degC -> 15.9-30.6
+  # Humidity: scd41_humidity min 15.4, max 63.9 % RH over the same 549 339 samples.
+  # From data/sensor_data_room1_20261202T1112_20261209T1113.csv, one week, seven stations, p1 - p99.
+  # The old [388, 3759] was a min-max over a much longer history whose midpoint is 2073 ppm against a
+  # measured median of 536, which is why every family before this one sat at 2 k ppm.
+  probe_co2_ppm: [425.0, 1348.7]
+  probe_temperature_c: [17.0, 24.0]
+  probe_humidity_pct: [27.9, 48.8]
+  # Uniform in probability, linear in value: the draw follows the measured shape instead of its edges.
+  probe_co2_quantiles: [425.0, 442.0, 536.0, 860.0, 1348.7]
+  probe_co2_quantile_probs: [0.01, 0.10, 0.50, 0.90, 0.99]
+  probe_temperature_quantiles: [17.0, 19.0, 19.9, 21.0, 24.0]
+  probe_humidity_quantiles: [27.9, 30.6, 35.4, 41.9, 48.8]
+  # A closed window is exactly zero velocity, so training samples the two cases directly: a
+  # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
+  closed_probability: 0.4
+  # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
+  gate_velocity: 0.1
+  # The switch-on is smooth, not slow: an open opening starts at `inlet_floor` (1 mm/s) and reaches
+  # its measured speed after `tanh(3t/tau_ramp)` - 0.83 of it at 20 ms, 0.995 at 50 ms. Every frame of
+  # a served timeline but t = 0 therefore carries the full measured speed.
+  tau_ramp: 0.05
+  # The speed an open opening starts at, in m/s. Never exactly zero: a target of 0 has no gradient for
+  # the switch-on, and a still first frame reads as "the model ignored my window". A closed opening is
+  # capped by this value, so it stays exactly 0 and a sealed room stays sealed.
+  inlet_floor: 0.001
+  nu: 0.01
+  rho: 1.0
+  diffusivity: 0.005               # CO2
+  humidity_diffusivity: 0.005      # water vapour; effective, like nu and diffusivity
+  # Humidity is carried as the humidity ratio W (kg water per kg dry air) because W conserves mass
+  # linearly; the probes report RH, which the trainer converts with the Magnus-Tetens curve using the
+  # temperature it already has. Room pressure is a constant here: a +-100 Pa change moves RH by less
+  # than 0.1 %, so the central station's reading is optional rather than a 36th input.
+  pressure_pa: 101325.0
+  humidity_ref_kg_per_kg: 0.002    # kg/kg, non-dimensionalises the humidity residual
+  # The network predicts W / humidity_output_scale and the trainer multiplies it back: 7e-3 kg/kg is
+  # three orders below an untrained network's output range, and the checkpoint records the factor so
+  # the serving side applies it too.
+  humidity_output_scale: 0.01
+  # dW/dt + u.grad(W) - D_h lap(W) = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
+  # m_gen is the people's latent output (`people.latent_kg_s` times the count); condensation stays zero.
+  # Q/V is not a parameter - it is computed per point from the sampled window areas and velocities.
+  condensation_kg_s: 0.0
+  breathing_height: 1.10
+  c_ref: 1000.0
+  # Boussinesq buoyancy: momentum_z carries -beta (T - t_ambient). beta = g / T_mean with T_mean in
+  # kelvin (9.81 / 294), so a 5 K anomaly lifts air at ~0.17 m/s^2. t_ambient is the reference the
+  # linearisation is about, not a boundary condition.
+  beta: 0.0334             # m/s^2 per K
+  t_ambient: 21.0          # degC
+  # Who is in the room. Every person adds 0.010 g/s of CO2, 75 W of sensible heat and 2.44e-5 kg/s of
+  # water vapour; the trainer derives all three rates from the count and writes them into the checkpoint.
+  people:
+    min: 0
+    max: 60
+    co2_g_s: 0.010
+    sensible_w: 75.0
+    latent_kg_s: 2.44e-5
+  # The CO2 and the sensible heat are placed at the seated breathing plane in a Gaussian of this width,
+  # renormalised so the volume average of the source is the rate above.
+  source_sigma_m: 2.5
+  # Thermal diffusivity of the energy equation. Effective rather than molecular (air's is 2.1e-5),
+  # to match the effective nu/diffusivity above: a coarse PINN cannot resolve the boundary layer.
+  t_alpha: 0.005           # m^2/s
+  t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
+
+max_iters: 60000
+
+# Audit the checkpoint that was just written, every `every` iterations, and print the result. The audit
+# is the same script that judges the finished run. 0 disables it.
+evaluation:
+  every: 10000
+  people: [0, 40]
+  timeout_s: 900
+log_every: 10
+snapshot_every: 1000
+snapshot_resolution: 35
+log_csv: true
+
+# How the window states are drawn. The state is the number of open windows, 0 to 6: which windows are
+# open is a uniform draw among the combinations with that count.
+sampling:
+  # A case with more than this many people is forced fully shut with the probability below, because a
+  # full room without ventilation is the case of interest and it happens by chance 0.4 % of the time.
+  hot_people_threshold: 25
+  hot_all_closed_probability: 0.5
+  # The histogram buckets people as 0-9, 10-19, 20-29 and so on.
+  people_bucket_width: 10
+  # The fine-tune weights a state by 1 / (its count in the base stage + 1), capped at this ratio.
+  fine_tune_cap: 10.0
+  histogram_file: sampling_histogram.csv
+  # The probability that a case is sealed: both doors at zero speed, and therefore every window
+  # shut. The fine-tune stage replaces this value with the inverse frequency of the base histogram.
+  sealed_probability: 0.1
+  # Residual averages per part of the horizon. 1 reproduces the old uniform draw exactly.
+  time_bins: 20
+  sealed_histogram_file: sealed_histogram.csv
+
+resume: null
+checkpoint: null
+output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>
+
+# --------------------------------------------------------------------- fine-tune schedule
+# Stage 1 trains from scratch for `base_fraction` of max_iters; stage 2 resumes that checkpoint for
+# the rest. Naming `from_checkpoint` skips stage 1 and spends `iters` iterations on that file alone.
+schedule:
+  # From zero: stage 1 trains this fraction of max_iters from scratch, stage 2 resumes that checkpoint
+  # and spends the rest fine-tuning.
+  base_fraction: 0.5
+  # The horizon grows from one bin to t_max over this many iterations. 0 disables it.
+  horizon_warmup_iters: 8000
+  # A .pth to continue from instead of training from zero, e.g.
+  # outputs/2026-11-30/openings_walls_rebalanced/model_checkpoint_28000.pth. One stage is booked, from
+  # the file's own iteration count, so the same setting resumes an interrupted run (point it at
+  # model_latest.pth) and fine-tunes a finished one.
+  from_checkpoint: null
+  # How many iterations run from that checkpoint. Ignored by the two-stage plan, where the second half
+  # of max_iters is the fine-tune.
+  iters: 4000
+  # Learning rate of the fine-tune stage. The trainer re-asserts it after a resume, so this is the rate
+  # the stage actually runs at; null keeps the configured lr.
+  lr: 2.0e-4
+  # Fine-tune weights, merged over loss_weights.
+  loss_weights:
+    # One wall knob: the normal (penetration) residual. Measured over 2 200 iterations of the
+    # 2026-11-30 rebalanced run, normal fell 0.039 -> 0.024 and the floor/interior velocity ratio
+    # 1.61 -> 1.21, while the tangential half stayed at 0.12 whatever it was weighted: a half-metre
+    # cell cannot hold a centimetre boundary layer, so it is reported, not paid for.
+    walls_normal: 1.0
+    walls_tangential: 0.0
+    # 3, not 1: the window condition is what the wall term competes with, and at weight 3 it is the
+    # one term that improved under the rebalance (0.071 -> 0.049).
+    windows: 3.0
+    # Kept in the fine-tune stage: the bulk mean is a data term and a stage that drops it would
+    # relearn the defective bulk it was added to fix.
+    bulk: 1.0
+    # Same reason: the envelope's mass balance must hold in both stages.
+    face_flux: 1.0
+    causal: 1.2
+    causal_band: 1.5

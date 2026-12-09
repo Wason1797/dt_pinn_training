@@ -37,6 +37,7 @@ Run any script with the environment's interpreter; activation is not necessary:
 | 09 | `training/09_train_parametric_openings_finetune.py` | `config_openings_finetune.yaml` | staged 08 | [09](docs/09-openings-finetune.html) |
 | 10 | `training/10_train_parametric_openings_occupancy.py` | `config_openings_occupancy.yaml` | 40 inputs to 7 fields | [10](docs/10-openings-occupancy.html) |
 | 11 | `training/11_train_parametric_openings_ventilation.py` | `config_openings_ventilation.yaml` | 40 inputs to 7 fields, heat lost through the openings | [11](docs/11-openings-ventilation.html) |
+| 12 | `training/12_train_parametric_openings_ventilation_time_induced.py` | `config_openings_time_induced.yaml` | 40 inputs to 7 fields, time modulates the hidden layers instead of entering as an input | [12](docs/12-time-induced.html) |
 
 ## Train
 
