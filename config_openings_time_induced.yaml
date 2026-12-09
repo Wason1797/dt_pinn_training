@@ -239,7 +239,7 @@ sampling:
 
 resume: null
 checkpoint: null
-output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>
+output_subdir: null        # null -> openings_ventilation_time_induced_<activation>_L<n>_W<n>
 
 # --------------------------------------------------------------------- fine-tune schedule
 # Stage 1 trains from scratch for `base_fraction` of max_iters; stage 2 resumes that checkpoint for

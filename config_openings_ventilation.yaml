@@ -23,9 +23,11 @@
 
 arch:
   num_layers: 6
-  # 256 was enough for the 13-input model; this one also predicts CO2, temperature and humidity, which
-  # need more room. 412 is the comparison default - a 512 run exists to measure against.
-  layer_size: 412
+  # 384, to match family 12 and to sit on the fast side of the width cliff measured on this machine
+  # (family 12: 5 s/iteration at 384, 9-32 s at 412, 8-26 s at 416/420, 210 s at 512). Family 11 is a
+  # plain MLP and never showed that cliff - 3 s/iteration at 412 - but a cross-family comparison that
+  # also changed the width would not be a comparison of physics.
+  layer_size: 384
   activation: tanh
   skip_connections: false
   weight_norm: false
@@ -206,7 +208,7 @@ sampling:
 
 resume: null
 checkpoint: null
-output_subdir: null        # null -> parametric_openings_<activation>_L<n>_W<n>
+output_subdir: null        # null -> openings_ventilation_<activation>_L<n>_W<n>
 
 # --------------------------------------------------------------------- fine-tune schedule
 # Stage 1 trains from scratch for `base_fraction` of max_iters; stage 2 resumes that checkpoint for

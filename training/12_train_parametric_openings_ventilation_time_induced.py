@@ -220,8 +220,11 @@ def run_output_dir(cfg: DictConfig) -> str:
     crosses midnight would look for stage 1's checkpoint in the next day's folder.
     """
     date_str = str(cfg.get("run_date") or datetime.now().strftime("%Y-%m-%d"))
+    # The family's name is in the directory: family 11 builds "openings_ventilation_tanh_L6_W384" from
+    # the same formula, so without this marker two families of the same width overwrite each other's
+    # checkpoints and audit history.
     subdir = cfg.get("output_subdir") or (
-        f"openings_ventilation_{str(cfg.arch.activation).lower()}"
+        f"openings_ventilation_time_induced_{str(cfg.arch.activation).lower()}"
         f"_L{int(cfg.arch.num_layers)}_W{int(cfg.arch.layer_size)}"
     )
     return os.path.join(REPO_ROOT, "outputs", date_str, subdir)
