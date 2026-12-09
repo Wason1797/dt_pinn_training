@@ -86,6 +86,10 @@ physics:
   # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
   v_min: 0.0
   v_max: 5.0
+  # What an open window admits. Not the window station's reading: that sensor stands 70 cm inside the
+  # glass and reports the room, so a sealed room reading its own PPM is not evidence of clean air
+  # arriving. The exchange is multiplied by the window flow, so a sealed room exchanges nothing.
+  ambient_co2_ppm: 420.0
   # Probe ranges, taken from the room's own history rather than guessed
   # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
   #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that

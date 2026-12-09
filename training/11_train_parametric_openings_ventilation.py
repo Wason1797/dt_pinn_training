@@ -347,6 +347,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     t_max = float(cfg.physics.t_max)
     v_min = float(cfg.physics.v_min)
     v_max = float(cfg.physics.v_max)
+    # What an open window admits: outside air, not the window station's reading (that sensor stands 70 cm
+    # inside the glass and reports the room). The exchange is multiplied by the window flow, so a sealed
+    # room exchanges nothing at all.
+    ambient_co2 = float(cfg.physics.get("ambient_co2_ppm", 420.0))
     probe_co2_min, probe_co2_max = (float(v) for v in cfg.physics.probe_co2_ppm)
     probe_temperature_min, probe_temperature_max = (
         float(value) for value in cfg.physics.probe_temperature_c
@@ -548,6 +552,32 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
     )
 
+    # Which wall cells bound the room and which belong to an internal obstacle. The surface carries
+    # both, and an obstacle's +y face is filed under y-min by the normal rule above: it shares the
+    # direction but it is not the envelope, so averaging them let penetration of the shell cancel
+    # against furniture. The obstacles are solid bodies inside the room, so a cell whose centre lies
+    # inside one of their boxes is that obstacle's face.
+    wall_is_envelope = np.ones(len(wall_cell_centres), dtype=bool)
+    for body in obstacle_bodies:
+        low = np.array([body.bounds[0], body.bounds[2], body.bounds[4]], dtype=np.float64) - 0.02
+        high = np.array([body.bounds[1], body.bounds[3], body.bounds[5]], dtype=np.float64) + 0.02
+        wall_is_envelope &= ~np.all(
+            (wall_cell_centres >= low) & (wall_cell_centres <= high), axis=1
+        )
+    wall_face_envelope_area = np.zeros(len(wall_face_names), dtype=np.float64)
+    for label in range(len(wall_face_names)):
+        cells = (wall_face_of_cell == label) & wall_is_envelope
+        wall_face_envelope_area[label] = float(wall_cell_areas[cells].sum())
+    log.info(
+        "Envelope (own area of each face's area, obstacles excluded): "
+        + ", ".join(
+            f"{name} {wall_face_envelope_area[label]:.1f} of {wall_face_areas[label]:.1f} m2"
+            for label, name in enumerate(wall_face_names)
+            if wall_face_areas[label] > 0
+        )
+        + f"; {int((~wall_is_envelope).sum())} of {len(wall_cell_centres)} wall cells are obstacle faces"
+    )
+
     layout = build_input_layout(num_windows, num_doors, with_occupants=True)
 
     def sample_people(n_points: int) -> torch.Tensor:
@@ -699,7 +729,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """The probes report RH; the balance is linear in W, so convert with their own temperature."""
         return relative_humidity_to_ratio_torch(probe_humidity, probe_temperature, pressure_pa)
 
-    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None}
+    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None, "envelope": None}
 
     def draw_wall_cells(n_points: int) -> torch.Tensor:
         """Cell indices with a per-face quota, so no face is starved by area alone."""
@@ -737,14 +767,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         if stale:
             cells = draw_wall_cells(n_points)
+            cell_index = cells.detach().cpu().numpy()
             wall_batch["points"] = np.asarray(
                 sample_random_points_on_cells(mesh_walls, cells).detach().cpu().numpy(),
                 dtype=np.float32,
             )
-            wall_batch["normals"] = wall_cell_normals[cells.detach().cpu().numpy()]
+            wall_batch["normals"] = wall_cell_normals[cell_index]
+            wall_batch["envelope"] = wall_is_envelope[cell_index]
             wall_batch["key"] = key
         points = wall_batch["points"]
         normals_np = wall_batch["normals"]
+        envelope_np = wall_batch["envelope"]
         if wall_opening_footprints:
             # Oversample and reject the points inside an opening, so the drawn batch is always the
             # requested size and the openings never receive a no-slip condition.
@@ -762,19 +795,28 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     )
                     keep &= ~inside
                 if keep.sum() >= n_points:
-                    points, normals_np = points[keep][:n_points], normals_np[keep][:n_points]
+                    points, normals_np, envelope_np = (
+                        points[keep][:n_points],
+                        normals_np[keep][:n_points],
+                        envelope_np[keep][:n_points],
+                    )
                     wall_batch["points"], wall_batch["normals"] = points, normals_np
+                    wall_batch["envelope"] = envelope_np
                     break
                 extra = draw_wall_cells(int(n_points) + 32)
+                extra_index = extra.detach().cpu().numpy()
                 more = np.asarray(
                     sample_random_points_on_cells(mesh_walls, extra).detach().cpu().numpy(),
                     dtype=np.float32,
                 )
                 points = np.concatenate([points, more], axis=0)
-                normals_np = np.concatenate([normals_np, wall_cell_normals[extra.cpu().numpy()]])
+                normals_np = np.concatenate([normals_np, wall_cell_normals[extra_index]])
+                envelope_np = np.concatenate([envelope_np, wall_is_envelope[extra_index]])
                 wall_batch["points"], wall_batch["normals"] = points, normals_np
+                wall_batch["envelope"] = envelope_np
             points = wall_batch["points"][:n_points]
             normals_np = wall_batch["normals"][:n_points]
+            envelope_np = wall_batch["envelope"][:n_points]
         coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
         normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
         t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
@@ -788,7 +830,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             sample_door_velocities(n_points, sealed),
             people,
         )
-        return coords, t, features, normals
+        return coords, t, features, normals, envelope_np
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
@@ -1069,6 +1111,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "sealed_probability": sealed_probability,
             "sealed_sampling": sealed_sampling.describe(),
             "energy_exchange": True,
+            "scalar_exchange": True,
+            "ambient_co2_ppm": ambient_co2,
             # What the network is valid for, so the twin can warn instead of silently extrapolating.
             "input_ranges": {
                 "velocity": [v_min, v_max],
@@ -1198,7 +1242,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         for i in range(start_iter, total_iters):
             optimizer.zero_grad()
 
-            wall_coords, wall_t, inp_walls, wall_normals = sample_walls(pts_walls, i)
+            wall_coords, wall_t, inp_walls, wall_normals, wall_on_envelope = sample_walls(
+                pts_walls, i
+            )
             (
                 window_features,
                 window_pts,
@@ -1277,25 +1323,29 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             loss_walls_tangential = torch.mean(torch.sum(wall_residuals["tangential"] ** 2, dim=1))
             loss_walls = loss_walls_normal + loss_walls_tangential
 
-            # 2b. Mass balance on the envelope, as a face average rather than point by point. The
-            #     pointwise term fights a boundary layer a half-metre cell cannot hold; the face mean
-            #     is the part a smooth field can close, and it is the quantity that creates air: the
-            #     audit measures +2.05 m3/s through the walls on the 2026-12-05 checkpoint. Every face
-            #     is a sealed wall once the opening footprints are removed, so every face's mean is
-            #     held at zero. Same unit, (m/s)^2, as the pointwise term, so the two stand beside
-            #     each other instead of one replacing the other.
+            # 2b. Mass balance on the envelope, weighted by each face's own area and restricted to the
+            #     room's walls. The face mean is the part a smooth field can close, and it is what
+            #     creates air; an obstacle's face shares a normal direction with a wall but no air
+            #     enters through it, so averaging the two let a leak cancel against furniture. The net
+            #     signed flow over the six envelope faces, divided by their area, is the quantity the
+            #     audit's V6 measures - in (m/s)^2, as before.
             wall_normal_speed = torch.sum(out_walls[:, 0:3] * wall_normals, dim=1)
             dominant = torch.argmax(wall_normals.abs(), dim=1)
             sign = torch.sign(wall_normals.gather(1, dominant.view(-1, 1)).squeeze(1))
             face_of_point = 2 * dominant + (sign < 0).long()
-            face_means = [
-                wall_normal_speed[face_of_point == face].mean()
-                for face in range(6)
-                if bool((face_of_point == face).any())
-            ]
+            on_envelope = torch.from_numpy(wall_on_envelope).to(device)
+            net_flow = torch.zeros((), device=device)
+            envelope_area = 0.0
+            for face in range(6):
+                area = float(wall_face_envelope_area[face])
+                selected = (face_of_point == face) & on_envelope
+                if area <= 0.0 or not bool(selected.any()):
+                    continue
+                net_flow = net_flow + wall_normal_speed[selected].mean() * area
+                envelope_area += area
             loss_face_flux = (
-                torch.mean(torch.stack(face_means) ** 2)
-                if face_means
+                (net_flow / envelope_area) ** 2
+                if envelope_area > 0.0
                 else torch.zeros((), device=device)
             )
 
@@ -1354,6 +1404,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 co2_source_ppm_s=co2_source,
                 temperature_source_k_s=temperature_source,
                 energy_exchange=inlet_temperature,
+                # The room-scale CO2 exchange, (Q/V)(c_ambient - c), with the minus sign the energy and
+                # humidity balances already carry: without it a barely moving field is static by
+                # construction, and with the sign the wrong way round the room is driven away from the
+                # inlet air instead of toward it.
+                co2_exchange=ambient_co2,
+                scalar_exchange=True,
                 scalar_form="conservative",
             )
             loss_phy = (
