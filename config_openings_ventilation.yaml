@@ -99,9 +99,23 @@ physics:
   #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
   #   scd41_temperature min 15.94, p50 23.9, p99 29.9, max 30.58 degC -> 15.9-30.6
   # Humidity: scd41_humidity min 15.4, max 63.9 % RH over the same 549 339 samples.
-  probe_co2_ppm: [388.0, 3759.0]
-  probe_temperature_c: [15.9, 30.6]
-  probe_humidity_pct: [15.4, 63.9]
+  # The room's own measured shape, the same week family 12 draws from
+  # (data/sensor_data_room1_20261202T1112_20261209T1113.csv, 43 236 samples): the range runs to each
+  # quantity's measured maximum so no station reading inside the week is clamped, and the last knot is
+  # p99.9 so 1 % of the draws reach the 1 349 - 1 745 ppm tail the p99 knot used to stop at. The old
+  # [388, 3759] was a long-history min-max whose midpoint (2 073 ppm) sat three times above the
+  # measured median, which is why every family before 12 trained on an unrealistically stuffy room.
+  probe_co2_ppm: [425.0, 1983.0]
+  probe_temperature_c: [17.0, 25.4]
+  probe_humidity_pct: [27.9, 55.6]
+  probe_co2_quantiles: [425.0, 442.0, 536.0, 860.0, 1348.7, 1745.3]
+  probe_co2_quantile_probs: [0.01, 0.10, 0.50, 0.90, 0.99, 0.999]
+  probe_temperature_quantiles: [17.0, 19.0, 19.9, 21.0, 24.0, 24.6]
+  probe_humidity_quantiles: [27.9, 30.6, 35.4, 41.9, 48.8, 54.2]
+  # Spread of each probe's offset around the shared room level, in the quantity's own unit.
+  probe_co2_spread_ppm: 40.0
+  probe_temperature_spread_c: 0.6
+  probe_humidity_spread_pct: 2.5
   # A closed window is exactly zero velocity, so training samples the two cases directly: a
   # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
   closed_probability: 0.4

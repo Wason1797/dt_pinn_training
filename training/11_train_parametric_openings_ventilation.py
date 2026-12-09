@@ -365,6 +365,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     probe_humidity_min, probe_humidity_max = (
         float(value) for value in cfg.physics.probe_humidity_pct
     )
+    # The measured distributions the probe draw follows. Absent means the old uniform draw.
+    probe_co2_quantiles = [float(v) for v in (cfg.physics.get("probe_co2_quantiles") or [])]
+    probe_quantile_probs = [
+        float(v) for v in (cfg.physics.get("probe_co2_quantile_probs") or [])
+    ]
+    probe_temperature_quantiles = [
+        float(v) for v in (cfg.physics.get("probe_temperature_quantiles") or [])
+    ]
+    probe_humidity_quantiles = [
+        float(v) for v in (cfg.physics.get("probe_humidity_quantiles") or [])
+    ]
     closed_probability = float(cfg.physics.closed_probability)
     sealed_probability = float(cfg.sampling.sealed_probability)
     gate_velocity = float(cfg.physics.gate_velocity)
@@ -649,23 +660,68 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
         return velocity * (1.0 - flags)
 
+    def draw_probe(n_rows: int, values, low: float, high: float, spread: float):
+        """Probe readings, following the measured distribution when one is configured.
+
+        Uniform over [min, max] puts a right-skewed room at the middle of its range: the old CO2 range
+        [388, 3759] had a midpoint of 2073 ppm against a measured median of 536, and every family before
+        12 sat at that midpoint because of it. With a quantile table the draw is uniform in probability
+        and linear in value, so it follows the measured shape.
+        """
+        if not values or not probe_quantile_probs:
+            return low + torch.rand(n_rows, PROBE_COUNT, device=device) * (high - low)
+        knots = torch.tensor(values, device=device, dtype=torch.float32)
+        cumulative = torch.tensor(probe_quantile_probs, device=device, dtype=torch.float32)
+        # One room level, then a small per-probe offset. Independent draws per probe make a uniformly
+        # elevated room essentially impossible (nine probes all above 1 000 ppm would need p > 0.9 nine
+        # times), while the measured room does exactly that: its stations move together.
+        # Uniform in probability and inside [p1, p99.9]; outside the knots the interpolation would
+        # otherwise extrapolate past the measured extremes.
+        width = (cumulative[-1] - cumulative[0]).clamp(min=1e-9)
+        uniform = cumulative[0] + torch.rand(n_rows, 1, device=device, dtype=torch.float32) * width
+        # The interval index by comparison, not by searchsorted: the knot count is six, and searchsorted
+        # on MPS costs far more than six comparisons.
+        upper = torch.ones_like(uniform, dtype=torch.long)
+        for index in range(1, len(values) - 1):
+            upper = upper + (uniform > cumulative[index]).long()
+        lower = upper - 1
+        span = (cumulative[upper] - cumulative[lower]).clamp(min=1e-9)
+        weight = (uniform - cumulative[lower]) / span
+        shared = knots[lower] + weight * (knots[upper] - knots[lower])
+        noise = torch.randn(n_rows, PROBE_COUNT, device=device, dtype=torch.float32) * spread
+        return (shared + noise).clamp(low, high)
+
     def sample_probe_values(n_points: int):
         """Nine CO2, nine temperature and nine humidity readings per case, in probe order.
 
-        One draw per probe, and the same numbers fill that probe's columns: a window's reading is
-        both the inlet condition and the initial value, so sampling them separately would let the
-        two disagree inside one case.
+        One draw per probe, and the same numbers fill that probe's columns: a window's reading is the
+        probe's own measured state, so sampling them separately would let the two disagree inside one
+        case. They are not the inlet condition any more - that is `physics.ambient_co2_ppm`, because a
+        station 70 cm inside the glass reports the room.
         """
-        co2 = probe_co2_min + torch.rand(n_points, PROBE_COUNT, device=device) * (
-            probe_co2_max - probe_co2_min
+        return (
+            draw_probe(
+                n_points,
+                probe_co2_quantiles,
+                probe_co2_min,
+                probe_co2_max,
+                float(cfg.physics.get("probe_co2_spread_ppm", 40.0)),
+            ),
+            draw_probe(
+                n_points,
+                probe_temperature_quantiles,
+                probe_temperature_min,
+                probe_temperature_max,
+                float(cfg.physics.get("probe_temperature_spread_c", 0.6)),
+            ),
+            draw_probe(
+                n_points,
+                probe_humidity_quantiles,
+                probe_humidity_min,
+                probe_humidity_max,
+                float(cfg.physics.get("probe_humidity_spread_pct", 2.5)),
+            ),
         )
-        temperature = probe_temperature_min + torch.rand(
-            n_points, PROBE_COUNT, device=device
-        ) * (probe_temperature_max - probe_temperature_min)
-        humidity = probe_humidity_min + torch.rand(n_points, PROBE_COUNT, device=device) * (
-            probe_humidity_max - probe_humidity_min
-        )
-        return co2, temperature, humidity
 
     # Every feature is mapped to roughly [-1, 1] before it reaches the network. Raw metres, seconds,
     # ppm and kelvin as separate inputs differ by three orders of magnitude, and a tanh MLP fed them
