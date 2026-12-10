@@ -16,9 +16,17 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from training.openings_inputs import build_output_layout  # noqa: E402
+from training.decoupled_bundle import OUTPUT_LAYOUT as BUNDLE_LAYOUT  # noqa: E402
+from training.decoupled_bundle import STAGES, DecoupledBundle  # noqa: E402
+from training.openings_inputs import (  # noqa: E402
+    build_flow_layout,
+    build_output_layout,
+    build_scalar_layout,
+)
 from training.openings_physics import (  # noqa: E402
     compute_mass_balance_residuals,
+    compute_flow_thermal_residuals,
+    feature_scaling,
     compute_passive_scalar_residual,
     output_scaling,
     wall_scalar_flux,
@@ -230,6 +238,75 @@ check(
     abs(float(applied[0, 4].detach()) - 1204.0) < 1e-3
     and abs(float(applied[0, 1].detach())) < 1e-9,
     f"co2 {float(applied[0, 4].detach()):.1f} ppm from a raw 0.0",
+)
+
+# ---- family 13: the two layouts, their scaling, the residual split and the bundle
+flow_layout = build_flow_layout(6, 2)
+scalar_layout = build_scalar_layout("humidity_ratio", 6, 2)
+check(
+    "stage 1 and both stage-2 nets take 22 columns",
+    len(flow_layout) == 22 and len(scalar_layout) == 22,
+    f"{len(flow_layout)} / {len(scalar_layout)}",
+)
+check(
+    "stage 1 sees no concentration and stage 2 sees only its own",
+    not any("co2" in name for name in flow_layout)
+    and all("co2" not in name for name in scalar_layout)
+    and sum("humidity_ratio" in name for name in scalar_layout) == 9,
+)
+flow_scale, flow_offset = feature_scaling(
+    flow_layout,
+    (0.06, 15.53, -0.01, 9.16, 0.0, 3.13),
+    300.0,
+    probe_temperature_c=(17.0, 25.4),
+    velocity=(0.0, 5.0),
+    max_people=60.0,
+)
+check(
+    "a layout without a concentration point needs no concentration range",
+    len(flow_scale) == 22 and all(value > 0.0 for value in flow_scale),
+    f"{len(flow_scale)} scales",
+)
+try:
+    feature_scaling(scalar_layout, (0.06, 15.53, -0.01, 9.16, 0.0, 3.13), 300.0,
+                    probe_temperature_c=(17.0, 25.4), velocity=(0.0, 5.0), max_people=60.0)
+except ValueError as error:
+    missing_ratio = "humidity_ratio" in str(error)
+else:
+    missing_ratio = False
+check(
+    "a humidity-ratio layout demands the ratio's range, by name",
+    missing_ratio,
+)
+
+flow_res = compute_flow_thermal_residuals(
+    coords, t, out=torch.cat([layered[:, :4], layered[:, 5:6]], dim=1), nu=0.01, rho=1.2,
+    beta=0.0334, t_ambient=21.0, alpha=0.005, t_ref=5.0,
+    ventilation=torch.zeros(32, 1), temperature_source_k_s=0.0,
+)
+check(
+    "stage 1's residual has five equations and no concentration",
+    sorted(flow_res) == ["continuity", "energy", "momentum_x", "momentum_y", "momentum_z"],
+    str(sorted(flow_res)),
+)
+
+configs = {
+    "flow": {"in_features": 22, "out_features": 5, "num_layers": 1, "layer_size": 8,
+             "activation": "tanh", "skip_connections": False, "weight_norm": False},
+    "co2": {"in_features": 22, "out_features": 1, "num_layers": 1, "layer_size": 8,
+            "activation": "tanh", "skip_connections": False, "weight_norm": False},
+    "humidity": {"in_features": 22, "out_features": 1, "num_layers": 1, "layer_size": 8,
+                 "activation": "tanh", "skip_connections": False, "weight_norm": False},
+}
+bundle = DecoupledBundle(configs)
+with torch.no_grad():
+    shapes = {name: tuple(bundle.forward_stage(name, torch.zeros(4, 22)).shape) for name in STAGES}
+check(
+    "the bundle holds the three stages with their own widths",
+    shapes == {"flow": (4, 5), "co2": (4, 1), "humidity": (4, 1)}
+    and len(bundle.state_dict()) > 0
+    and BUNDLE_LAYOUT == ("u", "v", "w", "p", "co2_ppm", "temperature_c", "humidity_ratio"),
+    str(shapes),
 )
 
 print(f"\n{failures} failure(s)")

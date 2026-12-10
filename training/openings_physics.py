@@ -149,11 +149,12 @@ def feature_scaling(
     layout: Sequence[str],
     bounds: Tuple[float, float, float, float, float, float],
     t_max: float,
-    probe_co2_ppm: Tuple[float, float],
-    probe_temperature_c: Tuple[float, float],
-    probe_humidity_pct: Tuple[float, float],
-    velocity: Tuple[float, float],
+    probe_co2_ppm: Tuple[float, float] | None = None,
+    probe_temperature_c: Tuple[float, float] | None = None,
+    probe_humidity_pct: Tuple[float, float] | None = None,
+    velocity: Tuple[float, float] = (0.0, 5.0),
     max_people: float = 0.0,
+    probe_humidity_ratio: Tuple[float, float] | None = None,
 ) -> Tuple[List[float], List[float]]:
     """Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.
 
@@ -177,21 +178,30 @@ def feature_scaling(
         "n_people": (0.0, float(max_people)),
     }
 
+    # A layout need not name every quantity - family 13's stage 1 sees no concentration - so a range a
+    # layout does not ask for is never required. A name whose range is missing raises by name instead.
+    by_suffix: Dict[str, Tuple[float, float] | None] = {
+        "_humidity_ratio": probe_humidity_ratio,
+        "_humidity": probe_humidity_pct,
+        "_temperature": probe_temperature_c,
+        "_co2": probe_co2_ppm,
+        "_velocity": velocity,
+    }
     scales: List[float] = []
     offsets: List[float] = []
     for name in layout:
         if name in ranges:
             low, high = ranges[name]
-        elif name.endswith("_humidity"):
-            low, high = probe_humidity_pct
-        elif name.endswith("_temperature"):
-            low, high = probe_temperature_c
-        elif name.endswith("_co2"):
-            low, high = probe_co2_ppm
-        elif name.endswith("_velocity"):
-            low, high = velocity
         else:
-            raise ValueError(f"no scaling range for feature {name!r}")
+            bounds_for_name = next(
+                (value for suffix, value in by_suffix.items() if name.endswith(suffix)),
+                None,
+            )
+            if bounds_for_name is None:
+                raise ValueError(
+                    f"no scaling range for feature {name!r} (the layout passes no range for it)"
+                )
+            low, high = bounds_for_name
         half = (high - low) / 2.0
         if half <= 0.0:
             raise ValueError(f"feature {name!r} has an empty range [{low}, {high}]")

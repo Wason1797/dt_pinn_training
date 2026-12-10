@@ -18,6 +18,11 @@ from typing import List
 # Nine probe positions: room centre first, then the six windows west -> east, then the two doors.
 PROBE_COUNT = 9
 
+# The quantity a family-13 scalar network is fed for its own probe block. `humidity_ratio` is *derived*
+# from the measured %RH and that probe's temperature (it is not a sensor column of its own), which is why
+# `probe_names` accepts it while `build_input_layout` never emits it.
+DERIVED_QUANTITIES = ("humidity_ratio",)
+
 # The measurements every probe reports. The centre probe is the only one without an opening, so it
 # has no velocity column.
 PROBE_QUANTITIES = ("co2", "temperature", "humidity")
@@ -71,8 +76,11 @@ def probe_names(layout: List[str], quantity: str = "co2") -> List[str]:
     order lives only here. Selecting by quantity keeps the sensors apart: zipping a concentration
     against a temperature would pair two different readings without raising.
     """
-    if quantity not in PROBE_QUANTITIES:
-        raise ValueError(f"unknown probe quantity {quantity!r}, expected one of {PROBE_QUANTITIES}")
+    if quantity not in PROBE_QUANTITIES and quantity not in DERIVED_QUANTITIES:
+        raise ValueError(
+            f"unknown probe quantity {quantity!r}, expected one of "
+            f"{PROBE_QUANTITIES + DERIVED_QUANTITIES}"
+        )
     suffix = f"_{quantity}"
     windows = [name for name in layout if name.startswith("window_") and name.endswith(suffix)]
     doors = [name for name in layout if name.startswith("door_") and name.endswith(suffix)]
@@ -83,6 +91,49 @@ def probe_names(layout: List[str], quantity: str = "co2") -> List[str]:
 def opening_columns(layout: List[str], kind: str, quantity: str) -> List[str]:
     """The window (or door) columns of one quantity, in opening order — e.g. all velocities."""
     return [name for name in layout if name.startswith(f"{kind}_") and name.endswith(f"_{quantity}")]
+
+
+def build_flow_layout(num_windows: int, num_doors: int) -> List[str]:
+    """Family 13 stage 1: ``(u, v, w, p, T)`` from 22 columns.
+
+    ``x, y, z, t``, the opening *speeds* (they set the inlet velocity), the nine probe temperatures (the
+    measured initial condition and the inlet's heat) and ``n_people`` (the sensible-heat source). No
+    concentration column: stage 1 never sees one, which is the whole point of the split.
+    """
+    layout: List[str] = ["x", "y", "z", "t"]
+    layout += [f"window_{index}_velocity" for index in range(1, num_windows + 1)]
+    layout += [f"door_{index}_velocity" for index in range(1, num_doors + 1)]
+    layout += [f"window_{index}_temperature" for index in range(1, num_windows + 1)]
+    layout += [f"door_{index}_temperature" for index in range(1, num_doors + 1)]
+    layout += ["probe_0_temperature"]
+    layout.append("n_people")
+    assert len(layout) == 22, len(layout)
+    return layout
+
+
+def build_scalar_layout(
+    quantity: str, num_windows: int, num_doors: int
+) -> List[str]:
+    """Family 13 stage 2, one scalar: 22 columns, the same shape for CO2 and for water vapour.
+
+    ``x, y, z, t``, the opening speeds (an open window is where the inlet value is imposed), the nine
+    probe columns of the net's *own* quantity - the measured initial condition - and ``n_people``, the
+    strength of the source that quantity is subject to.
+
+    ``quantity="humidity_ratio"`` names derived columns: stage 2 is trained on W (kg/kg), not on the
+    %RH the station reports, so the trainer and the serving side both convert with the probe's own
+    temperature. Feeding %RH instead would ask a network to hit a target its input does not determine.
+    """
+    if quantity not in PROBE_QUANTITIES and quantity not in DERIVED_QUANTITIES:
+        raise ValueError(f"unknown scalar quantity {quantity!r}")
+    layout: List[str] = ["x", "y", "z", "t"]
+    layout += [f"window_{index}_velocity" for index in range(1, num_windows + 1)]
+    layout += [f"door_{index}_velocity" for index in range(1, num_doors + 1)]
+    layout += [f"window_{index}_{quantity}" for index in range(1, num_windows + 1)]
+    layout += [f"door_{index}_{quantity}" for index in range(1, num_doors + 1)]
+    layout += [f"probe_0_{quantity}"]
+    layout.append("n_people")
+    return layout
 
 
 def build_output_layout() -> List[str]:
