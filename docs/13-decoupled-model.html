@@ -246,10 +246,15 @@ a key both configs declare (<code>max_iters</code>, <code>points.*</code>,
 </tbody>
 </table>
 
-<p>Grade the result with the measurement comparison; the equation audit cannot read a five-channel flow
-file, and its family-13 adapter is still outstanding:</p>
+<p>Grade the bundle with any of the three; each one picks the exporter from the checkpoint's
+<code>model_family</code>, so a family-13 file needs no flag:</p>
 
-<pre><code>PYTHONPATH= uv run python scripts/compare_to_measurements.py outputs/&lt;date&gt;/f13_scalars/model_final.pth</code></pre>
+<pre><code>PYTHONPATH= uv run python scripts/equation_audit.py    outputs/&lt;date&gt;/f13_scalars/model_final.pth --people 30 --door 1.0 --balanced
+PYTHONPATH= uv run python scripts/compare_to_measurements.py outputs/&lt;date&gt;/f13_scalars/model_final.pth
+PYTHONPATH= uv run python scripts/eval_checkpoint.py   outputs/&lt;date&gt;/f13_scalars/model_final.pth</code></pre>
+
+<p>The audit always reads the stage-2 file, never stage 1 on its own: a five-channel flow file would be
+read as <code>(u, v, w, p, co2)</code> and misjudged. Stage 1's flow is in the bundle, frozen.</p>
 
 <h2 id="limits">8. What this does not claim</h2>
 

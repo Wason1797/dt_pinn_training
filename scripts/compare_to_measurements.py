@@ -38,7 +38,6 @@ Conventions, each of which was a wrong answer first:
 
 import argparse
 import csv
-import importlib.util
 import json
 import math
 import os
@@ -53,6 +52,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
+from training import family_exporters  # noqa: E402
 from training.openings_inputs import probe_names  # noqa: E402
 
 SLICE_SECONDS = 300.0
@@ -73,15 +73,9 @@ HIGH_CO2_PPM = 700.0
 Sample = Tuple[float, float, float, float, Optional[float]]
 
 
-def load_inference_module():
-    """Load the 40-column exporter by path: its name starts with a digit, so it is not importable."""
-    path = os.path.join(REPO_ROOT, "inference", "10_inference_openings_occupancy.py")
-    spec = importlib.util.spec_from_file_location("inference_openings", path)
-    if spec is None or spec.loader is None:
-        raise ImportError(f"cannot load {path}")
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
-    return module
+def load_inference_module_for(checkpoint: str):
+    """The exporter the checkpoint's family is served by: 40 columns, or the decoupled one."""
+    return family_exporters.load_inference_module(checkpoint)
 
 
 # --------------------------------------------------------------------------- measurements
@@ -111,7 +105,9 @@ def read_stations(path: str) -> Dict[int, List[Sample]]:
                 speed: Optional[float] = float(row["pav1015v_velocity_m_s"])
             except (KeyError, TypeError, ValueError):
                 speed = None
-            raw.append((when, int(row["station_id"]), co2, temperature, humidity, speed))
+            raw.append(
+                (when, int(row["station_id"]), co2, temperature, humidity, speed)
+            )
     if not raw:
         raise ValueError(f"no usable rows in {path}")
     start = min(entry[0] for entry in raw)
@@ -124,9 +120,7 @@ def read_stations(path: str) -> Dict[int, List[Sample]]:
     return samples
 
 
-def nearest(
-    series: List[Sample], when: float, tolerance: float
-) -> Optional[Sample]:
+def nearest(series: List[Sample], when: float, tolerance: float) -> Optional[Sample]:
     """The sample closest to ``when`` within ``tolerance`` seconds, or None."""
     if not series:
         return None
@@ -235,7 +229,8 @@ def model_state(
     window keeps its reading, and it carries no flux, so the exchange term ignores it.
     """
     window_velocity = np.array(
-        [np.clip(abs(state[k][4] or 0.0), v_min, v_max) for k in WINDOW_STATIONS], dtype=np.float32
+        [np.clip(abs(state[k][4] or 0.0), v_min, v_max) for k in WINDOW_STATIONS],
+        dtype=np.float32,
     )
     # One column per window carries both the inlet condition and that probe's measured t = 0 value, so
     # it is the station's own reading: substituting the outdoor concentration here would start the
@@ -257,24 +252,42 @@ def model_state(
     # probe order: probe_0 (centre), window_1..6 (stations 1..6), door_1..2 (no station -> centre value)
     probe_rows = {
         "co2": [centre[1], *window_co2, centre[1], centre[1]],
-        "temperature": [centre[2], *(state[k][2] for k in WINDOW_STATIONS), centre[2], centre[2]],
-        "humidity": [centre[3], *(state[k][3] for k in WINDOW_STATIONS), centre[3], centre[3]],
+        "temperature": [
+            centre[2],
+            *(state[k][2] for k in WINDOW_STATIONS),
+            centre[2],
+            centre[2],
+        ],
+        "humidity": [
+            centre[3],
+            *(state[k][3] for k in WINDOW_STATIONS),
+            centre[3],
+            centre[3],
+        ],
     }
     count = len(probe_names(layout, "co2"))
     probes = {
-        key: np.array(values[:count], dtype=np.float32) for key, values in probe_rows.items()
+        key: np.array(values[:count], dtype=np.float32)
+        for key, values in probe_rows.items()
     }
     # The doors carry what the windows admit, through their effective area: the trainer's own relation,
     # read off the checkpoint's bounds so both areas come from one convention and their ratio is right.
     discharge = float(metadata.get("door_discharge", 1.0))
     window_areas = np.array(
-        [(b[1] - b[0]) * (b[5] - b[4]) for b in metadata["window_bounds"]], dtype=np.float32
+        [(b[1] - b[0]) * (b[5] - b[4]) for b in metadata["window_bounds"]],
+        dtype=np.float32,
     )
     door_area = opening_area(metadata["door_bounds"])
     door_count = int(metadata.get("num_doors", 2))
     door_speed = 0.0
-    if door_area > 0.0 and discharge > 0.0 and len(window_areas) == len(window_velocity):
-        door_speed = float((window_velocity * window_areas).sum() / (discharge * door_area))
+    if (
+        door_area > 0.0
+        and discharge > 0.0
+        and len(window_areas) == len(window_velocity)
+    ):
+        door_speed = float(
+            (window_velocity * window_areas).sum() / (discharge * door_area)
+        )
     door_velocity = np.full(door_count, min(door_speed, v_max), dtype=np.float32)
     return {
         "probes": probes,
@@ -315,7 +328,9 @@ def predict_at_probes(
 # --------------------------------------------------------------------------- main
 
 
-def stratified(starts: List[float], scores: List[float], count: int, seed: int) -> List[int]:
+def stratified(
+    starts: List[float], scores: List[float], count: int, seed: int
+) -> List[int]:
     """Indices into ``starts``: one per stratum of the CO2 score, so the slices span the measured range.
 
     Picking uniformly at random from a week of mostly-quiet air would spend every slice at 500 ppm, and
@@ -334,15 +349,23 @@ def stratified(starts: List[float], scores: List[float], count: int, seed: int) 
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Compare a checkpoint's 300 s CO2 change against the room.")
-    parser.add_argument("checkpoint", help="path to a model_*.pth written by an openings trainer")
+    parser = argparse.ArgumentParser(
+        description="Compare a checkpoint's 300 s CO2 change against the room."
+    )
+    parser.add_argument(
+        "checkpoint", help="path to a model_*.pth written by an openings trainer"
+    )
     parser.add_argument(
         "--csv",
         default=None,
         help="measured CSV (default: the newest data/sensor_data_room1_*.csv in the repo)",
     )
-    parser.add_argument("--slices", type=int, default=40, help="how many 300 s windows to judge (40)")
-    parser.add_argument("--seed", type=int, default=0, help="sampling seed, fixed so runs compare (0)")
+    parser.add_argument(
+        "--slices", type=int, default=40, help="how many 300 s windows to judge (40)"
+    )
+    parser.add_argument(
+        "--seed", type=int, default=0, help="sampling seed, fixed so runs compare (0)"
+    )
     parser.add_argument(
         "--tolerance",
         type=float,
@@ -355,11 +378,15 @@ def main() -> int:
         default=420.0,
         help="outdoor CO2 in ppm: the level a decay falls toward, and what an open window admits (420)",
     )
-    parser.add_argument("--json", type=str, default=None, help="also write the summary to this path")
-    parser.add_argument("--device", type=str, default="cpu", choices=["auto", "cpu", "cuda", "mps"])
+    parser.add_argument(
+        "--json", type=str, default=None, help="also write the summary to this path"
+    )
+    parser.add_argument(
+        "--device", type=str, default="cpu", choices=["auto", "cpu", "cuda", "mps"]
+    )
     args = parser.parse_args()
 
-    half = load_inference_module()
+    half = load_inference_module_for(args.checkpoint)
     device = half.select_device(args.device)
     model, metadata = half.load_model(args.checkpoint, device)
     layout = half.layout_of(metadata, int(model.in_features))
@@ -394,7 +421,9 @@ def main() -> int:
     samples = read_stations(path)
     missing = [station for station in WINDOW_STATIONS if station not in samples]
     if missing:
-        raise ValueError(f"the CSV has no window station(s) {missing}; the probes cannot be filled")
+        raise ValueError(
+            f"the CSV has no window station(s) {missing}; the probes cannot be filled"
+        )
     has_centre = CENTRE_STATION in samples
     # The window stations bound the room level and are the six that report all week. The centre station
     # is used when the window carries a sample, not required: it exists for the last day only, and
@@ -419,7 +448,9 @@ def main() -> int:
         state = state_at(samples, stations, when, args.tolerance)
         assert state is not None  # candidate_slices already required it
         scores.append(float(np.mean([state[station][1] for station in stations])))
-    chosen = [starts[index] for index in stratified(starts, scores, args.slices, args.seed)]
+    chosen = [
+        starts[index] for index in stratified(starts, scores, args.slices, args.seed)
+    ]
 
     decays: List[float] = []
     model_decays: List[float] = []
@@ -462,9 +493,18 @@ def main() -> int:
         # t = 0 anchor. The ratio therefore compares two time constants of the same physical process.
         k_measured = decay_rate(c0, c_end, args.outdoor_co2)
         people = occupancy_from(volume, k_measured, args.outdoor_co2, c0, c_end)
-        scenario = model_state(metadata, layout, start, round(float(people)), v_min, v_max)
+        scenario = model_state(
+            metadata, layout, start, round(float(people)), v_min, v_max
+        )
         predicted = predict_at_probes(
-            half, metadata, layout, scaling, probe_positions, scenario, (0.0, SLICE_SECONDS), device
+            half,
+            metadata,
+            layout,
+            scaling,
+            probe_positions,
+            scenario,
+            (0.0, SLICE_SECONDS),
+            device,
         )
         model_c0 = float(np.mean(predicted[0][:, 4]))
         model_end = float(np.mean(predicted[1][:, 4]))
@@ -477,7 +517,9 @@ def main() -> int:
         # The room mean is a data term in the trainer; the nine probes are what is measured per station.
         # mae compares the mapped stations only: probe_0 and windows 1..6, no door probe has a sensor.
         if CENTRE_STATION in start and CENTRE_STATION in end:
-            measured_end = np.array([end[CENTRE_STATION][1], *(end[k][1] for k in WINDOW_STATIONS)])
+            measured_end = np.array(
+                [end[CENTRE_STATION][1], *(end[k][1] for k in WINDOW_STATIONS)]
+            )
             model_end_probes = predicted[1][:7, 4]
         else:
             measured_end = np.array([end[k][1] for k in WINDOW_STATIONS])
@@ -488,7 +530,9 @@ def main() -> int:
             high_errors.append(point_error)
         temperatures = np.array([end[k][2] for k in WINDOW_STATIONS], dtype=np.float64)
         # Probes 1..6 are the windows whatever probe_0 is, so the temperature check needs no branch.
-        temperature_errors.append(float(np.mean(np.abs(predicted[1][1:7, 5] - temperatures))))
+        temperature_errors.append(
+            float(np.mean(np.abs(predicted[1][1:7, 5] - temperatures)))
+        )
         if k_measured > 0.0:
             decays.append(k_measured)
             model_decays.append(k_model)
@@ -510,7 +554,9 @@ def main() -> int:
 
     tau_measured_median = 1.0 / float(np.median(decays)) if decays else 0.0
     finite_model = [k for k in model_decays if k > 0.0]
-    tau_model_median = 1.0 / float(np.median(finite_model)) if finite_model else math.inf
+    tau_model_median = (
+        1.0 / float(np.median(finite_model)) if finite_model else math.inf
+    )
     ratio = (
         tau_model_median / tau_measured_median
         if decays and math.isfinite(tau_model_median) and tau_measured_median > 0.0
@@ -546,7 +592,11 @@ def main() -> int:
         f"{summary['dc_mae_ppm']:.1f} ppm | t mae {summary['t_mae_k']:.2f} K | occupancy mean "
         f"{summary['occupancy_mean']:.1f} | worst sample offset {summary['sample_offset_s']:.0f} s"
     )
-    print("PASS" if passed else "FAIL: the model does not decay like the room it was trained on")
+    print(
+        "PASS"
+        if passed
+        else "FAIL: the model does not decay like the room it was trained on"
+    )
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
             json.dump(summary, handle, indent=2)

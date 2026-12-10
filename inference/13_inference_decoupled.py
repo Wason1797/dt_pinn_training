@@ -50,12 +50,16 @@ if REPO_ROOT not in sys.path:
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
 # Needs REPO_ROOT on sys.path, hence the import position.
-from training.decoupled_bundle import OUTPUT_LAYOUT, STAGES, DecoupledBundle
-from training.openings_inputs import probe_names
-from training.openings_physics import relative_humidity_to_ratio
+from training.decoupled_bundle import OUTPUT_LAYOUT, STAGES, DecoupledBundle  # noqa: E402
+from training.openings_inputs import probe_names  # noqa: E402
+from training.openings_physics import relative_humidity_to_ratio  # noqa: E402
 
 #: How many channels each stage's own `output_layout` must declare.
 STAGE_OUTPUTS = {"flow": 5, "co2": 1, "humidity": 1}
+
+
+#: The pressure the humidity block is converted at; ``load_model`` replaces it from the file.
+_PRESSURE_PA = 101325.0
 
 
 def select_device(requested_device: str = "auto") -> torch.device:
@@ -89,14 +93,19 @@ def stage_block(stages: Dict, name: str) -> Dict:
         if key not in block:
             raise ValueError(f"stages[{name!r}] carries no {key!r}")
     layout = [str(column) for column in block["input_layout"]]
-    if len(block["input_scale"]) != len(layout) or len(block["input_offset"]) != len(layout):
+    if len(block["input_scale"]) != len(layout) or len(block["input_offset"]) != len(
+        layout
+    ):
         raise ValueError(
             f"stages[{name!r}]: input_scale/input_offset declare "
             f"{len(block['input_scale'])}/{len(block['input_offset'])} values but input_layout has "
             f"{len(layout)} columns"
         )
     expected_outputs = STAGE_OUTPUTS[name]
-    if len(block["output_layout"]) != expected_outputs or len(block["output_scale"]) != expected_outputs:
+    if (
+        len(block["output_layout"]) != expected_outputs
+        or len(block["output_scale"]) != expected_outputs
+    ):
         raise ValueError(
             f"stages[{name!r}]: expected {expected_outputs} output channel(s), the file declares "
             f"{len(block['output_layout'])} name(s) and {len(block['output_scale'])} scale(s)"
@@ -105,70 +114,125 @@ def stage_block(stages: Dict, name: str) -> Dict:
 
 
 class DecoupledExport(torch.nn.Module):
-    """Three frozen stages behind one ``forward``: ``{stage: (n, 22)}`` in, ``(n, 7)`` out.
+    """Three frozen stages behind one ``forward``: the 40-column union in, ``(n, 7)`` out.
+
+    The three networks take 22 columns each, but they are not the same 22: stage 2's probe block is its
+    own quantity. Serving them behind one matrix is what makes this file interchangeable with
+    ``inference/10`` - the union is built once from the stage layouts, each stage's columns are picked
+    out of it by name, and every caller keeps handing over one row per point.
 
     Each stage's own input pair is applied here, so callers hand over raw physical columns (metres,
     seconds, ppm, kg/kg), and its own output pair too - the head is linear and was trained as
-    ``(physical - offset) / scale``. The seven channels are then concatenated in ``OUTPUT_LAYOUT``
-    order, by name. ``in_features`` is the flow stage's width and ``out_features`` is seven, which is
-    what the export helpers and the audit validate a checkpoint against.
+    ``(physical - offset) / scale``. The seven channels are concatenated in ``OUTPUT_LAYOUT`` order.
     """
 
     def __init__(self, bundle: DecoupledBundle, stages: Dict) -> None:
         super().__init__()
         self.bundle = bundle
         self.layouts: Dict[str, List[str]] = {
-            name: [str(column) for column in stages[name]["input_layout"]] for name in STAGES
+            name: [str(column) for column in stages[name]["input_layout"]]
+            for name in STAGES
         }
-        self.in_features = len(self.layouts["flow"])
+        self.layout: List[str] = aggregate_layout(self.layouts)
+        self.in_features = len(self.layout)
         self.out_features = len(OUTPUT_LAYOUT)
+        position = {name: index for index, name in enumerate(self.layout)}
+        self.stage_columns = {
+            name: torch.tensor(
+                [position[column] for column in self.layouts[name]], dtype=torch.long
+            )
+            for name in STAGES
+        }
+        # The parameters are frozen: the graph a caller builds runs through its own inputs only, which
+        # is what lets the audit differentiate the field twice.
+        for parameter in self.bundle.parameters():
+            parameter.requires_grad_(False)
         # Plain dicts of 1-D tensors, moved next to the input at call time: the pairs are 22 and 5
         # floats wide, and `predict_in_batches` slices a new batch dict every call anyway.
         self.input_scale = {
-            name: torch.as_tensor(stages[name]["input_scale"], dtype=torch.float32).reshape(1, -1)
+            name: torch.as_tensor(
+                stages[name]["input_scale"], dtype=torch.float32
+            ).reshape(1, -1)
             for name in STAGES
         }
         self.input_offset = {
-            name: torch.as_tensor(stages[name]["input_offset"], dtype=torch.float32).reshape(1, -1)
+            name: torch.as_tensor(
+                stages[name]["input_offset"], dtype=torch.float32
+            ).reshape(1, -1)
             for name in STAGES
         }
         self.output_scale = {
-            name: torch.as_tensor(stages[name]["output_scale"], dtype=torch.float32).reshape(1, -1)
+            name: torch.as_tensor(
+                stages[name]["output_scale"], dtype=torch.float32
+            ).reshape(1, -1)
             for name in STAGES
         }
         self.output_offset = {
-            name: torch.as_tensor(stages[name]["output_offset"], dtype=torch.float32).reshape(1, -1)
+            name: torch.as_tensor(
+                stages[name]["output_offset"], dtype=torch.float32
+            ).reshape(1, -1)
             for name in STAGES
         }
 
-    def forward(self, features: Dict[str, torch.Tensor]) -> torch.Tensor:
-        with torch.no_grad():
-            outputs: Dict[str, torch.Tensor] = {}
-            for name in STAGES:
-                device = features[name].device
-                scaled = (
-                    features[name] * self.input_scale[name].to(device)
-                    + self.input_offset[name].to(device)
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """The union matrix in, the seven served channels out."""
+        return self.forward_stages(
+            {
+                name: features.index_select(
+                    1, self.stage_columns[name].to(features.device)
                 )
-                raw = self.bundle.forward_stage(name, scaled)
-                outputs[name] = (
-                    raw * self.output_scale[name].to(device) + self.output_offset[name].to(device)
-                )
-            # By name, never by position in the concatenation: OUTPUT_LAYOUT is the served order and
-            # no single network emits it.
-            channels = {
-                "u": outputs["flow"][:, 0:1],
-                "v": outputs["flow"][:, 1:2],
-                "w": outputs["flow"][:, 2:3],
-                "p": outputs["flow"][:, 3:4],
-                "co2_ppm": outputs["co2"],
-                "temperature_c": outputs["flow"][:, 4:5],
-                "humidity_ratio": outputs["humidity"],
+                for name in STAGES
             }
-            return torch.cat([channels[name] for name in OUTPUT_LAYOUT], dim=1)
+        )
+
+    def forward_stages(self, features: Dict[str, torch.Tensor]) -> torch.Tensor:
+        """The three raw stage matrices (22 columns each) in, the seven served channels out.
+
+        The export helpers build one matrix per stage - they know which points are the inlet and which
+        are sealed - so they hand the three over directly instead of round-tripping through the union.
+        """
+        outputs: Dict[str, torch.Tensor] = {}
+        for name in STAGES:
+            device = features[name].device
+            scaled = features[name] * self.input_scale[name].to(
+                device
+            ) + self.input_offset[name].to(device)
+            raw = self.bundle.forward_stage(name, scaled)
+            outputs[name] = raw * self.output_scale[name].to(
+                device
+            ) + self.output_offset[name].to(device)
+        # By name, never by position in the concatenation: OUTPUT_LAYOUT is the served order and
+        # no single network emits it.
+        channels = {
+            "u": outputs["flow"][:, 0:1],
+            "v": outputs["flow"][:, 1:2],
+            "w": outputs["flow"][:, 2:3],
+            "p": outputs["flow"][:, 3:4],
+            "co2_ppm": outputs["co2"],
+            "temperature_c": outputs["flow"][:, 4:5],
+            "humidity_ratio": outputs["humidity"],
+        }
+        return torch.cat([channels[name] for name in OUTPUT_LAYOUT], dim=1)
 
 
-def load_model(checkpoint_path: str, device: torch.device) -> Tuple[DecoupledExport, Dict]:
+def aggregate_layout(layouts: Dict[str, List[str]]) -> List[str]:
+    """The 40 columns a caller supplies: the stage layouts, in stage order, one copy per name.
+
+    Stage 2 sees its own probe block, so no stage layout contains all the columns a decoupled model
+    needs. The union is what every consumer already speaks for the seven-channel families: 4 spatial,
+    8 opening speeds, 9 temperatures, 9 concentrations, 9 humidity ratios, the occupant count.
+    """
+    layout: List[str] = []
+    for name in STAGES:
+        for column in layouts[name]:
+            if column not in layout:
+                layout.append(column)
+    return layout
+
+
+def load_model(
+    checkpoint_path: str, device: torch.device
+) -> Tuple[DecoupledExport, Dict]:
     """Rebuild the bundle from the checkpoint's ``stages`` block and wrap it as a 7-channel model."""
     if not os.path.exists(checkpoint_path):
         raise FileNotFoundError(f"Checkpoint not found at: {checkpoint_path}")
@@ -213,13 +277,18 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[DecoupledExp
             f"[{configs[name].get('activation', 'silu')}] -> {configs[name]['out_features']})"
         )
 
+    global _PRESSURE_PA
+    _PRESSURE_PA = float(metadata.get("pressure_pa") or 101325.0)
+
     bundle = DecoupledBundle(configs).to(device)
     bundle.load_state_dict(checkpoint["model_state_dict"])
     bundle.eval()
     return DecoupledExport(bundle, stages), metadata
 
 
-def probe_blocks(probes: Dict[str, np.ndarray], pressure_pa: float) -> Dict[str, np.ndarray]:
+def probe_blocks(
+    probes: Dict[str, np.ndarray], pressure_pa: float
+) -> Dict[str, np.ndarray]:
     """The four per-probe blocks, including the derived humidity ratio (kg/kg).
 
     The nine ``*_humidity_ratio`` columns are not a sensor: they are this probe's own ``%RH`` at its
@@ -236,7 +305,7 @@ def probe_blocks(probes: Dict[str, np.ndarray], pressure_pa: float) -> Dict[str,
     return blocks
 
 
-def build_features(
+def stage_features(
     grid_pts: np.ndarray,
     t_val: float,
     probes: Dict[str, np.ndarray],
@@ -294,11 +363,13 @@ def build_features(
         missing = [name for name in layout if name not in columns]
         if missing:
             raise ValueError(f"stage {stage_name!r}: no values for columns {missing}")
-        features[stage_name] = np.hstack([columns[name] for name in layout]).astype(np.float32)
+        features[stage_name] = np.hstack([columns[name] for name in layout]).astype(
+            np.float32
+        )
     return features
 
 
-def predict_in_batches(
+def stage_predict_in_batches(
     model: DecoupledExport,
     features: Dict[str, np.ndarray],
     device: torch.device,
@@ -311,9 +382,152 @@ def predict_in_batches(
         for start in range(0, total_pts, batch_size):
             end = min(start + batch_size, total_pts)
             batch = {
-                name: torch.from_numpy(values[start:end]).to(device=device, dtype=torch.float32)
+                name: torch.from_numpy(values[start:end]).to(
+                    device=device, dtype=torch.float32
+                )
                 for name, values in features.items()
             }
+            preds[start:end] = model.forward_stages(batch).cpu().numpy()
+    return preds
+
+
+def layout_of(metadata: Dict, in_features: int) -> List[str]:
+    """The checkpoint's 40 input columns, validated against the rebuilt model.
+
+    A decoupled file has three 22-column layouts that overlap but do not coincide: the scalar stages
+    each own their probe block. The union is the one vector every consumer hands over.
+    """
+    stages = metadata.get("stages")
+    if not isinstance(stages, dict):
+        raise ValueError(
+            "Checkpoint has no stages block; this is not a decoupled checkpoint."
+        )
+    layouts = {
+        name: [str(c) for c in stage_block(stages, name)["input_layout"]]
+        for name in STAGES
+    }
+    layout = aggregate_layout(layouts)
+    if len(layout) != in_features:
+        raise ValueError(
+            f"the stage layouts union to {len(layout)} columns but in_features={in_features}"
+        )
+    return layout
+
+
+def scaling_from(metadata: Dict, layout: List[str]) -> Tuple[np.ndarray, np.ndarray]:
+    """The per-column input pair for the union, taken from the stage blocks.
+
+    A column shared by two stages must carry the same pair in both. The trainers derive it from the
+    same measured ranges, so a disagreement means the file was written by two different scalings.
+    """
+    stages = metadata["stages"]
+    table: Dict[str, Tuple[float, float]] = {}
+    for name in STAGES:
+        block = stage_block(stages, name)
+        for column, scale, offset in zip(
+            block["input_layout"],
+            block["input_scale"],
+            block["input_offset"],
+            strict=True,
+        ):
+            pair = (float(scale), float(offset))
+            if column in table and table[column] != pair:
+                raise ValueError(
+                    f"column {column!r} is scaled {table[column]} in one stage and {pair} in {name!r}"
+                )
+            table[column] = pair
+    missing = [column for column in layout if column not in table]
+    if missing:
+        raise ValueError(f"no input pair for columns: {missing}")
+    scale = np.array([table[column][0] for column in layout], dtype=np.float32).reshape(
+        1, -1
+    )
+    offset = np.array(
+        [table[column][1] for column in layout], dtype=np.float32
+    ).reshape(1, -1)
+    return scale, offset
+
+
+def probes_for(
+    probes: Dict[str, np.ndarray], metadata: Dict | None = None
+) -> Dict[str, np.ndarray]:
+    """Every probe block a build needs: the measured ones plus the derived humidity ratio."""
+    pressure = float((metadata or {}).get("pressure_pa") or _PRESSURE_PA)
+    return probe_blocks(probes, pressure)
+
+
+def build_features(
+    grid_pts: np.ndarray,
+    t_val: float,
+    probes: Dict[str, np.ndarray],
+    window_velocity: np.ndarray,
+    door_velocity: np.ndarray,
+    layout: List[str],
+    scaling: Tuple[np.ndarray, np.ndarray] | None = None,
+    people: float | None = None,
+) -> np.ndarray:
+    """Assemble the union vector BY NAME, in the checkpoint's declared order, then scale it.
+
+    Same contract as the seven-channel exporters: one row per point, raw physical columns in, the
+    checkpoint's own feature scaling applied. The humidity stage's columns are the derived ratio, so a
+    caller holding only %RH gets the conversion here, at that probe's own temperature.
+    """
+    n = grid_pts.shape[0]
+    blocks = probes_for(probes)
+    columns: Dict[str, np.ndarray] = {
+        "x": grid_pts[:, 0:1],
+        "y": grid_pts[:, 1:2],
+        "z": grid_pts[:, 2:3],
+        "t": np.full((n, 1), t_val, dtype=np.float32),
+    }
+    for k in range(len(window_velocity)):
+        columns[f"window_{k + 1}_velocity"] = np.full(
+            (n, 1), window_velocity[k], dtype=np.float32
+        )
+    for d in range(len(door_velocity)):
+        columns[f"door_{d + 1}_velocity"] = np.full(
+            (n, 1), door_velocity[d], dtype=np.float32
+        )
+    for quantity, values in blocks.items():
+        names = probe_names(layout, quantity)
+        if names and len(values) != len(names):
+            raise ValueError(
+                f"checkpoint declares {len(names)} {quantity} probe columns but "
+                f"{len(values)} values were given"
+            )
+        for index, name in enumerate(names):
+            columns[name] = np.full((n, 1), values[index], dtype=np.float32)
+    if "n_people" in layout:
+        if people is None:
+            raise ValueError(
+                "the checkpoint takes n_people but no count was given (pass --occupants N)"
+            )
+        columns["n_people"] = np.full((n, 1), float(people), dtype=np.float32)
+    missing = [name for name in layout if name not in columns]
+    if missing:
+        raise ValueError(f"no values for checkpoint columns: {missing}")
+    features = np.hstack([columns[name] for name in layout]).astype(np.float32)
+    if scaling is not None:
+        scale, offset = scaling
+        features = (features * scale + offset).astype(np.float32)
+    return features
+
+
+def predict_in_batches(
+    model: DecoupledExport,
+    features: np.ndarray,
+    device: torch.device,
+    batch_size: int = 65536,
+) -> np.ndarray:
+    """Seven channels for every row, one block at a time."""
+    total_pts = features.shape[0]
+    preds = np.empty((total_pts, int(model.out_features)), dtype=np.float32)
+    with torch.no_grad():
+        for start in range(0, total_pts, batch_size):
+            end = min(start + batch_size, total_pts)
+            batch = torch.from_numpy(features[start:end]).to(
+                device=device, dtype=torch.float32
+            )
             preds[start:end] = model(batch).cpu().numpy()
     return preds
 
@@ -327,7 +541,9 @@ def print_channel_ranges(preds: np.ndarray) -> None:
     print("Predicted channel ranges:")
     for index, name in enumerate(OUTPUT_LAYOUT):
         column = preds[:, index]
-        print(f"  {name:<14} [{float(column.min()):12.5f}, {float(column.max()):12.5f}]")
+        print(
+            f"  {name:<14} [{float(column.min()):12.5f}, {float(column.max()):12.5f}]"
+        )
 
 
 def write_pvd_file(pvd_path: str, entries: List[Tuple[float, str]]) -> None:
@@ -342,7 +558,10 @@ def write_pvd_file(pvd_path: str, entries: List[Tuple[float, str]]) -> None:
 
 
 def _scenario_field_data(
-    vtu: pv.UnstructuredGrid, people: float | None, iteration: int | None, family: str | None
+    vtu: pv.UnstructuredGrid,
+    people: float | None,
+    iteration: int | None,
+    family: str | None,
 ) -> None:
     """Provenance a screenshot needs: which checkpoint, which count, which family.
 
@@ -393,13 +612,15 @@ def export_snapshot(
     )
 
     grid_x, grid_y, grid_z = np.mgrid[
-        xmin:xmax:complex(0, res),
-        ymin:ymax:complex(0, res),
-        zmin:zmax:complex(0, res),
+        xmin : xmax : complex(0, res),
+        ymin : ymax : complex(0, res),
+        zmin : zmax : complex(0, res),
     ]
-    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+    grid_pts = np.vstack(
+        (grid_x.flatten(), grid_y.flatten(), grid_z.flatten())
+    ).T.astype(np.float32)
 
-    features = build_features(
+    features = stage_features(
         grid_pts,
         t_eval,
         probes,
@@ -409,7 +630,7 @@ def export_snapshot(
         pressure_pa,
         people=people,
     )
-    preds = predict_in_batches(model, features, device)
+    preds = stage_predict_in_batches(model, features, device)
     print_channel_ranges(preds)
 
     vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
@@ -447,15 +668,17 @@ def export_timelapse(
     )
 
     grid_x, grid_y, grid_z = np.mgrid[
-        xmin:xmax:complex(0, res),
-        ymin:ymax:complex(0, res),
-        zmin:zmax:complex(0, res),
+        xmin : xmax : complex(0, res),
+        ymin : ymax : complex(0, res),
+        zmin : zmax : complex(0, res),
     ]
-    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(np.float32)
+    grid_pts = np.vstack(
+        (grid_x.flatten(), grid_y.flatten(), grid_z.flatten())
+    ).T.astype(np.float32)
 
     entries: List[Tuple[float, str]] = []
     for frame, t_val in enumerate(np.linspace(0.0, t_max, n_frames)):
-        features = build_features(
+        features = stage_features(
             grid_pts,
             float(t_val),
             probes,
@@ -465,7 +688,7 @@ def export_timelapse(
             pressure_pa,
             people=people,
         )
-        preds = predict_in_batches(model, features, device)
+        preds = stage_predict_in_batches(model, features, device)
 
         vtu = pv.PolyData(grid_pts).cast_to_unstructured_grid()
         _point_data(vtu, preds)
@@ -508,8 +731,10 @@ def plot_2d_slice(
     xx, yy = np.meshgrid(x, y)
     zz = np.full_like(xx, fill_value=z_eval)
 
-    slice_pts = np.vstack((xx.flatten(), yy.flatten(), zz.flatten())).T.astype(np.float32)
-    features = build_features(
+    slice_pts = np.vstack((xx.flatten(), yy.flatten(), zz.flatten())).T.astype(
+        np.float32
+    )
+    features = stage_features(
         slice_pts,
         t_eval,
         probes,
@@ -519,7 +744,7 @@ def plot_2d_slice(
         pressure_pa,
         people=people,
     )
-    preds = predict_in_batches(model, features, device)
+    preds = stage_predict_in_batches(model, features, device)
 
     u = preds[:, 0].reshape(resolution, resolution)
     v = preds[:, 1].reshape(resolution, resolution)
@@ -532,16 +757,26 @@ def plot_2d_slice(
     scenario = f"{family or 'openings'}, iteration {iteration or 0}"
     if people is not None:
         scenario += f", {float(people):g} people"
-    fig.suptitle(f"{scenario} — slice at Z = {z_eval:.2f} m, t = {t_eval:.1f} s", fontsize=13)
+    fig.suptitle(
+        f"{scenario} — slice at Z = {z_eval:.2f} m, t = {t_eval:.1f} s", fontsize=13
+    )
 
-    im0 = axes[0, 0].imshow(v_mag, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="viridis")
-    axes[0, 0].streamplot(x, y, u, v, color="white", density=0.8, linewidth=0.7, arrowsize=0.8)
+    im0 = axes[0, 0].imshow(
+        v_mag, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="viridis"
+    )
+    axes[0, 0].streamplot(
+        x, y, u, v, color="white", density=0.8, linewidth=0.7, arrowsize=0.8
+    )
     fig.colorbar(im0, ax=axes[0, 0], label="Velocity Magnitude (m/s)")
-    axes[0, 0].set_title(f"Velocity & Streamlines (Z = {z_eval:.2f} m, t = {t_eval:.1f} s)")
+    axes[0, 0].set_title(
+        f"Velocity & Streamlines (Z = {z_eval:.2f} m, t = {t_eval:.1f} s)"
+    )
     axes[0, 0].set_xlabel("X (m)")
     axes[0, 0].set_ylabel("Y (m)")
 
-    im1 = axes[0, 1].imshow(c, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="inferno")
+    im1 = axes[0, 1].imshow(
+        c, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="inferno"
+    )
     fig.colorbar(im1, ax=axes[0, 1], label="CO2 (ppm)")
     axes[0, 1].set_title(f"CO2 Concentration (ppm, mean {float(np.mean(c)):.0f})")
     axes[0, 1].set_xlabel("X (m)")
@@ -551,11 +786,15 @@ def plot_2d_slice(
         humidity, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="YlGnBu"
     )
     fig.colorbar(im2, ax=axes[1, 0], label="Humidity ratio (g water / kg dry air)")
-    axes[1, 0].set_title(f"Predicted Humidity Ratio (g/kg, mean {float(np.mean(humidity)):.2f})")
+    axes[1, 0].set_title(
+        f"Predicted Humidity Ratio (g/kg, mean {float(np.mean(humidity)):.2f})"
+    )
     axes[1, 0].set_xlabel("X (m)")
     axes[1, 0].set_ylabel("Y (m)")
 
-    im3 = axes[1, 1].imshow(w, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="bwr")
+    im3 = axes[1, 1].imshow(
+        w, origin="lower", extent=[xmin, xmax, ymin, ymax], cmap="bwr"
+    )
     fig.colorbar(im3, ax=axes[1, 1], label="Vertical Velocity w (m/s)")
     axes[1, 1].set_title("Vertical Velocity (w)")
     axes[1, 1].set_xlabel("X (m)")
@@ -577,7 +816,9 @@ def bounds_from(metadata: Dict) -> Tuple[float, float, float, float, float, floa
     return (x_min, x_max, y_min, y_max, z_min, z_max)
 
 
-def _expand(values: List[float] | None, count: int, name: str, default: float) -> np.ndarray:
+def _expand(
+    values: List[float] | None, count: int, name: str, default: float
+) -> np.ndarray:
     """One value expands to all; otherwise the count must match exactly."""
     if values is None:
         return np.full(count, fill_value=default, dtype=np.float32)
@@ -670,14 +911,19 @@ def main() -> None:
         default=300.0,
         help="Evaluation time in seconds, within [0, t_max] (default: 300.0).",
     )
-    parser.add_argument("--resolution", type=int, default=40, help="Grid resolution (default: 40).")
+    parser.add_argument(
+        "--resolution", type=int, default=40, help="Grid resolution (default: 40)."
+    )
     parser.add_argument(
         "--slice",
         action="store_true",
         help="Export a 2D PNG slice at --slice-z (default 1.10 m).",
     )
     parser.add_argument(
-        "--slice-z", type=float, default=1.10, help="Height of the 2D slice (default: 1.10 m)."
+        "--slice-z",
+        type=float,
+        default=1.10,
+        help="Height of the 2D slice (default: 1.10 m).",
     )
     parser.add_argument(
         "--timelapse", action="store_true", help="Export a PVD/VTU time series."
@@ -705,7 +951,8 @@ def main() -> None:
     model, metadata = load_model(args.checkpoint, device)
     stages: Dict = metadata["stages"]
     layouts: Dict[str, List[str]] = {
-        name: [str(column) for column in stages[name]["input_layout"]] for name in STAGES
+        name: [str(column) for column in stages[name]["input_layout"]]
+        for name in STAGES
     }
 
     num_windows = int(metadata.get("num_windows", 0))
@@ -744,7 +991,9 @@ def main() -> None:
                 f"{people_range[0]}-{people_range[1]}: the field is an extrapolation."
             )
     elif args.occupants is not None:
-        print(f"  (checkpoint takes no n_people; --occupants {args.occupants} is ignored)")
+        print(
+            f"  (checkpoint takes no n_people; --occupants {args.occupants} is ignored)"
+        )
 
     validate_count(args.window_velocities, num_windows, "window velocities")
     validate_count(args.door_velocities, num_doors, "door velocities")
@@ -752,23 +1001,33 @@ def main() -> None:
     validate_count(args.probe_temperature, probe_count, "probe temperatures")
     validate_count(args.probe_humidity, probe_count, "probe humidities")
 
-    window_velocity = _expand(args.window_velocities, num_windows, "window velocities", 1.0)
+    window_velocity = _expand(
+        args.window_velocities, num_windows, "window velocities", 1.0
+    )
     door_velocity = _expand(args.door_velocities, num_doors, "door velocities", 0.5)
     temperature_range = metadata.get("probe_temperature_c") or [15.9, 30.6]
     # A decoupled file carries no `t_ambient`: that is stage 1's buoyancy reference, and stage 2 does
     # not solve temperature. The default probe temperature is the middle of the measured range.
-    default_temperature = 0.5 * (float(temperature_range[0]) + float(temperature_range[1]))
+    default_temperature = 0.5 * (
+        float(temperature_range[0]) + float(temperature_range[1])
+    )
     humidity_range = metadata.get("probe_humidity_pct") or [25.0, 75.0]
     probe_co2 = _expand(args.probe_co2, probe_count, "probe CO2 values", 700.0)
     probe_temperature = _expand(
         args.probe_temperature, probe_count, "probe temperatures", default_temperature
     )
     probe_humidity = _expand(args.probe_humidity, probe_count, "probe humidities", 45.0)
-    probes = {"co2": probe_co2, "temperature": probe_temperature, "humidity": probe_humidity}
+    probes = {
+        "co2": probe_co2,
+        "temperature": probe_temperature,
+        "humidity": probe_humidity,
+    }
 
     t_max = float(metadata.get("t_max", 300.0))
     if not 0.0 <= args.time <= t_max:
-        raise ValueError(f"--time {args.time} is outside the checkpoint's horizon [0, {t_max}]")
+        raise ValueError(
+            f"--time {args.time} is outside the checkpoint's horizon [0, {t_max}]"
+        )
 
     bounds = bounds_from(metadata if "bounds" in metadata else {})
 
@@ -787,12 +1046,18 @@ def main() -> None:
     for d_idx, vel in enumerate(door_velocity, start=1):
         print(f"  Door {d_idx}: outlet {vel:.2f} m/s")
     print(f"  Probes (ppm): {np.round(probe_co2, 0).tolist()}")
-    print(f"  Probe temperatures (degC, valid {temperature_range[0]}-{temperature_range[1]}): "
-          f"{np.round(probe_temperature, 1).tolist()}")
-    print(f"  Probe humidity (percent, valid {humidity_range[0]}-{humidity_range[1]}): "
-          f"{np.round(probe_humidity, 0).tolist()}")
-    print(f"  Probe humidity ratios (kg/kg, derived): "
-          f"{np.round(probe_blocks(probes, pressure_pa)['humidity_ratio'], 5).tolist()}")
+    print(
+        f"  Probe temperatures (degC, valid {temperature_range[0]}-{temperature_range[1]}): "
+        f"{np.round(probe_temperature, 1).tolist()}"
+    )
+    print(
+        f"  Probe humidity (percent, valid {humidity_range[0]}-{humidity_range[1]}): "
+        f"{np.round(probe_humidity, 0).tolist()}"
+    )
+    print(
+        f"  Probe humidity ratios (kg/kg, derived): "
+        f"{np.round(probe_blocks(probes, pressure_pa)['humidity_ratio'], 5).tolist()}"
+    )
     if people is not None:
         print(f"  People in the room: {people:g}")
     print(f"  Closure: {metadata.get('scalar_closure', 'unknown')}")
@@ -831,7 +1096,9 @@ def main() -> None:
         window_velocity=window_velocity,
         door_velocity=door_velocity,
         device=device,
-        output_vtu=os.path.join(output_dir, f"snapshot{people_tag}_t_{args.time:.1f}s.vtu"),
+        output_vtu=os.path.join(
+            output_dir, f"snapshot{people_tag}_t_{args.time:.1f}s.vtu"
+        ),
         pressure_pa=pressure_pa,
         resolution=args.resolution,
         people=people,
@@ -849,7 +1116,9 @@ def main() -> None:
             window_velocity=window_velocity,
             door_velocity=door_velocity,
             device=device,
-            output_png=os.path.join(output_dir, f"slice{people_tag}_t_{args.time:.1f}s.png"),
+            output_png=os.path.join(
+                output_dir, f"slice{people_tag}_t_{args.time:.1f}s.png"
+            ),
             pressure_pa=pressure_pa,
             z_eval=args.slice_z,
             resolution=max(args.resolution, 80),
