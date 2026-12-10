@@ -766,6 +766,42 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         return velocity * (1.0 - flags)
 
+    def case_window_velocities(
+        n_points: int, people: torch.Tensor, sealed: torch.Tensor
+    ):
+        """Window speeds for the current case, or the measured draw when the case is uniform.
+
+        Which windows are open still comes from the sampler, so a case has a plausible state and the
+        histogram keeps recording real flags; only the speed of the open ones is the ladder's.
+        """
+        case = current_case["case"]
+        if case.uniform:
+            return sample_window_velocities(n_points, people, sealed)
+        flags = torch.maximum(sampling.draw(people, window_weights), sealed)
+        histogram.record(people, flags)
+        speed = lerp(case.level("window_speed"), v_min, v_max)
+        velocity = torch.full((n_points, num_windows), speed, device=device)
+        return velocity * (1.0 - flags)
+
+    def case_people(n_points: int) -> torch.Tensor:
+        """The case's occupancy, as the same integers a served request will carry."""
+        case = current_case["case"]
+        if case.uniform:
+            return sample_people(n_points)
+        count = int(round(lerp(case.level("people"), float(min_people), float(max_people))))
+        return torch.full((n_points, 1), float(count), device=device)
+
+    def case_sealed(people: torch.Tensor) -> torch.Tensor:
+        """The case's door state; still recorded, because the fine-tune weights read this histogram."""
+        case = current_case["case"]
+        if case.uniform:
+            return draw_sealed(people)
+        sealed = torch.full(
+            (people.shape[0],), float(case.sealed), device=device, dtype=torch.float32
+        )
+        sealed_histogram.record(people, sealed)
+        return sealed
+
     def draw_probe(n_rows: int, values, low: float, high: float, spread: float):
         """Probe readings, following the measured distribution when one is configured.
 
@@ -1078,10 +1114,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             torch.rand(1, 1, device=device, dtype=torch.float32) * t_max
         ).requires_grad_(True)
         t = t_leaf.expand(n_points, 1)
-        people_single = sample_people(1)
-        sealed_single = draw_sealed(people_single)
+        people_single = case_people(1)
+        sealed_single = case_sealed(people_single)
         window_single, door_single = tie_openings(
-            sample_window_velocities(1, people_single, sealed_single), sealed_single
+            case_window_velocities(1, people_single, sealed_single), sealed_single
         )
         probe_single = case_probe_values(1)
         features = assemble_features(
@@ -1139,12 +1175,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 torch.rand(n_points_per_window, 1, device=device, dtype=torch.float32)
                 * t_max
             )
-            people_batch = sample_people(n_points_per_window)
+            people_batch = case_people(n_points_per_window)
             people_batches.append(people_batch)
-            sealed_batch = draw_sealed(people_batch)
+            sealed_batch = case_sealed(people_batch)
             sealed_batches.append(sealed_batch)
             velocity_batches.append(
-                sample_window_velocities(
+                case_window_velocities(
                     n_points_per_window, people_batch, sealed_batch
                 )
             )
@@ -1200,12 +1236,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32)
                 * t_max
             )
-            people_batch = sample_people(n_points_per_door)
-            sealed = draw_sealed(people_batch)
+            people_batch = case_people(n_points_per_door)
+            sealed = case_sealed(people_batch)
             # The outlet is a property of the case, not of the door: sample the windows for these same
             # points and take the door half of the tie.
             window_velocity, door_velocity = tie_openings(
-                sample_window_velocities(n_points_per_door, people_batch, sealed),
+                case_window_velocities(n_points_per_door, people_batch, sealed),
                 sealed,
             )
             feature_batches.append(
@@ -1255,10 +1291,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max
         ).requires_grad_(True)
         probes = case_probe_values(n_points)
-        people = sample_people(n_points)
-        sealed = draw_sealed(people)
+        people = case_people(n_points)
+        sealed = case_sealed(people)
         window_velocity, door_velocity = tie_openings(
-            sample_window_velocities(n_points, people, sealed), sealed
+            case_window_velocities(n_points, people, sealed), sealed
         )
         features = assemble_features(
             coords,
@@ -1301,10 +1337,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         ratio_target = probe_humidity_ratio(probes[1], probes[2]).gather(
             1, probe_index.view(-1, 1)
         )
-        people = sample_people(n_points)
-        sealed = draw_sealed(people)
+        people = case_people(n_points)
+        sealed = case_sealed(people)
         window_velocity, door_velocity = tie_openings(
-            sample_window_velocities(n_points, people, sealed), sealed
+            case_window_velocities(n_points, people, sealed), sealed
         )
         features = assemble_features(
             coords,
@@ -1692,10 +1728,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             #     measured quantity (the room average), not a re-weighting of an existing term.
             #     One case per iteration: the spatial mean is exact, the case is a draw.
             bulk_probes = case_probe_values(1)
-            bulk_people = sample_people(1)
-            bulk_sealed = draw_sealed(bulk_people)
+            bulk_people = case_people(1)
+            bulk_sealed = case_sealed(bulk_people)
             bulk_window, bulk_door = tie_openings(
-                sample_window_velocities(1, bulk_people, bulk_sealed), bulk_sealed
+                case_window_velocities(1, bulk_people, bulk_sealed), bulk_sealed
             )
             n_bulk = bulk_pts.shape[0]
             out_bulk = forward(

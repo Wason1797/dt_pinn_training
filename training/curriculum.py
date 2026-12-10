@@ -86,7 +86,9 @@ DEFAULT_STAGES: tuple[dict[str, Any], ...] = (
         "name": "open_speed",
         "fraction": 0.12,
         "sealed": False,
-        "walk": {"window_speed": (0.0, 1.0), "door_speed": (0.0, 1.0)},
+        # Only the windows: a room is incompressible, so the door speed is derived from what each case
+        # admits (`tie_openings`), and walking it separately would ask for two independent answers.
+        "walk": {"window_speed": (0.0, 1.0)},
         "rest": 0.0,
         "steps": 4,
     },
