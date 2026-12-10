@@ -65,6 +65,9 @@ loss_weights:
   doors: 1.0
   ic: 1.0
   sealed: 1.0              # closed-window diffusive leak
+  # Zero normal scalar flux on every wall, summed over CO2, temperature and humidity. A solid face is
+  # impermeable and (no wall U-value is measured) adiabatic.
+  walls_scalar_flux: 0.5
   # The room average against the average of the nine probes, at t = 0. A data term on a measured
   # quantity, not a re-weighting: without it nothing constrains the bulk and the network fills a
   # 444.8 m3 room at ~2000 ppm while every probe reads 700.
@@ -166,10 +169,19 @@ physics:
   # than 0.1 %, so the central station's reading is optional rather than a 36th input.
   pressure_pa: 101325.0
   humidity_ref_kg_per_kg: 0.002    # kg/kg, non-dimensionalises the humidity residual
-  # The network predicts W / humidity_output_scale and the trainer multiplies it back: 7e-3 kg/kg is
-  # three orders below an untrained network's output range, and the checkpoint records the factor so
-  # the serving side applies it too.
-  humidity_output_scale: 0.01
+  # Every output channel is trained as (physical - offset) / scale and multiplied back, from this
+  # table's own measured ranges (openings_physics.output_scaling): u/v/w 1 m/s, p 10 Pa,
+  # CO2 779/1204, T 4.2/21.2, W 0.00396/0.00729. The checkpoint carries the pair and the serving side
+  # applies the identical transform, so no channel is special-cased any more.
+  output_velocity_scale: 1.0   # m/s, conditioning only: the head is linear and may exceed it
+  pressure_scale: 10.0         # Pa
+  # How the three scalars are ventilated; exactly one of the two, never both.
+  #   `advected` (the default): no volumetric term. The window imposes its inlet value and the resolved
+  #     flow carries the air out through the doors - the physical closure.
+  #   `exchange`: the room-scale (Q/V)(phi_in - phi) is the only ventilation and the window imposes its
+  #     velocity only. Use it when the audit's decay gate (S8: k_eff / (Q/V) in [0.6, 1.4]) shows the
+  #     field cannot flush the room, and record why in the run's notes.
+  scalar_closure: advected
   # dW/dt + u.grad(W) - D_h lap(W) = m_gen/(rho V) + (Q/V)(W_out - W) - m_cond/(rho V)
   # m_gen is the people's latent output (`people.latent_kg_s` times the count); condensation stays zero.
   # Q/V is not a parameter - it is computed per point from the sampled window areas and velocities.
