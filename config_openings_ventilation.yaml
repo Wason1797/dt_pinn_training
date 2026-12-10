@@ -174,7 +174,7 @@ physics:
   t_alpha: 0.005           # m^2/s
   t_ref_scale: 5.0         # K, non-dimensionalises the energy residual
 
-max_iters: 30000    # 15 000 from scratch + 15 000 fine-tune (schedule.base_fraction 0.5)
+max_iters: 40000    # 20 000 from scratch + 20 000 fine-tune (schedule.base_fraction 0.5)
 evaluation:
   every: 10000
   people: [0, 40]
