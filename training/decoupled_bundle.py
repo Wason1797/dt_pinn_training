@@ -12,8 +12,9 @@ only servable if the module that rebuilds it is the one that trained it, and the
 from collections.abc import Mapping
 
 import torch
-from physicsnemo.models.mlp.fully_connected import FullyConnected
 from torch import nn
+
+from training.rff import build_network
 
 #: The three stages, in the order the serving side reads them.
 STAGES = ("flow", "co2", "humidity")
@@ -30,31 +31,13 @@ OUTPUT_LAYOUT = (
 )
 
 
-def _int(config: Mapping[str, object], key: str) -> int:
-    value = config[key]
-    if not isinstance(value, int):
-        raise ValueError(f"stage config {key!r} must be an int, got {type(value).__name__}")
-    return value
+def build_stage(config: Mapping[str, object]) -> nn.Module:
+    """One stage's network, from the ``model_config`` block the checkpoint carries.
 
-
-def _bool(config: Mapping[str, object], key: str) -> bool:
-    value = config.get(key, False)
-    if not isinstance(value, bool):
-        raise ValueError(f"stage config {key!r} must be a bool, got {type(value).__name__}")
-    return value
-
-
-def build_stage(config: Mapping[str, object]) -> FullyConnected:
-    """One stage's network, from the ``model_config`` block the checkpoint carries."""
-    return FullyConnected(
-        in_features=_int(config, "in_features"),
-        out_features=_int(config, "out_features"),
-        num_layers=_int(config, "num_layers"),
-        layer_size=_int(config, "layer_size"),
-        activation_fn=str(config.get("activation", "tanh")),
-        skip_connections=_bool(config, "skip_connections"),
-        weight_norm=_bool(config, "weight_norm"),
-    )
+    ``training.rff.build_network`` decides the shape: the plain MLP unless the block names a Fourier
+    backbone, so each stage carries whatever it was trained as and one bundle can mix them.
+    """
+    return build_network(dict(config))
 
 
 class DecoupledBundle(nn.Module):
@@ -68,7 +51,4 @@ class DecoupledBundle(nn.Module):
         """One stage's raw output; the caller applies that stage's own (scale, offset)."""
         if name not in self.stages:
             raise KeyError(f"unknown stage {name!r}; known stages: {STAGES}")
-        network = self.stages[name]
-        if not isinstance(network, FullyConnected):
-            raise TypeError(f"stage {name!r} is not a FullyConnected")
-        return network(features)
+        return self.stages[name](features)

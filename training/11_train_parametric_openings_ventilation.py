@@ -77,7 +77,6 @@ from torch.optim import Adam
 
 from physicsnemo.mesh.io import from_pyvista
 from physicsnemo.mesh.sampling import sample_random_points_on_cells
-from physicsnemo.models.mlp.fully_connected import FullyConnected
 from physicsnemo.nn import get_activation
 from physicsnemo.utils.logging import PythonLogger
 from training.checkpoint_utils import save_training_checkpoint
@@ -99,6 +98,7 @@ from training.openings_inputs import (
     probe_names,
 )
 from training.hard_bc import WallOpeningProjection, project_from_features
+from training.rff import backbone_meta, backbone_of, build_network
 from training.openings_sampling import (
     SealedHistogram,
     SealedSampling,
@@ -187,7 +187,9 @@ def load_checkpoint_local(
                 f"[{expected_arch.get('activation')}] model."
             )
         for key, want in expected_arch.items():
-            got = model_config.get(key)
+            got = model_config.get(key, "mlp" if key == "backbone" else None)
+            if got is None:  # a key a pre-RFF checkpoint never wrote
+                continue
             if got != want:
                 raise ValueError(
                     f"Checkpoint architecture mismatch on {key!r}: checkpoint has {got!r}, "
@@ -327,6 +329,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
 
     # ---------------------------------------------------------------- architecture
     arch_activation = str(cfg.arch.activation).lower()
+    arch_backbone = backbone_of({"backbone": cfg.arch.get("backbone", "mlp")})
+    arch_rff_features = int(cfg.arch.get("rff_features", 128))
+    arch_rff_scale = float(cfg.arch.get("rff_scale", 3.0))
+    arch_rff_seed = int(cfg.arch.get("rff_seed", 0))
     try:
         # Fail fast, before any STL I/O, with the full list of valid options
         get_activation(arch_activation)
@@ -1338,20 +1344,24 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"Output layout ({out_features} channels): {' '.join(build_output_layout())}"
     )
 
-    model = FullyConnected(
-        in_features=in_features,
-        out_features=out_features,
-        num_layers=arch_num_layers,  # HIDDEN layers; a separate linear head is added on top
-        layer_size=arch_layer_size,
-        activation_fn=arch_activation,  # bare lowercase string -> physicsnemo.nn.get_activation
-        skip_connections=skip_connections,
-        weight_norm=weight_norm,
-    ).to(device)
+    arch_config = {
+        "in_features": in_features,
+        "out_features": out_features,
+        "num_layers": arch_num_layers,  # HIDDEN layers; a separate linear head is added on top
+        "layer_size": arch_layer_size,
+        "activation": arch_activation,
+        "skip_connections": skip_connections,
+        "weight_norm": weight_norm,
+        **backbone_meta(arch_backbone, arch_rff_features, arch_rff_scale, arch_rff_seed),
+    }
+    model = build_network(arch_config).to(device)
 
     log.info(
-        f"Architecture: FullyConnected({in_features} -> {arch_num_layers} x {arch_layer_size} "
-        f"[{arch_activation}] -> {out_features}) | skip_connections={skip_connections}, "
-        f"weight_norm={weight_norm} | params={sum(p.numel() for p in model.parameters()):,}"
+        f"Architecture: {type(model).__name__}({in_features} -> {arch_num_layers} x "
+        f"{arch_layer_size} [{arch_activation}] -> {out_features}) | backbone={arch_backbone}"
+        f"{f' ({arch_rff_features} features, scale {arch_rff_scale:g})' if arch_backbone == 'rff' else ''}"
+        f", skip_connections={skip_connections}, weight_norm={weight_norm} "
+        f"| params={sum(p.numel() for p in model.parameters()):,}"
     )
     log.info(
         f"Envelope conditions: {'on' if projection is not None else 'off'}"
@@ -1364,15 +1374,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # scheduler_state_dict: None); loads use load_checkpoint_local, which has no scheduler
     # code path at all.
 
-    expected_arch = {
-        "in_features": in_features,
-        "out_features": out_features,
-        "num_layers": arch_num_layers,
-        "layer_size": arch_layer_size,
-        "activation": arch_activation,
-        "skip_connections": skip_connections,
-        "weight_norm": weight_norm,
-    }
+    expected_arch = dict(arch_config)
 
     def build_extra_meta() -> Dict[str, Any]:
         """Checkpoint metadata. Plain Python types only - never pickle a DictConfig, or every

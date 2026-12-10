@@ -22,6 +22,8 @@ from typing import Dict
 import torch
 from torch import nn
 
+from training.rff import RandomFourierEncoding, backbone_of
+
 #: Column of the caller's feature vector that carries time (x, y, z, t, ...).
 TIME_COLUMN = 3
 
@@ -38,6 +40,9 @@ class TimeInducedMLP(nn.Module):
         code_dim: int = 64,
         embedding_width: int = 32,
         activation: str = "tanh",
+        rff_features: int | None = None,
+        rff_scale: float = 3.0,
+        rff_seed: int = 0,
     ) -> None:
         super().__init__()
         if num_layers < 1:
@@ -56,7 +61,15 @@ class TimeInducedMLP(nn.Module):
         self.code_dim = code_dim
         self.embedding_width = embedding_width
 
-        sizes = [in_features - 1] + [layer_size] * num_layers + [out_features]
+        # The Fourier lift is optional and sits *inside* the backbone: the modulation still comes from
+        # the time column, and the stack still receives one vector per point.
+        self.encoder = (
+            None
+            if rff_features is None
+            else RandomFourierEncoding(in_features - 1, int(rff_features), float(rff_scale), int(rff_seed))
+        )
+        encoder_width = in_features - 1 if self.encoder is None else self.encoder.out_features
+        sizes = [encoder_width] + [layer_size] * num_layers + [out_features]
         self.linears = nn.ModuleList(
             [nn.Linear(sizes[index], sizes[index + 1]) for index in range(len(sizes) - 1)]
         )
@@ -90,6 +103,8 @@ class TimeInducedMLP(nn.Module):
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         code_value = self.code(features)
         hidden = self.spatial_columns(features)
+        if self.encoder is not None:
+            hidden = self.encoder(hidden)
         for index, layer in enumerate(self.linears):
             hidden = layer(hidden)
             if index < len(self.linears) - 1:
@@ -116,6 +131,7 @@ def time_induced_from_config(model_config: Dict) -> TimeInducedMLP:
         raise ValueError("model_config carries no time_induced block; refusing to guess the module")
     if bool(model_config.get("skip_connections", False)) or bool(model_config.get("weight_norm", False)):
         raise ValueError("skip_connections and weight_norm are not defined for the time-induced module")
+    backbone = backbone_of(model_config)
     return TimeInducedMLP(
         in_features=int(model_config["in_features"]),
         out_features=int(model_config["out_features"]),
@@ -124,4 +140,7 @@ def time_induced_from_config(model_config: Dict) -> TimeInducedMLP:
         code_dim=int(spec.get("code_dim", 64)),
         embedding_width=int(spec.get("embedding_width", 32)),
         activation=str(model_config.get("activation", "tanh")),
+        rff_features=int(model_config.get("rff_features", 128)) if backbone == "rff" else None,
+        rff_scale=float(model_config.get("rff_scale", 3.0)),
+        rff_seed=int(model_config.get("rff_seed", 0)),
     )

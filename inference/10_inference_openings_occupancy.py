@@ -111,19 +111,13 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
         )
         model: torch.nn.Module = time_induced_from_config(model_config)
     else:
+        from training.rff import build_network
+
+        model = build_network(model_config)
         print(
-            f"Rebuilding FullyConnected({in_features} -> {num_layers} x {layer_size} "
-            f"[{activation}] -> {out_features}), skip_connections={skip_connections}, "
-            f"weight_norm={weight_norm}"
-        )
-        model = FullyConnected(
-            in_features=in_features,
-            out_features=out_features,
-            num_layers=num_layers,
-            layer_size=layer_size,
-            activation_fn=activation,
-            skip_connections=skip_connections,
-            weight_norm=weight_norm,
+            f"Rebuilding {type(model).__name__}({in_features} -> {num_layers} x {layer_size} "
+            f"[{activation}] -> {out_features}), backbone={model_config.get('backbone', 'mlp')}, "
+            f"skip_connections={skip_connections}, weight_norm={weight_norm}"
         )
 
     model = model.to(device)

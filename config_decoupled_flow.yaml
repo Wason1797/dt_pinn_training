@@ -38,6 +38,14 @@ arch:
   activation: tanh
   skip_connections: false
   weight_norm: false
+  # Backbone: "mlp" is the plain stack every checkpoint written before this key carries. "rff" lifts the
+  # inputs with a frozen random Fourier projection (cos/sin of Wx, seeded) before the hidden layers, so
+  # the network can hold the inlet jet and the plume at scales a tanh stack smooths away. The lift is
+  # recorded in the checkpoint and is frozen, so a rebuild is the module that trained it.
+  backbone: mlp
+  rff_features: 128
+  rff_scale: 3.0
+  rff_seed: 0
 
 optimizer:
   lr: 1.0e-3
