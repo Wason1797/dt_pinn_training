@@ -139,7 +139,9 @@ physics:
   # measured speed. The condition is carried by the field itself inside a layer measured into the room
   # from each face, thinner than the 0.70 m probe standoff, so the interior and the tangential
   # component are free. A checkpoint trained with this is served with this.
-  hard_wall_bc: false
+  # On by default: a wall is impermeable, so the sound field is the default and `false` is the switch
+  # for reproducing a pre-projection baseline (wallx10 and every earlier family-11 run).
+  hard_wall_bc: true
   hard_wall_bc_layer_m: 0.30
   # The switch-on is smooth, not slow: an open opening starts at `inlet_floor` (1 mm/s) and reaches
   # its measured speed after `tanh(3t/tau_ramp)` - 0.83 of it at 20 ms, 0.995 at 50 ms. Every frame of
