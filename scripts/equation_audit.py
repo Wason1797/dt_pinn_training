@@ -462,7 +462,9 @@ def scalar_report(field: RoomField, scenario: Dict, t_max: float, resolution: in
 
 def gate(name: str, ok: bool, detail: str, results: List[Dict]) -> None:
     results.append({"gate": name, "ok": bool(ok), "detail": detail})
-    print(f"{'PASS' if ok else 'FAIL'} {name} | {detail}")
+    # GOOD/BAD, not PASS/FAIL: this is a physical verdict on a field, not a test suite result, and the
+    # operator reads the verdict first and the numbers second.
+    print(f"{'GOOD' if ok else 'BAD '} {name} | {detail}")
 
 
 def main() -> int:
@@ -738,9 +740,21 @@ def main() -> int:
         print(f"wrote {args.json}")
 
     failed = [row["gate"] for row in results if not row["ok"]]
-    print(f"\n{len(results) - len(failed)}/{len(results)} gates passed"
-          + (f"; failed: {', '.join(failed)}" if failed else ""))
-    return 1 if failed else 0
+    passed = len(results) - len(failed)
+    if failed:
+        print(
+            f"\nBAD  {passed}/{len(results)} gates passed. Failed: {', '.join(failed)}."
+        )
+        print(
+            "     Flow gates fail when the field is not the air (V1-V6, A1, A2); scalar gates fail "
+            "when what it carries is wrong (S3, S5-S8). Fix the flow first - the numbers are above."
+        )
+        return 1
+    print(
+        f"\nGOOD all {len(results)} gates passed: the equations, the walls and the openings are inside "
+        f"their tolerances, and CO2, temperature and humidity follow their budgets at this scenario."
+    )
+    return 0
 
 
 if __name__ == "__main__":

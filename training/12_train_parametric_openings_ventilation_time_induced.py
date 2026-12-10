@@ -2241,9 +2241,13 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
                 **measured,
             }
         )
+        # GOOD/BAD first: the operator scans the verdict, then the two numbers it is made of.
+        verdict = "GOOD" if passed == len(gates) else "BAD "
+        failures = [g["gate"].split()[0] for g in gates if not g["ok"]]
         print(
-            f"[eval {iteration}] people={int(people)}: {passed}/{len(gates)} gates | "
-            f"{detail.get('A1', '')[:58]} | {detail.get('V7', '')[:46]}"
+            f"[eval {iteration}] people={int(people)}: {verdict} {passed}/{len(gates)} gates"
+            + (f" (failed: {', '.join(failures)})" if failures else "")
+            + f" | {detail.get('A1', '')[:58]} | {detail.get('V7', '')[:46]}"
         )
     if rows:
         history = os.path.join(os.path.dirname(path), "audit_history.csv")
