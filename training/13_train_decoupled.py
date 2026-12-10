@@ -36,6 +36,7 @@ gives each opening its measured one (training/hard_bc.py), and stage 2 applies t
 frozen flow before the scalars read it.
 """
 
+import logging
 import os
 import signal
 import sys
@@ -4070,7 +4071,23 @@ def run_plan(
         trainer(stage_cfg, stage)
 
 
+def configure_logging() -> None:
+    """Send the trainers' INFO records to the console, as the hydra apps this file replaces did.
+
+    ``PythonLogger`` is only a thin wrapper over ``logging.getLogger``, and its file handler does not
+    raise the level: without a configured root handler every ``log.info`` (the stage plans, the
+    envelope regime, the completion line) is silently dropped.
+    """
+    logging.basicConfig(
+        level=logging.INFO,
+        format="[%(asctime)s][%(name)s][%(levelname)s] - %(message)s",
+        stream=sys.stdout,
+    )
+    logging.getLogger().setLevel(logging.INFO)
+
+
 def main(argv: list) -> int:
+    configure_logging()
     plan = parse(argv)
     print(f"family 13 | date {plan.run_date} | subdir {plan.subdir}")
     flow_cfg = load_stage_config(
