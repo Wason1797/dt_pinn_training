@@ -98,6 +98,7 @@ from training.openings_inputs import (
     build_output_layout,
     probe_names,
 )
+from training.hard_bc import WallOpeningProjection, project_from_features
 from training.openings_sampling import (
     SealedHistogram,
     SealedSampling,
@@ -437,6 +438,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     #     flow carries the air out through the doors.
     #   `exchange`: the room-scale (Q/V)(phi_in - phi) is the only ventilation and the window imposes
     #     its velocity only. The fallback for a run whose decay gate says the field cannot flush.
+    hard_wall_bc_enabled = bool(cfg.physics.get("hard_wall_bc", False))
+    hard_wall_bc_layer_m = float(cfg.physics.get("hard_wall_bc_layer_m", 0.30))
+
     scalar_closure = str(cfg.physics.get("scalar_closure") or "advected").lower()
     if scalar_closure not in ("exchange", "advected"):
         raise ValueError(
@@ -599,6 +603,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
 
     probes_cfg = cfg.get("probes") or {}
     explicit_probes = probes_cfg.get("explicit")
+    probe_standoff_m = float(probes_cfg.get("standoff", 0.70))
     probes = resolve_probe_positions(
         tuple(float(b) for b in bounds),
         window_bodies,
@@ -607,7 +612,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         if explicit_probes
         else None,
         drop_from_roof=float(probes_cfg.get("drop_from_roof", 0.33)),
-        standoff=float(probes_cfg.get("standoff", 0.70)),
+        standoff=probe_standoff_m,
     )
     log.info(f"Probe positions ({'explicit' if explicit_probes else 'derived'}):")
     for probe_index, (probe_x, probe_y, probe_z) in enumerate(probes, start=1):
@@ -1292,8 +1297,37 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     output_scale = torch.tensor(out_scale_list, device=device, dtype=torch.float32)
     output_offset = torch.tensor(out_offset_list, device=device, dtype=torch.float32)
 
+    # The envelope is impermeable and each opening admits its measured speed. Imposed on the field
+    # itself inside a layer of `hard_wall_bc_layer_m` measured into the room; the interior and the
+    # tangential component are untouched. A checkpoint trained with it must be served with it.
+    projection = (
+        WallOpeningProjection(
+            tuple(float(value) for value in bounds),
+            [list(body.bounds) for body in window_bodies],
+            [list(body.bounds) for body in door_bodies],
+            layer_m=hard_wall_bc_layer_m,
+            probe_standoff_m=probe_standoff_m,
+        ).to(device)
+        if hard_wall_bc_enabled
+        else None
+    )
+
     def forward(features: torch.Tensor) -> torch.Tensor:
-        return model(features) * output_scale + output_offset
+        out = model(features) * output_scale + output_offset
+        if projection is None:
+            return out
+        return project_from_features(
+            out,
+            features,
+            layout,
+            feature_scale,
+            feature_offset,
+            projection=projection,
+            num_windows=num_windows,
+            num_doors=num_doors,
+            tau_ramp=tau_ramp,
+            inlet_floor=inlet_floor,
+        )
 
     in_features = len(layout)
     out_features = len(
@@ -1318,6 +1352,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"Architecture: FullyConnected({in_features} -> {arch_num_layers} x {arch_layer_size} "
         f"[{arch_activation}] -> {out_features}) | skip_connections={skip_connections}, "
         f"weight_norm={weight_norm} | params={sum(p.numel() for p in model.parameters()):,}"
+    )
+    log.info(
+        f"Envelope conditions: {'on' if projection is not None else 'off'}"
+        f"{f' (layer {hard_wall_bc_layer_m:g} m)' if projection is not None else ''}"
     )
 
     optimizer = Adam(model.parameters(), lr=lr)
@@ -1362,6 +1400,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "door_bounds": [[float(x) for x in b.bounds] for b in door_bodies],
             "probe_positions": [[float(v) for v in point] for point in probes],
             "probe_source": "explicit" if explicit_probes else "derived",
+            "probe_standoff_m": probe_standoff_m,
             "probe_co2_ppm": [probe_co2_min, probe_co2_max],
             "probe_temperature_c": [probe_temperature_min, probe_temperature_max],
             "probe_humidity_pct": [probe_humidity_min, probe_humidity_max],
@@ -1418,6 +1457,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "face_flux": w_face_flux > 0.0,
             "tau_ramp": tau_ramp,
             "inlet_floor": inlet_floor,
+            "hard_wall_bc": projection is not None,
+            "hard_wall_bc_layer_m": hard_wall_bc_layer_m if projection is not None else None,
             "flat_lr": lr,
             "loss_weights": {
                 "phy": w_phy,
