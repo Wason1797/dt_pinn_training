@@ -201,6 +201,59 @@ def feature_scaling(
     return scales, offsets
 
 
+def output_scaling(
+    output_layout: Sequence[str],
+    probe_co2_ppm: Tuple[float, float] | None = None,
+    probe_temperature_c: Tuple[float, float] | None = None,
+    probe_humidity_ratio: Tuple[float, float] | None = None,
+    velocity_scale: float = 1.0,
+    pressure_scale: float = 10.0,
+) -> Tuple[List[float], List[float]]:
+    """Per-output ``(scale, offset)`` so that ``raw * scale + offset`` is the physical channel.
+
+    The mirror of :func:`feature_scaling`, for the same reason: one linear head emitting 0.0 for a
+    1 204 ppm room and 21.2 degC at once spends the first iterations learning two constants. The scalars
+    use their own measured range as ``(half, mid)`` - ``(c_ref, ambient)`` cannot express 1 983 ppm,
+    because a raw output of 1 would land on 1 420.
+
+    ``velocity_scale`` and ``pressure_scale`` are conditioning knobs, not bounds: the head is linear and
+    may exceed them.
+
+    The three scalar ranges are optional because a family need not emit every channel: family 13's stage
+    1 asks for five and passes only the temperature range. Requiring all three would force that trainer
+    to read ``probe_co2_ppm`` from a config that deliberately does not carry it, and a struct
+    ``DictConfig`` raises ``ConfigAttributeError`` on a missing key.
+    """
+    table: Dict[str, Tuple[float, float]] = {
+        "u": (velocity_scale, 0.0),
+        "v": (velocity_scale, 0.0),
+        "w": (velocity_scale, 0.0),
+        "p": (pressure_scale, 0.0),
+    }
+    for name, bounds in (
+        ("co2_ppm", probe_co2_ppm),
+        ("temperature_c", probe_temperature_c),
+        ("humidity_ratio", probe_humidity_ratio),
+    ):
+        if bounds is not None:
+            half = (bounds[1] - bounds[0]) / 2.0
+            table[name] = (half, (bounds[1] + bounds[0]) / 2.0)
+    scales: List[float] = []
+    offsets: List[float] = []
+    for name in output_layout:
+        if name not in table:
+            raise ValueError(
+                f"output {name!r} needs a range the caller did not pass "
+                f"(gave: {sorted(table)})"
+            )
+        scale, offset = table[name]
+        if float(scale) <= 0.0:
+            raise ValueError(f"output {name!r} has an empty scale {scale}")
+        scales.append(float(scale))
+        offsets.append(float(offset))
+    return scales, offsets
+
+
 def _grad(outputs: torch.Tensor, inputs: torch.Tensor) -> torch.Tensor:
     return torch.autograd.grad(
         outputs, inputs, grad_outputs=torch.ones_like(outputs), create_graph=True
@@ -245,7 +298,6 @@ def compute_mass_balance_residuals(
     temperature_source_k_s: torch.Tensor | float = 0.0,
     energy_exchange: torch.Tensor | None = None,
     scalar_exchange: bool = False,
-    scalar_form: str = "advective",
 ) -> Dict[str, torch.Tensor]:
     """Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.
 
@@ -267,16 +319,16 @@ def compute_mass_balance_residuals(
     given, the energy balance carries the same ventilation term as the moisture balance,
     ``(Q/V)(T_in - T)``. The default ``None`` adds nothing, which is what families 08-10 require.
 
-    ``scalar_form`` selects how the three scalars are transported. ``"advective"`` (the default, and
-    what families 08-10 were trained with) writes ``u.grad(c)``; ``"conservative"`` adds the missing
-    ``c div(u)`` so the residual is ``div(u c)``, which is the flux form. The two are identical where
-    the flow is divergence free, and the transport equations only conserve a scalar where it is, so a
-    family with a soft continuity residual must use the conservative form or it manufactures the
-    scalar at ``c div(u)``. Family 11 passes ``"conservative"``; the choice is recorded in the
-    checkpoint as ``scalar_form``.
+    The three scalars are carried in the **advective** form, ``u.grad(phi)``. The conservative form,
+    ``div(u phi) = u.grad(phi) + phi div(u)``, was tried and removed: it adds a term proportional to the
+    continuity *residual*, so wherever the flow is not exactly divergence free the optimiser can lower
+    the transport residual by raising ``phi`` - the equation then carries what reads as a source. One
+    caller, one form: there is no switch.
+
+    ``scalar_exchange`` turns the room-scale exchange of all three scalars on or off together. It is one
+    flag because the three balances answer one question - does this room exchange air at ``Q/V`` or not -
+    and a family that let CO2 exchange while its vapour did not was the bug this closes.
     """
-    if scalar_form not in ("advective", "conservative"):
-        raise ValueError(f"scalar_form must be 'advective' or 'conservative', got {scalar_form!r}")
     u = out[:, 0:1]
     v = out[:, 1:2]
     w = out[:, 2:3]
@@ -326,9 +378,6 @@ def compute_mass_balance_residuals(
     # 4. Flow residuals. Buoyancy acts on the vertical component only, linearised about T_ambient:
     #    warmer-than-ambient air accelerates upwards, colder air downwards.
     res_continuity = u_x + v_y + w_z
-    # div(u c) = u.grad(c) + c div(u). The second term is what the advective form drops: it is the
-    # room manufacturing the scalar wherever the (soft) continuity residual is not zero.
-    correction = res_continuity if scalar_form == "conservative" else torch.zeros_like(res_continuity)
     res_mom_x = u_t + u * u_x + v * u_y + w * u_z + (1.0 / rho) * p_x - nu * laplace_u
     res_mom_y = v_t + u * v_x + v * v_y + w * v_z + (1.0 / rho) * p_y - nu * laplace_v
     res_mom_z = (
@@ -342,8 +391,7 @@ def compute_mass_balance_residuals(
     )
 
     # 5. CO2 dispersion. `co2_source_ppm_s` is what the people exhale at each point, in ppm/s; it is
-    #    zero by default, which reproduces the sourceless equation exactly. `c * correction` turns the
-    #    advective form into the conservative one when the caller asks for it.
+    #    zero by default, which reproduces the sourceless equation exactly.
     #
     #    `scalar_exchange` adds the room-scale exchange with the inlet air, `(Q/V)(c_in - c)`: the same
     #    term the energy balance carries for heat (`energy_exchange`) and the moisture balance carries
@@ -361,7 +409,6 @@ def compute_mass_balance_residuals(
         + u * c_x
         + v * c_y
         + w * c_z
-        + c * correction
         - D * laplace_c
         - co2_source_ppm_s
         - exchange_co2
@@ -381,7 +428,6 @@ def compute_mass_balance_residuals(
         + u * temperature_x
         + v * temperature_y
         + w * temperature_z
-        + temperature * correction
         - alpha * laplace_temperature
         - temperature_source_k_s
         - exchange
@@ -394,13 +440,16 @@ def compute_mass_balance_residuals(
         + u * humidity_x
         + v * humidity_y
         + w * humidity_z
-        + humidity * correction
         - humidity_diffusivity * laplace_humidity
     )
     generation = moisture_generation_kg_s / (rho * room_volume_m3)
     removal = condensation_kg_s / (rho * room_volume_m3)
-    exchange = ventilation * (outdoor_ratio - humidity)
-    res_humidity = (transport_h - generation - exchange + removal) / humidity_ref
+    # Gated by the same flag as CO2 and energy: the three balances agree about whether the room
+    # exchanges air, or none of them do.
+    exchange_h = (
+        ventilation * (outdoor_ratio - humidity) if scalar_exchange else 0.0
+    )
+    res_humidity = (transport_h - generation - exchange_h + removal) / humidity_ref
 
     return {
         "continuity": res_continuity,
@@ -431,6 +480,55 @@ def wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor) -> Dict[st
     normal_speed = torch.sum(velocity * normals, dim=1, keepdim=True)
     tangential = velocity - normal_speed * normals
     return {"normal": normal_speed, "tangential": tangential}
+
+
+def wall_scalar_flux(
+    phi: torch.Tensor,
+    coords: torch.Tensor,
+    normals: torch.Tensor,
+    ref_scale: float,
+) -> torch.Tensor:
+    """``mean((grad(phi) . n / ref_scale)^2)``: zero normal flux for one scalar, at the given wall points.
+
+    ``normals`` is (n, 3), one unit normal per point, and the term is invariant to its sign. Family 13's
+    stage 2 calls this with its one-channel field; :func:`wall_scalar_flux_residuals` calls it once per
+    channel of the seven-channel field.
+
+    Without this nothing in the objective objects to a scalar diffusing through a wall, whatever the
+    transport form: a field can then create its own CO2 at a solid surface and the equations stay quiet.
+    """
+    grad_phi = _grad(phi, coords)
+    normal_flux = torch.sum(grad_phi * normals, dim=1, keepdim=True)
+    return torch.mean((normal_flux / ref_scale) ** 2)
+
+
+def wall_scalar_flux_residuals(
+    out: torch.Tensor,
+    coords: torch.Tensor,
+    normals: torch.Tensor,
+    c_ref: float = 1000.0,
+    t_ref: float = 5.0,
+    humidity_ref: float = 0.002,
+    channels: Tuple[str, ...] = ("co2", "temperature", "humidity"),
+) -> Dict[str, torch.Tensor]:
+    """One residual per scalar: ``grad(phi) . n = 0`` on a solid wall.
+
+    A wall is impermeable, and no wall U-value is measured, so it is treated as adiabatic too. The
+    residual is non-dimensionalised by the same reference its own balance uses, so the three terms are
+    comparable and read 1.0 where a 100 %-scale gradient crosses the wall.
+    """
+    mapping = {
+        "co2": (4, c_ref),
+        "temperature": (TEMPERATURE_CHANNEL, t_ref),
+        "humidity": (HUMIDITY_CHANNEL, humidity_ref),
+    }
+    residuals: Dict[str, torch.Tensor] = {}
+    for name in channels:
+        index, reference = mapping[name]
+        residuals[f"wall_flux_{name}"] = wall_scalar_flux(
+            out[:, index : index + 1], coords, normals, reference
+        )
+    return residuals
 
 
 """Speed an open opening starts at, in m/s. Not zero: see :func:`opening_target`."""
@@ -474,16 +572,51 @@ def inlet_ramp(t: torch.Tensor, tau_ramp: float) -> torch.Tensor:
     return torch.tanh(3.0 * t / tau_ramp)
 
 
+def window_scalar_residuals(
+    phi: torch.Tensor,
+    coords: torch.Tensor,
+    velocity: torch.Tensor,
+    inlet_phi: torch.Tensor | None,
+    ref_scale: float,
+    gate_velocity: float = 0.1,
+    normal_axis: int = 1,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``(inlet, sealed)`` for one scalar on a window plane, gated by the window's own speed.
+
+    ``gate = velocity / (velocity + gate_velocity)`` picks the state: an open window imposes
+    ``inlet_phi``, a shut one imposes zero normal diffusive flux. ``inlet_phi=None`` drops the inlet term
+    - an exact zero, so a loss sum is unchanged - which is what a family that closes the room through
+    the room-scale exchange passes. Windows are Y-normal here (y ~ 8.84-9.01), so the normal derivative
+    is ``d/dy``.
+
+    One scalar, not a seven-channel row: family 13's stage 2 has a one-channel network per scalar, and
+    :func:`window_boundary_residuals` is this function three times over.
+    """
+    grad_phi = _grad(phi, coords)
+    d_phi = grad_phi[:, normal_axis : normal_axis + 1]
+    gate = velocity / (velocity + gate_velocity)
+    zero = torch.zeros((), device=phi.device)
+    inlet = (
+        zero
+        if inlet_phi is None
+        else torch.mean(gate * ((phi - inlet_phi) / ref_scale) ** 2)
+    )
+    sealed = torch.mean((1.0 - gate) * (d_phi / ref_scale) ** 2)
+    return inlet, sealed
+
+
 def window_boundary_residuals(
     out: torch.Tensor,
     coords: torch.Tensor,
     velocity: torch.Tensor,
     target_velocity: torch.Tensor,
-    inlet_co2: torch.Tensor,
+    inlet_co2: torch.Tensor | None = None,
     gate_velocity: float = 0.1,
     c_ref: float = 1000.0,
     inlet_temperature: torch.Tensor | None = None,
     t_ref: float = 5.0,
+    inlet_humidity: torch.Tensor | None = None,
+    humidity_ref: float = 0.002,
 ) -> Dict[str, torch.Tensor]:
     """Window residuals for both states, as one smooth expression with no state flag.
 
@@ -491,37 +624,50 @@ def window_boundary_residuals(
     -Y, which is what ``out[:, 1:2] + target_velocity`` enforces. A closed window is `velocity = 0`,
     and the same expression then pins the wall exactly:
 
-    * inflow - normal velocity is `-velocity * inlet_ramp(t)`, CO2 and temperature are the
-      measured values at that probe. ``inlet_ramp`` is 1 everywhere unless the family asks for a
-      spin-up (`tau_ramp > 0`): an open opening admits its measured speed from t = 0.
+    * inflow - normal velocity is `-velocity * inlet_ramp(t)`, and each scalar is the measured value at
+      that probe. ``inlet_ramp`` is 1 everywhere unless the family asks for a spin-up (`tau_ramp > 0`):
+      an open opening admits its measured speed from t = 0.
     * closed - the same targets are exactly 0 and the opening admits no air
 
-    ``inlet_co2`` is the window's own probe column: the sensor sits 70 cm inside the glass, so one
-    measurement answers both "what is the concentration at this opening" and "what is entering".
+    Every inlet value is optional and defaults to None, which contributes zero: a family that closes the
+    room through the room-scale exchange (``physics.scalar_closure: exchange``) passes none of them, and
+    a family that carries the scalars on the resolved flow passes all three. Passing an inlet *and*
+    turning the exchange on would ventilate the room at twice its air-change rate - the decay gate S8
+    measures exactly that.
 
-    `gate = velocity / (velocity + gate_velocity)` scales both inlet conditions, because a wall does
-    not admit outside air while a window open a crack still does: 0 exactly at zero velocity, 0.5 at
-    `gate_velocity`, ~0.9 at 1 m/s. Windows are Y-normal here (y ~ 8.84), so the normal derivative is
-    `d/dy`. ``inlet_temperature`` is the probe's temperature; ``t_ref`` non-dimensionalises the term
-    the same way it does in the energy residual.
+    ``inlet_co2`` is the ambient concentration (``physics.ambient_co2_ppm``), not the window's own probe:
+    that sensor stands 70 cm inside the glass and reports the room. ``inlet_temperature`` and
+    ``inlet_humidity`` are the window probe's own readings, because nothing measures the outdoor air
+    there. Each is non-dimensionalised by its own reference.
     """
-    c = out[:, 4:5]
-    grad_c = torch.autograd.grad(c, coords, grad_outputs=torch.ones_like(c), create_graph=True)[0]
-    dc_dy = grad_c[:, 1:2]
-    gate = velocity / (velocity + gate_velocity)
-    temperature = out[:, TEMPERATURE_CHANNEL : TEMPERATURE_CHANNEL + 1]
-    inlet_temperature_loss = (
-        torch.zeros((), device=out.device)
-        if inlet_temperature is None
-        else torch.mean(gate * ((temperature - inlet_temperature) / t_ref) ** 2)
+    inlet_c, sealed_c = window_scalar_residuals(
+        out[:, 4:5], coords, velocity, inlet_co2, c_ref, gate_velocity
     )
-
+    inlet_t, sealed_t = window_scalar_residuals(
+        out[:, TEMPERATURE_CHANNEL : TEMPERATURE_CHANNEL + 1],
+        coords,
+        velocity,
+        inlet_temperature,
+        t_ref,
+        gate_velocity,
+    )
+    inlet_w, sealed_w = window_scalar_residuals(
+        out[:, HUMIDITY_CHANNEL : HUMIDITY_CHANNEL + 1],
+        coords,
+        velocity,
+        inlet_humidity,
+        humidity_ref,
+        gate_velocity,
+    )
     return {
         "tangential": torch.mean(out[:, 0:1] ** 2) + torch.mean(out[:, 2:3] ** 2),
         "normal": torch.mean((out[:, 1:2] + target_velocity) ** 2),
-        "inlet_co2": torch.mean(gate * ((c - inlet_co2) / c_ref) ** 2),
-        "inlet_temperature": inlet_temperature_loss,
-        "sealed_co2": torch.mean((1.0 - gate) * (dc_dy / c_ref) ** 2),
+        "inlet_co2": inlet_c,
+        "inlet_temperature": inlet_t,
+        "inlet_humidity": inlet_w,
+        "sealed_co2": sealed_c,
+        "sealed_temperature": sealed_t,
+        "sealed_humidity": sealed_w,
     }
 
 
@@ -541,3 +687,122 @@ def door_boundary_residuals(
         "normal": torch.mean((out[:, 1:2] + target_velocity) ** 2),
         "outlet_pressure": torch.mean((out[:, 3:4] / 100.0) ** 2),
     }
+
+
+def compute_flow_thermal_residuals(
+    coords: torch.Tensor,
+    t: torch.Tensor,
+    out: torch.Tensor,
+    nu: float,
+    rho: float,
+    beta: float,
+    t_ambient: float,
+    alpha: float,
+    t_ref: float,
+    ventilation: torch.Tensor,
+    temperature_source_k_s: torch.Tensor | float = 0.0,
+    energy_exchange: torch.Tensor | float | None = None,
+) -> Dict[str, torch.Tensor]:
+    """Stage 1 of family 13: continuity, momentum (Boussinesq) and advective energy.
+
+    ``out`` has five channels: u, v, w, p, T. The concentrations are not here at all - that is the point
+    of the split - but temperature is a *solved* field, not a passive scalar: it keeps its full balance,
+    including the room-scale exchange ``(Q/V)(T_in - T)``, and its own wall and window conditions. A
+    stage that solves energy and gives it no boundary leaves T free to drift and to leak through walls.
+
+    ``ventilation`` is the air-change rate ``Q/V`` (1/s) per point and ``energy_exchange`` the
+    temperature of the air entering there. ``None`` adds nothing: that is the ``advective`` closure,
+    where the window imposes ``T_in`` through :func:`window_scalar_residuals` instead.
+    """
+    u, v, w, p, T = out[:, 0:1], out[:, 1:2], out[:, 2:3], out[:, 3:4], out[:, 4:5]
+    ones = torch.ones_like(u)
+    u_t, v_t, w_t, T_t = _grad(u, t), _grad(v, t), _grad(w, t), _grad(T, t)
+    gu, gv, gw, gp, gT = (
+        _grad(u, coords),
+        _grad(v, coords),
+        _grad(w, coords),
+        _grad(p, coords),
+        _grad(T, coords),
+    )
+    res_continuity = gu[:, 0:1] + gv[:, 1:2] + gw[:, 2:3]
+    res_mom_x = (
+        u_t
+        + u * gu[:, 0:1]
+        + v * gu[:, 1:2]
+        + w * gu[:, 2:3]
+        + (1.0 / rho) * gp[:, 0:1]
+        - nu * _laplacian(u, coords, ones)
+    )
+    res_mom_y = (
+        v_t
+        + u * gv[:, 0:1]
+        + v * gv[:, 1:2]
+        + w * gv[:, 2:3]
+        + (1.0 / rho) * gp[:, 1:2]
+        - nu * _laplacian(v, coords, ones)
+    )
+    res_mom_z = (
+        w_t
+        + u * gw[:, 0:1]
+        + v * gw[:, 1:2]
+        + w * gw[:, 2:3]
+        + (1.0 / rho) * gp[:, 2:3]
+        - nu * _laplacian(w, coords, ones)
+        - beta * (T - t_ambient)
+    )
+    exchange = (
+        torch.zeros_like(T)
+        if energy_exchange is None
+        else ventilation * (energy_exchange - T)
+    )
+    res_energy = (
+        T_t
+        + u * gT[:, 0:1]
+        + v * gT[:, 1:2]
+        + w * gT[:, 2:3]
+        - alpha * _laplacian(T, coords, ones)
+        - temperature_source_k_s
+        - exchange
+    ) / t_ref
+    return {
+        "continuity": res_continuity,
+        "momentum_x": res_mom_x,
+        "momentum_y": res_mom_y,
+        "momentum_z": res_mom_z,
+        "energy": res_energy,
+    }
+
+
+def compute_passive_scalar_residual(
+    coords: torch.Tensor,
+    t: torch.Tensor,
+    phi: torch.Tensor,
+    velocity_uvw: torch.Tensor,
+    diffusivity: float,
+    source: torch.Tensor | float,
+    ref_scale: float,
+    sink: torch.Tensor | float = 0.0,
+) -> torch.Tensor:
+    """Stage 2 of family 13: advection-diffusion of one scalar in a frozen flow.
+
+    ``velocity_uvw`` is (n, 3) and must be detached (``torch.no_grad()`` at the query): the flow is a
+    boundary condition of this stage, not a parameter to differentiate. ``phi`` must still carry its own
+    graph, and ``coords``/``t`` must be the leaves its features were built from.
+
+    ``sink`` is subtracted like ``source``, so it lands on the *right-hand side* of
+    ``phi_t + u.grad(phi) - D lap(phi) = source + sink``. The room-scale exchange therefore passes
+    ``sink = (Q/V)(phi_in - phi)`` - toward the inlet - and ``0.0`` reproduces the pure equation exactly.
+    ``ref_scale`` non-dimensionalises the residual (``c_ref`` for CO2, ``humidity_ref`` for vapour).
+    """
+    ones = torch.ones_like(phi)
+    g_phi = _grad(phi, coords)
+    u, v, w = velocity_uvw[:, 0:1], velocity_uvw[:, 1:2], velocity_uvw[:, 2:3]
+    return (
+        _grad(phi, t)
+        + u * g_phi[:, 0:1]
+        + v * g_phi[:, 1:2]
+        + w * g_phi[:, 2:3]
+        - diffusivity * _laplacian(phi, coords, ones)
+        - source
+        - sink
+    ) / ref_scale

@@ -356,7 +356,11 @@ def check_residual_magnitude() -> None:
     ventilation = torch.full((256, 1), 0.002, dtype=torch.float32)
     outdoor_ratio = torch.full((256, 1), 0.008, dtype=torch.float32)
 
-    def residuals_for(field: "torch.Tensor", ventilation_rate: "torch.Tensor" = ventilation):
+    def residuals_for(
+        field: "torch.Tensor",
+        ventilation_rate: "torch.Tensor" = ventilation,
+        scalar_exchange: bool = False,
+    ):
         return compute_mass_balance_residuals(
             coords=coords,
             t=t,
@@ -376,6 +380,7 @@ def check_residual_magnitude() -> None:
             alpha=0.005,
             t_ref=5.0,
             c_ref=1000.0,
+            scalar_exchange=scalar_exchange,
         )
 
     residuals = residuals_for(out)
@@ -438,13 +443,27 @@ def check_residual_magnitude() -> None:
         f"max |delta| = {humidity_delta:.2e}",
     )
 
-    # The moisture balance exchanges with the ventilation, so the air-change rate must matter.
-    vented = residuals_for(out, ventilation_rate=torch.full((256, 1), 0.05, dtype=torch.float32))
+    # The three scalars exchange with the room's air at one switch: with it on, the air-change rate
+    # must move the humidity balance; with it off (the default, and what every pre-existing checkpoint
+    # keeps) it must not touch any of them. The second half is the contract that stopped CO2 exchanging
+    # while its vapour did not.
+    faster = torch.full((256, 1), 0.05, dtype=torch.float32)
+    vented = residuals_for(out, ventilation_rate=faster, scalar_exchange=True)
     vent_delta = float(torch.max(torch.abs(vented["humidity"] - residuals["humidity"])).detach())
     check(
-        "a ten-fold higher air-change rate changes the humidity residual",
+        "with scalar_exchange on, a ten-fold higher air-change rate changes the humidity residual",
         vent_delta > 1e-3,
         f"max |delta| = {vent_delta:.3f}",
+    )
+    gated_off = residuals_for(out, ventilation_rate=faster, scalar_exchange=False)
+    quiet = {
+        name: float(torch.max(torch.abs(gated_off[name] - residuals[name])).detach())
+        for name in ("transport", "energy", "humidity")
+    }
+    check(
+        "with scalar_exchange off, the air-change rate touches no scalar",
+        all(delta < 1e-12 for delta in quiet.values()),
+        str({name: f"{delta:.1e}" for name, delta in quiet.items()}),
     )
 
 
