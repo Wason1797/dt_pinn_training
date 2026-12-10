@@ -54,6 +54,7 @@ if REPO_ROOT not in sys.path:
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
 from training.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
+from training.openings_physics import HUMIDITY_CHANNEL
 
 
 def select_device(requested_device: str = "auto") -> torch.device:
@@ -127,32 +128,75 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
     model = model.to(device)
     model.load_state_dict(state_dict)
     model.eval()
-    # Applied after both branches: the humidity channel is predicted as W / scale and every consumer
-    # (audit, exporters) needs the physical kg/kg, not just the FullyConnected path.
-    humidity_scale = metadata.get("humidity_output_scale")
-    if humidity_scale is not None:
-        model = _ScaledHumidity(model, float(humidity_scale))
+    # Applied after both branches: the head's last layer is linear per channel, and every consumer
+    # (audit, exporters) needs the physical units, not just the FullyConnected path.
+    model = output_transform(model, metadata, out_features)
     return model, metadata
 
 
-class _ScaledHumidity(torch.nn.Module):
-    """Undo the trainer's humidity-output scaling: channel 6 was trained as W / scale.
+class _OutputTransform(torch.nn.Module):
+    """Undo the trainer's output scaling: ``physical = raw * scale + offset``, per channel.
 
-    ``in_features`` is carried through as well as ``out_features``: the caller validates the
-    checkpoint's layout against the rebuilt network, and a wrapper that hides the input width makes
-    that check fail with an ``AttributeError`` on every scaled checkpoint.
+    A checkpoint written after the output table declares ``output_scale``/``output_offset``, one pair per
+    ``output_layout`` channel. The older ones declare ``humidity_output_scale`` alone, which is the same
+    transform with a scale of 1, an offset of 0 and every other channel untouched.
+
+    ``nn.Module`` and not a plain class: every caller does ``model(features)``.
     """
 
-    def __init__(self, network: FullyConnected, scale: float) -> None:
+    def __init__(
+        self, network: torch.nn.Module, scale: np.ndarray, offset: np.ndarray
+    ) -> None:
         super().__init__()
         self.network = network
-        self.scale = scale
-        self.in_features = network.in_features
-        self.out_features = network.out_features
+        # ``getattr``, not ``network.in_features``: the verify script wraps ``torch.nn.Identity`` to
+        # test the arithmetic alone, and a hard attribute read makes that test crash before it asserts.
+        # The widths are re-exposed because the caller validates the checkpoint's layout against the
+        # network it rebuilt, and a wrapper that hides them fails that check with an AttributeError.
+        self.in_features = getattr(network, "in_features", None)
+        self.out_features = getattr(network, "out_features", None)
+        self.register_buffer(
+            "scale", torch.as_tensor(scale.reshape(1, -1), dtype=torch.float32)
+        )
+        self.register_buffer(
+            "offset", torch.as_tensor(offset.reshape(1, -1), dtype=torch.float32)
+        )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         out = self.network(features)
-        return torch.cat([out[:, :6], out[:, 6:7] * self.scale], dim=1)
+        # The wrapper is built after ``model.to(device)``, so its buffers start on the CPU. `.to` is a
+        # no-op once they match, and this is seven floats wide.
+        return out * self.scale.to(out.device) + self.offset.to(out.device)
+
+
+def output_transform(
+    network: torch.nn.Module, metadata: Dict, channels: int
+) -> torch.nn.Module:
+    """The transform the checkpoint declares, or the network unchanged when it declares none."""
+    scale = metadata.get("output_scale")
+    offset = metadata.get("output_offset")
+    if scale is not None and offset is not None:
+        if len(scale) != channels or len(offset) != channels:
+            raise ValueError(
+                f"output_scale declares {len(scale)} channels but the network has {channels}"
+            )
+        return _OutputTransform(
+            network,
+            np.asarray(scale, dtype=np.float32),
+            np.asarray(offset, dtype=np.float32),
+        )
+    legacy = metadata.get("humidity_output_scale")
+    if legacy is not None:
+        scale = np.ones(channels, dtype=np.float32)
+        offset = np.zeros(channels, dtype=np.float32)
+        scale[HUMIDITY_CHANNEL] = float(legacy)
+        print(
+            f"  (legacy humidity_output_scale {float(legacy)}: scaling "
+            f"channel {HUMIDITY_CHANNEL} only)"
+        )
+        return _OutputTransform(network, scale, offset)
+    print("  (no output_scale in the checkpoint: the head's raw output is the physical channel)")
+    return network
 
 
 def layout_of(metadata: Dict, in_features: int) -> List[str]:

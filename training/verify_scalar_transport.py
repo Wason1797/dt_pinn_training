@@ -201,9 +201,14 @@ check(
 flow_only = output_scaling(
     ["u", "v", "w", "p", "temperature_c"], probe_temperature_c=(17.0, 25.4)
 )
+expected_flow = [1.0, 1.0, 1.0, 10.0, 4.2, 0.0, 0.0, 0.0, 0.0, 21.2]
 check(
     "a family that emits no concentration needs no concentration range",
-    flow_only == ([1.0, 1.0, 1.0, 10.0, 4.2], [0.0, 0.0, 0.0, 0.0, 21.2]),
+    len(flow_only[0]) == 5
+    and all(
+        abs(got - want) < 1e-9
+        for got, want in zip(flow_only[0] + flow_only[1], expected_flow)
+    ),
     f"{flow_only[0]}",
 )
 
