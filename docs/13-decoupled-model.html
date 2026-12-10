@@ -1,0 +1,232 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>The decoupled model</title>
+<style>
+:root{
+  --ink:#16202b; --muted:#55636f; --line:#dde4eb; --bg:#fff; --panel:#f5f8fa;
+  --accent:#0f6b62; --accent-soft:#e7f3f1; --warn:#9a4b07; --warn-soft:#fdf4e9;
+  --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;
+}
+*{box-sizing:border-box}
+html{scroll-behavior:smooth}
+body{margin:0;background:var(--bg);color:var(--ink);
+  font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+.wrap{max-width:1200px;margin:0 auto;padding:0 26px;display:grid;
+  grid-template-columns:236px minmax(0,1fr);gap:40px}
+nav{position:sticky;top:0;align-self:start;padding:26px 0;font-size:13px}
+nav .brand{font-weight:700;margin-bottom:12px;font-size:13.5px}
+nav a{display:block;color:var(--muted);text-decoration:none;padding:3px 0 3px 10px;
+  border-left:2px solid transparent}
+nav a:hover{color:var(--accent);border-left-color:var(--accent)}
+main{padding:30px 0 90px;min-width:0}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px;letter-spacing:-.01em}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:40px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:24px 0 6px}
+p{margin:9px 0}
+ul,ol{margin:9px 0;padding-left:22px}
+li{margin:5px 0}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);
+  border:1px solid var(--line);border-radius:4px;padding:1px 4px}
+pre{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:12px 14px;overflow-x:auto;font-size:12.5px;line-height:1.5}
+pre code{background:none;border:0;padding:0}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+caption{caption-side:top;text-align:left;color:var(--muted);font-size:12.5px;padding:0 0 6px}
+td.tight code{white-space:nowrap}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;
+  padding:13px 16px;margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;
+  font-size:16px;line-height:2.05;overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+  letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.frac{display:inline-flex;flex-direction:column;vertical-align:.12em;text-align:center;
+  margin:0 .16em;font-size:.94em}
+.frac .num{padding:0 .3em;border-bottom:1px solid var(--ink)}
+.frac .den{padding:0 .3em}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.warn{border-left:3px solid var(--warn);background:var(--warn-soft);
+  padding:9px 13px;border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+.fn{border:1px solid var(--line);border-radius:8px;padding:11px 14px;margin:10px 0}
+.fn h4{margin:0;font-family:var(--mono);font-size:13px;font-weight:600;
+  color:var(--accent);word-break:break-word}
+.fn dl{display:grid;grid-template-columns:74px minmax(0,1fr);gap:2px 12px;
+  margin:7px 0 0;font-size:13.8px}
+.fn dt{color:var(--muted);font-size:11px;text-transform:uppercase;letter-spacing:.04em;
+  padding-top:3px}
+.fn dd{margin:0}
+.pipe{display:flex;flex-wrap:wrap;gap:7px;align-items:center;margin:14px 0;font-size:12.8px}
+.pipe span{background:var(--panel);border:1px solid var(--line);border-radius:999px;
+  padding:4px 11px}
+.pipe b{color:var(--muted);font-weight:400}
+@media (max-width:900px){
+  .wrap{grid-template-columns:1fr;gap:0}
+  nav{position:static;border-bottom:1px solid var(--line);padding:14px 0}
+  nav a{display:inline-block;border-left:0;padding:2px 10px 2px 0}
+}
+@media print{nav{display:none}.wrap{grid-template-columns:1fr}}
+</style>
+</head>
+<body>
+<div class="wrap">
+<nav>
+<div class="brand">Family 13</div>
+<a href="#why">1. Why two stages</a>
+<a href="#layouts">2. The three layouts</a>
+<a href="#flow">3. Stage 1: flow and heat</a>
+<a href="#scalars">4. Stage 2: passive scalars</a>
+<a href="#checkpoint">5. The checkpoint</a>
+<a href="#serving">6. Serving</a>
+<a href="#limits">7. What this does not claim</a>
+</nav>
+<main>
+
+<h1>The decoupled model</h1>
+<p class="sub">Flow and heat in one network, each scalar in its own, coupled through a frozen velocity
+field. 22 columns per network, seven channels out, one checkpoint file.</p>
+
+<table>
+<caption>The words this document uses</caption>
+<tbody>
+<tr><th>Term</th><th>Meaning</th></tr>
+<tr><td>stage</td><td>One network with its own inputs, outputs and scaling. This family has three.</td></tr>
+<tr><td>passive scalar</td><td>A quantity the flow carries but does not push back on: CO2, water vapour.</td></tr>
+<tr><td>frozen flow</td><td>Stage 1's weights do not change while stage 2 trains, and its velocity is
+detached, so no gradient flows back into it.</td></tr>
+<tr><td>closure</td><td>How the room is ventilated: by the resolved flow (<code>advected</code>) or by a
+room-scale exchange term (<code>exchange</code>). Exactly one applies.</td></tr>
+<tr><td>humidity ratio</td><td><i>W</i>, kg of water per kg of dry air. Linear in mass; %RH is not.</td></tr>
+</tbody>
+</table>
+
+<h2 id="why">1. Why two stages</h2>
+
+<p>Families 08 to 12 train one network on all seven channels. That has one cost: the optimiser has to
+satisfy the momentum equations and the scalar balances with the same parameters, and the scalar residuals
+are cheaper to lower than the momentum residual, so the scalars win the argument. A CO2 field that invents
+itself at the walls lowers the transport residual, and nothing in a single loss can tell that apart from a
+flow that carries it.</p>
+
+<p>This family separates the two questions. Stage 1 learns the field that carries the air. Stage 2 learns
+what that air carries, with the velocity a fixed input. A scalar network cannot alter the flow, so it
+cannot invent air either.</p>
+
+<h2 id="layouts">2. The three layouts</h2>
+
+<table>
+<caption>22 columns each, built by <code>build_flow_layout</code> and <code>build_scalar_layout</code></caption>
+<tbody>
+<tr><th>Stage</th><th>Columns</th><th>Output</th></tr>
+<tr><td>flow</td><td><code>x, y, z, t</code>, six window velocities, two door velocities, nine probe
+temperatures, <code>n_people</code></td><td><code>u, v, w, p, temperature_c</code></td></tr>
+<tr><td>co2</td><td><code>x, y, z, t</code>, the same eight velocities, nine probe CO2 readings,
+<code>n_people</code></td><td><code>co2_ppm</code></td></tr>
+<tr><td>humidity</td><td><code>x, y, z, t</code>, the same eight velocities, nine humidity <b>ratios</b>,
+<code>n_people</code></td><td><code>humidity_ratio</code></td></tr>
+</tbody>
+</table>
+
+<p>Each stage sees the opening <em>speeds</em> because an open window is where its inlet value is imposed,
+and its own nine probe readings because that is the measured state at <i>t</i> = 0. The humidity stage is
+trained on <i>W</i> and not on %RH: 50 %RH is 0.0060 kg/kg at 17 &deg;C and 0.0100 at 25 &deg;C, so a
+network fed RH would be asked to hit a target its input does not determine. The ratio is derived from the
+measured pair, in the trainer and in the serving class alike.</p>
+
+<h2 id="flow">3. Stage 1: flow and heat</h2>
+
+<div class="eq">
+<span class="tag">Continuity and momentum</span>
+&nabla;&middot;<i>u</i> = 0<br>
+&part;<sub>t</sub><i>u</i> + <i>u</i>&middot;&nabla;<i>u</i> = &minus;&nabla;<i>p</i>/&rho; + &nu;&nabla;&sup2;<i>u</i> + <i>g</i>&beta;(<i>T</i> &minus; <i>T</i><sub>amb</sub>)
+</div>
+
+<div class="eq">
+<span class="tag">Energy</span>
+&part;<sub>t</sub><i>T</i> + <i>u</i>&middot;&nabla;<i>T</i> &minus; &alpha;&nabla;&sup2;<i>T</i>
+= <i>S</i><sub>T</sub> + (<i>Q</i>/<i>V</i>)(<i>T</i><sub>in</sub> &minus; <i>T</i>)
+</div>
+
+<p>Temperature is a <b>solved</b> field here, not a passive scalar: it drives buoyancy, so it keeps its
+full balance, its source (<code>n_people</code> at 75 W each, placed at the seated zone) and its own
+conditions. It carries zero normal flux at a solid wall, and at a window it is either pinned to the
+window's measured temperature (<code>advected</code>) or exchanged through the room-scale term above
+(<code>exchange</code>). A stage that solves energy and gives it no boundary leaves temperature free to
+drift and to leak through the walls.</p>
+
+<h2 id="scalars">4. Stage 2: passive scalars</h2>
+
+<div class="eq">
+<span class="tag">One scalar, advective form</span>
+&part;<sub>t</sub>&phi; + <i>u</i><sub>frozen</sub>&middot;&nabla;&phi; &minus; <i>D</i>&nabla;&sup2;&phi;
+= <i>S</i><sub>&phi;</sub> + (<i>Q</i>/<i>V</i>)(&phi;<sub>in</sub> &minus; &phi;)
+</div>
+
+<p>The velocity is stage 1's, queried under <code>no_grad</code> and detached: a boundary condition, not
+a parameter. The CO2 source is the occupant count times 0.010 g/s spread over the seated zone; the vapour
+source is the same count times 2.44&times;10<sup>&minus;5</sup> kg/s. Both sources are renormalised so their
+volume average is exactly the rate, whatever the walls truncate.</p>
+
+<p>The two scalar networks are independent: separate parameters, separate optimisers, separate graphs, one
+<code>zero_grad</code>/<code>backward</code>/<code>step</code> each per iteration. They share only the
+velocity and the sampled points.</p>
+
+<h2 id="checkpoint">5. The checkpoint</h2>
+
+<p>One file, one <code>dt_models</code> row. The three networks live in one <code>nn.Module</code>
+(<code>training/decoupled_bundle.py</code>), so the state dict is prefixed (<code>stages.flow.…</code>) and
+every existing save and load path works unchanged. The metadata carries a <code>stages</code> block with,
+per stage, its <code>input_layout</code>, <code>output_layout</code>,
+<code>input_scale</code>/<code>input_offset</code>, <code>output_scale</code>/<code>output_offset</code>
+and <code>model_config</code>. Nothing is sliced by position: the layout names are the contract.</p>
+
+<table>
+<caption>What a stage block holds, and who reads it</caption>
+<tbody>
+<tr><th>Key</th><th>Meaning</th></tr>
+<tr><td><code>input_layout</code></td><td>The 22 column names, in order. The trainer and the twin both
+build their vectors from this list.</td></tr>
+<tr><td><code>input_scale</code>, <code>input_offset</code></td><td>Per column: <code>x * scale +
+offset</code> lands in [-1, 1].</td></tr>
+<tr><td><code>output_scale</code>, <code>output_offset</code></td><td>Per channel: the raw head output
+times the scale plus the offset is the physical unit. The CO2 pair is the probe range's half-range and
+midpoint, the temperature pair the same, and the five flow channels use 1 m/s and 10 Pa.</td></tr>
+<tr><td><code>model_config</code></td><td>The architecture, so a loader rebuilds the exact network instead
+of assuming one.</td></tr>
+</tbody>
+</table>
+
+<h2 id="serving">6. Serving</h2>
+
+<p>The twin builds one class per family and picks it from <code>dt_models.model_type</code>. Family 13's
+string is <code>decoupled_openings</code>, and the class is
+<code>digital_twin/model/decoupled.py::DecoupledModel</code>: it rebuilds the three networks, builds each
+stage's 22 columns by name from the same request, derives the humidity ratios, applies each stage's output
+pair and assembles <code>(u, v, w, p, co2_ppm, temperature_c, humidity_ratio)</code>. The service then
+turns <i>W</i> back into %RH with the predicted temperature, as it does for every family since 08.</p>
+
+<p>The audit reads the same file through <code>inference/13_inference_decoupled.py</code>, selected by the
+checkpoint's <code>model_family</code>. A stage-1 file (five channels) is never audited on its own: the
+audit reads channels 4, 5 and 6 as CO2, temperature and humidity, so it would misread it. Stage 1's flow is
+judged on stage 2's checkpoint, which carries the same frozen network.</p>
+
+<h2 id="limits">7. What this does not claim</h2>
+
+<ul>
+<li>No occupancy channel. The people are a scenario input (<code>n_people</code>), never a prediction.</li>
+<li>Stage 2 is only as good as stage 1's flow. If the velocity does not carry air, the scalars freeze, and
+the audit's V1&ndash;V6 gates say so before S3 or S7 do.</li>
+<li>The room-scale exchange is a well-mixed closure at a half-metre cell, not a resolved jet. It is the
+fallback, and the decay gate S8 is what tells the two apart.</li>
+<li>A wall is adiabatic: no wall U-value is measured, so the energy equation does not pretend to have
+one.</li>
+</ul>
+
+</main>
+</div>
+</body>
+</html>

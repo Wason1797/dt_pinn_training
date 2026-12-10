@@ -274,13 +274,21 @@ from a grid and not from finite differences. One point is not enough, because on
 by accident. The trainer therefore minimises the mean square of a residual over a batch of points, and
 that mean is a loss term.</p>
 
-<p>The three scalar equations are written in the conservative form,
-&nabla;&middot;(<i>u</i>&phi;). The two forms differ by &phi;&nabla;&middot;<i>u</i>, because
-&nabla;&middot;(<i>u</i>&phi;) = <i>u</i>&middot;&nabla;&phi; + &phi;&nabla;&middot;<i>u</i>. Continuity
-is a soft residual rather than a hard constraint, so the advective form would let the room create the
-scalar at the rate &phi;&nabla;&middot;<i>u</i> wherever the flow is not divergence free. The conservative
-form keeps the room's balance of that scalar closed. The transport is identical wherever the flow is
-divergence free.</p>
+<p>The three scalar equations are written in the <b>advective</b> form,
+<i>u</i>&middot;&nabla;&phi;. The conservative form,
+&nabla;&middot;(<i>u</i>&phi;) = <i>u</i>&middot;&nabla;&phi; + &phi;&nabla;&middot;<i>u</i>, was tried and
+removed: it adds a term proportional to the continuity <em>residual</em>, and because that residual is soft
+rather than a hard constraint, the optimiser can lower the transport residual by raising &phi; wherever the
+flow is not exactly divergence free. The equation then carries what reads as a source of its own scalar.
+The two forms agree wherever the flow is divergence free, which is the only place either is right.</p>
+
+<p>Each scalar has one ventilation closure, chosen by <code>physics.scalar_closure</code>. With
+<code>advected</code> (the default) no volumetric term exists: the window imposes its inlet value and the
+resolved flow carries the air out through the doors. With <code>exchange</code> the room loses each scalar
+at (<i>Q</i>/<i>V</i>)(&phi;<sub>in</sub> &minus; &phi;) and the window imposes only its velocity. Exactly
+one of the two is applied, because both together ventilate the room at twice its air-change rate; the audit
+gate S8 measures which ratio the field actually achieves. A solid wall carries zero normal scalar flux
+either way, and a shut window is a wall for all three scalars.</p>
 
 <p>A run of this model also pins the room average. The nine probes fix the field at nine points. The
 trainer adds one data term that compares the volume average of the room to the average of those nine
@@ -515,8 +523,8 @@ weight 1. The tangential term is reported with weight 0</td></tr>
 scaled by the gate</td></tr>
 <tr><td>Doors</td>
 <td>Outlet, with <i>p</i> = 0 and no imposed concentration</td>
-<td>The normal velocity equals the target speed along +Y, and the relative pressure is zero. Nothing
-is imposed on the scalars, because whatever reaches the door leaves with the flow</td></tr>
+<td>The normal velocity equals the target speed along &minus;Y, and the relative pressure is zero.
+Nothing is imposed on the scalars, because whatever reaches the door leaves with the flow</td></tr>
 <tr><td>Sealed case</td>
 <td>Both doors at zero speed, and every window shut</td>
 <td>Drawn as one state at <code>sampling.sealed_probability</code>. The velocity targets are then
@@ -529,9 +537,10 @@ exactly zero everywhere</td></tr>
 
 <h3>4.1 The opening boundary condition</h3>
 
-<p>An opening carries its measured speed as a boundary condition on the air velocity. A window admits
-air along the inward normal, which is &minus;Y. A door removes air along +Y. The trainer evaluates that
-condition, so the opening speed enters the model as data and not as a prediction.</p>
+<p>An opening carries its measured speed as a boundary condition on the air velocity. The windows sit on
+the +Y wall and the doors on the &minus;Y wall, and air moves along &minus;Y through both: in through a
+window at <code>y &asymp; 8.84</code>, out through a door at <code>y &asymp; 0.00</code>. The trainer
+evaluates that condition, so the opening speed enters the model as data and not as a prediction.</p>
 
 <p>A closed opening is a no-slip wall. Its speed is exactly zero, and the same expression pins the
 velocity to zero there, so the sealed case is exact and not approximate.</p>
@@ -553,10 +562,11 @@ on the start value, so a closed opening keeps an exact zero: <code>min(0, 0.001)
 sealed room stays sealed. <code>tau_ramp</code> and <code>inlet_floor</code> are configuration constants,
 and the checkpoint records both.</p>
 
-<p>The CO2 and the temperature of the inlet are the window probe values, each multiplied by the gate
-<i>v</i>/(<i>v</i> + 0.1). The gate says that a window open a crack admits proportionally less outdoor
-air, and a shut window admits none. One expression covers both states, so the trainer carries no
-open-or-closed flag.</p>
+<p>Each inlet condition is the squared, non-dimensionalised <em>residual</em>
+<code>gate &middot; ((&phi; &minus; &phi;<sub>in</sub>) / &phi;<sub>ref</sub>)<sup>2</sup></code>, with
+<code>gate = v / (v + 0.1)</code>. The gate multiplies the residual, not the target value: a window open a
+crack is allowed a larger mismatch, and a shut window admits none at all because its residual carries zero
+weight. One expression covers both states, so the trainer carries no open-or-closed flag.</p>
 
 <h2 id="sampling">5. Sampling the opening states</h2>
 
@@ -722,7 +732,7 @@ audit, pinning one scenario, measured &minus;7.3 m&sup3;/s against 4.47 admitted
 <p>The cards come from the modules themselves, so a renamed function cannot leave a stale card behind.</p>
 
 <h3>training/openings_physics.py</h3>
-<div class="fn"><h4>ppm_to_g_per_m3(ppm: float)</h4><p>No docstring.</p></div><div class="fn"><h4>g_per_m3_to_ppm(g_per_m3: float)</h4><p>No docstring.</p></div><div class="fn"><h4>saturation_vapour_pressure_pa(temperature_c: float)</h4><p>Magnus-Tetens saturation vapour pressure over water, in Pa.</p></div><div class="fn"><h4>relative_humidity_to_ratio(rh_pct: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>kg of water per kg of dry air, from percent RH at a temperature and pressure.</p></div><div class="fn"><h4>ratio_to_relative_humidity(ratio: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>Percent RH from a humidity ratio; the inverse of :func:`relative_humidity_to_ratio`.</p></div><div class="fn"><h4>relative_humidity_to_ratio_torch(rh_pct: torch.Tensor, temperature_c: torch.Tensor, pressure_pa: float)</h4><p>Tensor form of :func:`relative_humidity_to_ratio`, for the trainer's initial condition.</p></div><div class="fn"><h4>resolve_probe_positions(bounds: Tuple[float, float, float, float, float, float], window_bodies: List[pv.PolyData], door_bodies: List[pv.PolyData], explicit: List[List[float]] | None=None, drop_from_roof: float=0.33, standoff: float=0.7)</h4><p>The nine probe points, in the checkpoint's `probe_0`, window 1..6, door 1..2 order.</p></div><div class="fn"><h4>feature_scaling(layout: Sequence[str], bounds: Tuple[float, float, float, float, float, float], t_max: float, probe_co2_ppm: Tuple[float, float], probe_temperature_c: Tuple[float, float], probe_humidity_pct: Tuple[float, float], velocity: Tuple[float, float], max_people: float=0.0)</h4><p>Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.</p></div><div class="fn"><h4>compute_mass_balance_residuals(coords: torch.Tensor, t: torch.Tensor, out: torch.Tensor, nu: float, rho: float, D: float, humidity_diffusivity: float, ventilation: torch.Tensor, outdoor_ratio: torch.Tensor, moisture_generation_kg_s: torch.Tensor | float, condensation_kg_s: float, room_volume_m3: float, humidity_ref: float, beta: float, t_ambient: float, alpha: float, t_ref: float, c_ref: float=1000.0, co2_source_ppm_s: torch.Tensor | float=0.0, temperature_source_k_s: torch.Tensor | float=0.0, energy_exchange: torch.Tensor | None=None)</h4><p>Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity.</p></div><div class="fn"><h4>wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor)</h4><p>Split the wall velocity into the component crossing the surface and the one sliding along it.</p></div><div class="fn"><h4>opening_target(velocity: torch.Tensor, t: torch.Tensor, tau_ramp: float, floor: float=INLET_FLOOR_M)</h4><p>The speed an opening's boundary carries at time ``t``.</p></div><div class="fn"><h4>inlet_ramp(t: torch.Tensor, tau_ramp: float)</h4><p>The factor an opening's measured speed is multiplied by at time ``t``.</p></div><div class="fn"><h4>window_boundary_residuals(out: torch.Tensor, coords: torch.Tensor, velocity: torch.Tensor, target_velocity: torch.Tensor, inlet_co2: torch.Tensor, gate_velocity: float=0.1, c_ref: float=1000.0, inlet_temperature: torch.Tensor | None=None, t_ref: float=5.0)</h4><p>Window residuals for both states, as one smooth expression with no state flag.</p></div><div class="fn"><h4>door_boundary_residuals(out: torch.Tensor, target_velocity: torch.Tensor)</h4><p>Door residuals: doors are always outlets, so there is no open/closed switch.</p></div>
+<div class="fn"><h4>ppm_to_g_per_m3(ppm: float)</h4><p>No docstring.</p></div><div class="fn"><h4>g_per_m3_to_ppm(g_per_m3: float)</h4><p>No docstring.</p></div><div class="fn"><h4>saturation_vapour_pressure_pa(temperature_c: float)</h4><p>Magnus-Tetens saturation vapour pressure over water, in Pa.</p></div><div class="fn"><h4>relative_humidity_to_ratio(rh_pct: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>kg of water per kg of dry air, from percent RH at a temperature and pressure.</p></div><div class="fn"><h4>ratio_to_relative_humidity(ratio: float, temperature_c: float, pressure_pa: float=101325.0)</h4><p>Percent RH from a humidity ratio; the inverse of :func:`relative_humidity_to_ratio`.</p></div><div class="fn"><h4>relative_humidity_to_ratio_torch(rh_pct: torch.Tensor, temperature_c: torch.Tensor, pressure_pa: float)</h4><p>Tensor form of :func:`relative_humidity_to_ratio`, for the trainer's initial condition.</p></div><div class="fn"><h4>resolve_probe_positions(bounds: Tuple[float, float, float, float, float, float], window_bodies: List[pv.PolyData], door_bodies: List[pv.PolyData], explicit: List[List[float]] | None=None, drop_from_roof: float=0.33, standoff: float=0.7)</h4><p>The nine probe points, in the checkpoint's `probe_0`, window 1..6, door 1..2 order.</p></div><div class="fn"><h4>feature_scaling(layout: Sequence[str], bounds: Tuple[float, float, float, float, float, float], t_max: float, probe_co2_ppm: Tuple[float, float], probe_temperature_c: Tuple[float, float], probe_humidity_pct: Tuple[float, float], velocity: Tuple[float, float], max_people: float=0.0)</h4><p>Per-feature ``(scale, offset)`` so that ``feature * scale + offset`` lands in ``[-1, 1]``.</p></div><div class="fn"><h4>compute_mass_balance_residuals(coords: torch.Tensor, t: torch.Tensor, out: torch.Tensor, nu: float, rho: float, D: float, humidity_diffusivity: float, ventilation: torch.Tensor, outdoor_ratio: torch.Tensor, moisture_generation_kg_s: torch.Tensor | float, condensation_kg_s: float, room_volume_m3: float, humidity_ref: float, beta: float, t_ambient: float, alpha: float, t_ref: float, c_ref: float=1000.0, co2_source_ppm_s: torch.Tensor | float=0.0, co2_exchange: torch.Tensor | float | None=None, temperature_source_k_s: torch.Tensor | float=0.0, energy_exchange: torch.Tensor | None=None, scalar_exchange: bool=False)</h4><p>Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy and humidity, all three scalars in the advective form.</p></div><div class="fn"><h4>wall_scalar_flux(phi: torch.Tensor, coords: torch.Tensor, normals: torch.Tensor, ref_scale: float)</h4><p>mean((grad(phi) . n / ref_scale)^2): zero normal flux for one scalar on a solid wall.</p></div><div class="fn"><h4>wall_scalar_flux_residuals(out: torch.Tensor, coords: torch.Tensor, normals: torch.Tensor, c_ref: float=1000.0, t_ref: float=5.0, humidity_ref: float=0.002, channels: Tuple[str, ...]=('co2', 'temperature', 'humidity'))</h4><p>One residual per scalar: grad(phi) . n = 0 on a solid wall.</p></div><div class="fn"><h4>output_scaling(output_layout: Sequence[str], probe_co2_ppm: Tuple[float, float] | None=None, probe_temperature_c: Tuple[float, float] | None=None, probe_humidity_ratio: Tuple[float, float] | None=None, velocity_scale: float=1.0, pressure_scale: float=10.0)</h4><p>Per-output (scale, offset), so raw * scale + offset is the physical channel. A range a layout does not name is never required.</p></div><div class="fn"><h4>wall_velocity_residuals(out: torch.Tensor, normals: torch.Tensor)</h4><p>Split the wall velocity into the component crossing the surface and the one sliding along it.</p></div><div class="fn"><h4>opening_target(velocity: torch.Tensor, t: torch.Tensor, tau_ramp: float, floor: float=INLET_FLOOR_M)</h4><p>The speed an opening's boundary carries at time ``t``.</p></div><div class="fn"><h4>inlet_ramp(t: torch.Tensor, tau_ramp: float)</h4><p>The factor an opening's measured speed is multiplied by at time ``t``.</p></div><div class="fn"><h4>window_scalar_residuals(phi: torch.Tensor, coords: torch.Tensor, velocity: torch.Tensor, inlet_phi: torch.Tensor | None, ref_scale: float, gate_velocity: float=0.1, normal_axis: int=1)</h4><p>(inlet, sealed) for one scalar on a window plane, gated by the window's own speed. One scalar, so family 13's single-channel nets can use it.</p></div><div class="fn"><h4>window_boundary_residuals(out: torch.Tensor, coords: torch.Tensor, velocity: torch.Tensor, target_velocity: torch.Tensor, inlet_co2: torch.Tensor | None=None, gate_velocity: float=0.1, c_ref: float=1000.0, inlet_temperature: torch.Tensor | None=None, t_ref: float=5.0, inlet_humidity: torch.Tensor | None=None, humidity_ref: float=0.002)</h4><p>Window residuals for both states, as one smooth expression with no state flag: velocity, then the three scalars through window_scalar_residuals.</p></div><div class="fn"><h4>door_boundary_residuals(out: torch.Tensor, target_velocity: torch.Tensor)</h4><p>Door residuals: doors are always outlets, so there is no open/closed switch.</p></div>
 <h3>training/openings_sources.py</h3>
 <div class="fn"><h4>people_sources(occupants: torch.Tensor, room_volume_m3: float)</h4><p>Turn a count per case into CO2 (ppm/s), sensible heat (K/s) and vapour (kg/s).</p></div><div class="fn"><h4>gaussian_source_shape(coords: torch.Tensor, center: Tuple[float, float, float], sigma_m: float)</h4><p>``exp(-r^2 / sigma^2)`` at each point: the shape of the seated zone, not normalised.</p></div><div class="fn"><h4>zone_source(coords: torch.Tensor, center: Tuple[float, float, float], sigma_m: float, rate: torch.Tensor, normaliser: float)</h4><p>The rate distributed over the seated zone, in the unit of ``rate`` for each unit of volume.</p></div>
 <h3>training/openings_sampling.py</h3>
@@ -756,8 +766,12 @@ family and the occupancy one, because both checkpoints declare the same 40-colum
 the range</td></tr>
 <tr><td class="tight">energy_exchange</td><td><code>true</code></td>
 <td>A reader that has to know whether the energy equation carries the exchange term</td></tr>
-<tr><td class="tight">scalar_form</td><td><code>conservative</code></td>
+<tr><td class="tight">scalar_form</td><td><code>advective</code></td>
 <td>A reader that has to know which transport equation the weights were trained on</td></tr>
+<tr><td class="tight">scalar_closure</td><td><code>advected</code> or <code>exchange</code></td>
+<td>A reader that has to know whether the room-scale exchange term was applied</td></tr>
+<tr><td class="tight">output_scale, output_offset</td><td>One pair per channel</td>
+<td>The twin and the exporter. They turn each raw head output into its physical unit</td></tr>
 <tr><td class="tight">bulk_ic</td><td><code>true</code></td>
 <td>A reader that has to know whether the room average was pinned to the probe average</td></tr>
 <tr><td class="tight">tau_ramp, inlet_floor</td><td>0.05 s, 0.001 m/s</td>
