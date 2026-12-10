@@ -98,6 +98,7 @@ from training.openings_inputs import (
     probe_names,
 )
 from training.hard_bc import WallOpeningProjection, project_from_features
+from training.curriculum import Case, case_at, lerp, probe_block
 from training.rff import backbone_meta, backbone_of, build_network
 from training.openings_sampling import (
     SealedHistogram,
@@ -333,6 +334,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     arch_rff_features = int(cfg.arch.get("rff_features", 128))
     arch_rff_scale = float(cfg.arch.get("rff_scale", 3.0))
     arch_rff_seed = int(cfg.arch.get("rff_seed", 0))
+    # -------------------------------------------------------------- curriculum
+    curriculum_cfg = cfg.get("sampling", {}).get("curriculum") or {}
+    curriculum_enabled = bool(curriculum_cfg.get("enabled", False))
+    curriculum_log_every = int(curriculum_cfg.get("log_every", 500))
+    reweight_by_stage = bool(curriculum_cfg.get("reweight_by_stage", True))
+    # The uniform case is the default, so every sampler behaves exactly as it does today unless the
+    # ladder is switched on.
+    current_case = {"case": Case(name="uniform", progress=0.0, sealed=False, uniform=True)}
     try:
         # Fail fast, before any STL I/O, with the full list of valid options
         get_activation(arch_activation)
