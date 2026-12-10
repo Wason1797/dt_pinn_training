@@ -98,7 +98,7 @@ from training.openings_inputs import (
     probe_names,
 )
 from training.hard_bc import WallOpeningProjection, project_from_features
-from training.curriculum import Case, case_at, lerp, probe_block
+from training.curriculum import DEFAULT_STAGES, Case, case_at, lerp, probe_block
 from training.rff import backbone_meta, backbone_of, build_network
 from training.openings_sampling import (
     SealedHistogram,
@@ -1607,6 +1607,23 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "ic": pts_ic,
             },
             "model_config": dict(expected_arch),
+            # What order the run met its cases in. A checkpoint is only reproducible from its metadata
+            # if the schedule that produced it is part of that metadata.
+            "curriculum": (
+                {
+                    "enabled": True,
+                    "stages": [
+                        {
+                            "name": stage["name"],
+                            "fraction": float(stage["fraction"]),
+                            "steps": int(stage.get("steps", 1)),
+                        }
+                        for stage in DEFAULT_STAGES
+                    ],
+                }
+                if curriculum_enabled
+                else {"enabled": False}
+            ),
         }
 
     # Checkpoint loading / Resumption
