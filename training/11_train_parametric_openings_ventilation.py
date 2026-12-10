@@ -92,7 +92,12 @@ from training.geometry_utils import (
     split_doors,
     find_seated_breathing_center,
 )
-from training.openings_inputs import PROBE_COUNT, build_input_layout, build_output_layout, probe_names
+from training.openings_inputs import (
+    PROBE_COUNT,
+    build_input_layout,
+    build_output_layout,
+    probe_names,
+)
 from training.openings_sampling import (
     SealedHistogram,
     SealedSampling,
@@ -193,9 +198,13 @@ def load_checkpoint_local(
     if optimizer is not None and checkpoint.get("optimizer_state_dict") is not None:
         optimizer.load_state_dict(checkpoint["optimizer_state_dict"])
 
-    metadata = checkpoint.get("metadata", {}) or checkpoint.get("extra_metadata", {}) or {}
+    metadata = (
+        checkpoint.get("metadata", {}) or checkpoint.get("extra_metadata", {}) or {}
+    )
     start_iter = int(checkpoint.get("iteration", 0)) if resume else 0
-    print(f"Loaded checkpoint {checkpoint_path} (iteration {checkpoint.get('iteration', '?')})")
+    print(
+        f"Loaded checkpoint {checkpoint_path} (iteration {checkpoint.get('iteration', '?')})"
+    )
     return start_iter, metadata
 
 
@@ -245,7 +254,8 @@ def plan_stages(cfg: DictConfig) -> List[TrainStage]:
 
     total = int(cfg.max_iters)
     weights = {
-        str(key): float(value) for key, value in (schedule.get("loss_weights") or {}).items()
+        str(key): float(value)
+        for key, value in (schedule.get("loss_weights") or {}).items()
     }
     lr = schedule.get("lr")
 
@@ -288,14 +298,18 @@ def plan_stages(cfg: DictConfig) -> List[TrainStage]:
 
 def describe_stage(stage: TrainStage, start: int) -> str:
     """One line saying what the stage is about to do, for the log the operator reads at handover."""
-    parts = [f"stage '{stage.label}'", f"iterations {start:,} -> {stage.target_iters:,}"]
+    parts = [
+        f"stage '{stage.label}'",
+        f"iterations {start:,} -> {stage.target_iters:,}",
+    ]
     if stage.resume_from:
         parts.append(f"from {os.path.basename(stage.resume_from)}")
     if stage.lr is not None:
         parts.append(f"lr {stage.lr:.2e}")
     if stage.loss_weights:
         parts.append(
-            "weights " + ", ".join(f"{key}={value:g}" for key, value in stage.loss_weights.items())
+            "weights "
+            + ", ".join(f"{key}={value:g}" for key, value in stage.loss_weights.items())
         )
     return "; ".join(parts)
 
@@ -388,7 +402,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         float(value) for value in cfg.physics.probe_humidity_pct
     )
     # The measured distributions the probe draw follows. Absent means the old uniform draw.
-    probe_co2_quantiles = [float(v) for v in (cfg.physics.get("probe_co2_quantiles") or [])]
+    probe_co2_quantiles = [
+        float(v) for v in (cfg.physics.get("probe_co2_quantiles") or [])
+    ]
     probe_quantile_probs = [
         float(v) for v in (cfg.physics.get("probe_co2_quantile_probs") or [])
     ]
@@ -432,7 +448,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     min_people = int(cfg.physics.people.min)
     source_sigma_m = float(cfg.physics.source_sigma_m)
     if not 0 <= min_people < max_people:
-        raise ValueError(f"people.min={min_people} and people.max={max_people} are not a range")
+        raise ValueError(
+            f"people.min={min_people} and people.max={max_people} are not a range"
+        )
 
     # -------------------------------------------------------------------- training
     total_iters = int(cfg.max_iters)
@@ -444,7 +462,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     output_dir = run_output_dir(cfg)
     os.makedirs(output_dir, exist_ok=True)
 
-    log = PythonLogger(name=f"room_openings_{arch_activation}_L{arch_num_layers}_W{arch_layer_size}")
+    log = PythonLogger(
+        name=f"room_openings_{arch_activation}_L{arch_num_layers}_W{arch_layer_size}"
+    )
     # Explicit path is REQUIRED here: PythonLogger.file_logging() defaults to ./launch.log
     # in the cwd AND os.removes the existing file first, which would wipe the baseline
     # trainer's log at the repo root.
@@ -464,7 +484,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     window_bodies = select_windows(windows_pv, drop_from_ends=1)
     door_bodies = split_doors(doors_pv)
     num_windows, num_doors = len(window_bodies), len(door_bodies)
-    log.info(f"Using {num_windows} of {len(windows_pv.split_bodies())} window bodies and {num_doors} doors")
+    log.info(
+        f"Using {num_windows} of {len(windows_pv.split_bodies())} window bodies and {num_doors} doors"
+    )
 
     sampling = WindowSampling(
         num_windows=num_windows,
@@ -481,7 +503,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         bucket_width=int(cfg.sampling.people_bucket_width),
         fine_tune_cap=float(cfg.sampling.fine_tune_cap),
     )
-    sealed_histogram = SealedHistogram(bucket_width=int(cfg.sampling.people_bucket_width))
+    sealed_histogram = SealedHistogram(
+        bucket_width=int(cfg.sampling.people_bucket_width)
+    )
     sealed_histogram_path = os.path.join(
         output_dir, str(cfg.sampling.sealed_histogram_file)
     )
@@ -529,11 +553,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         for body in door_bodies
     ]
     window_area_m2 = torch.tensor(
-        [float(areas.sum()) for areas in windows_areas], device=device, dtype=torch.float32
+        [float(areas.sum()) for areas in windows_areas],
+        device=device,
+        dtype=torch.float32,
     ).view(1, -1)
     door_area_total_m2 = float(sum(float(areas.sum()) for areas in door_areas))
     if door_area_total_m2 <= 0.0:
-        raise ValueError("the door bodies carry no area; the outlet flux cannot be derived")
+        raise ValueError(
+            "the door bodies carry no area; the outlet flux cannot be derived"
+        )
 
     def tie_openings(window_velocity: torch.Tensor, sealed: torch.Tensor):
         """Window speeds and the outlet speed that carries exactly the inflow they admit.
@@ -575,13 +603,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         tuple(float(b) for b in bounds),
         window_bodies,
         door_bodies,
-        explicit=[list(entry) for entry in explicit_probes] if explicit_probes else None,
+        explicit=[list(entry) for entry in explicit_probes]
+        if explicit_probes
+        else None,
         drop_from_roof=float(probes_cfg.get("drop_from_roof", 0.33)),
         standoff=float(probes_cfg.get("standoff", 0.70)),
     )
     log.info(f"Probe positions ({'explicit' if explicit_probes else 'derived'}):")
     for probe_index, (probe_x, probe_y, probe_z) in enumerate(probes, start=1):
-        log.info(f"  probe {probe_index}: ({probe_x:.3f}, {probe_y:.3f}, {probe_z:.3f})")
+        log.info(
+            f"  probe {probe_index}: ({probe_x:.3f}, {probe_y:.3f}, {probe_z:.3f})"
+        )
     probes_xyz = torch.tensor(probes, dtype=torch.float32, device=device)
 
     walls_areas = torch.tensor(
@@ -595,19 +627,27 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # walls sit 0.32 m inside the bounding box. Keep only cells whose normal points into the room,
     # then read the face off that normal's dominant axis and sign (+x is the low-x wall), which is
     # correct for a box and files an obstacle's faces with the wall they face.
-    wall_cell_centres = np.asarray(wall_boundary_pv.cell_centers().points, dtype=np.float64)
+    wall_cell_centres = np.asarray(
+        wall_boundary_pv.cell_centers().points, dtype=np.float64
+    )
     wall_cell_normals = np.asarray(wall_boundary_pv.cell_normals, dtype=np.float32)
     wall_sample_cells = np.arange(len(wall_cell_centres))
     dominant_axis = np.argmax(np.abs(wall_cell_normals[wall_sample_cells]), axis=1)
     normal_sign = np.sign(
-        wall_cell_normals[wall_sample_cells][np.arange(len(wall_sample_cells)), dominant_axis]
+        wall_cell_normals[wall_sample_cells][
+            np.arange(len(wall_sample_cells)), dominant_axis
+        ]
     )
     wall_face_of_cell = 2 * dominant_axis + (normal_sign < 0).astype(np.int64)
     wall_face_names = ("x-min", "x-max", "y-min", "y-max", "z-min", "z-max")
-    wall_cell_areas = np.asarray(walls_areas.numpy(), dtype=np.float64)[wall_sample_cells]
+    wall_cell_areas = np.asarray(walls_areas.numpy(), dtype=np.float64)[
+        wall_sample_cells
+    ]
     wall_face_areas = np.zeros(len(wall_face_names), dtype=np.float64)
     for label in range(len(wall_face_names)):
-        wall_face_areas[label] = float(wall_cell_areas[wall_face_of_cell == label].sum())
+        wall_face_areas[label] = float(
+            wall_cell_areas[wall_face_of_cell == label].sum()
+        )
     total_wall_area = max(float(wall_face_areas.sum()), 1e-9)
     shares = np.where(
         wall_face_areas > 0,
@@ -624,7 +664,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         f"{float(wall_cell_areas.sum()):.1f} m2; faces: "
         + ", ".join(
             f"{name} {share * 100:.0f}% ({len(cells)})"
-            for name, share, cells in zip(wall_face_names, wall_face_share, wall_cells_by_face)
+            for name, share, cells in zip(
+                wall_face_names, wall_face_share, wall_cells_by_face
+            )
             if share > 0
         )
     )
@@ -636,8 +678,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     # inside one of their boxes is that obstacle's face.
     wall_is_envelope = np.ones(len(wall_cell_centres), dtype=bool)
     for body in obstacle_bodies:
-        low = np.array([body.bounds[0], body.bounds[2], body.bounds[4]], dtype=np.float64) - 0.02
-        high = np.array([body.bounds[1], body.bounds[3], body.bounds[5]], dtype=np.float64) + 0.02
+        low = (
+            np.array([body.bounds[0], body.bounds[2], body.bounds[4]], dtype=np.float64)
+            - 0.02
+        )
+        high = (
+            np.array([body.bounds[1], body.bounds[3], body.bounds[5]], dtype=np.float64)
+            + 0.02
+        )
         wall_is_envelope &= ~np.all(
             (wall_cell_centres >= low) & (wall_cell_centres <= high), axis=1
         )
@@ -664,7 +712,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         same discrete values that will be sent at serving time.
         """
         return torch.randint(
-            min_people, max_people + 1, (n_points, 1), device=device, dtype=torch.float32
+            min_people,
+            max_people + 1,
+            (n_points, 1),
+            device=device,
+            dtype=torch.float32,
         )
 
     def draw_sealed(people: torch.Tensor) -> torch.Tensor:
@@ -689,7 +741,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """
         flags = torch.maximum(sampling.draw(people, window_weights), sealed)
         histogram.record(people, flags)
-        velocity = v_min + torch.rand(n_points, num_windows, device=device) * (v_max - v_min)
+        velocity = v_min + torch.rand(n_points, num_windows, device=device) * (
+            v_max - v_min
+        )
         return velocity * (1.0 - flags)
 
     def draw_probe(n_rows: int, values, low: float, high: float, spread: float):
@@ -703,14 +757,19 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         if not values or not probe_quantile_probs:
             return low + torch.rand(n_rows, PROBE_COUNT, device=device) * (high - low)
         knots = torch.tensor(values, device=device, dtype=torch.float32)
-        cumulative = torch.tensor(probe_quantile_probs, device=device, dtype=torch.float32)
+        cumulative = torch.tensor(
+            probe_quantile_probs, device=device, dtype=torch.float32
+        )
         # One room level, then a small per-probe offset. Independent draws per probe make a uniformly
         # elevated room essentially impossible (nine probes all above 1 000 ppm would need p > 0.9 nine
         # times), while the measured room does exactly that: its stations move together.
         # Uniform in probability and inside [p1, p99.9]; outside the knots the interpolation would
         # otherwise extrapolate past the measured extremes.
         width = (cumulative[-1] - cumulative[0]).clamp(min=1e-9)
-        uniform = cumulative[0] + torch.rand(n_rows, 1, device=device, dtype=torch.float32) * width
+        uniform = (
+            cumulative[0]
+            + torch.rand(n_rows, 1, device=device, dtype=torch.float32) * width
+        )
         # The interval index by comparison, not by searchsorted: the knot count is six, and searchsorted
         # on MPS costs far more than six comparisons.
         upper = torch.ones_like(uniform, dtype=torch.long)
@@ -720,7 +779,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         span = (cumulative[upper] - cumulative[lower]).clamp(min=1e-9)
         weight = (uniform - cumulative[lower]) / span
         shared = knots[lower] + weight * (knots[upper] - knots[lower])
-        noise = torch.randn(n_rows, PROBE_COUNT, device=device, dtype=torch.float32) * spread
+        noise = (
+            torch.randn(n_rows, PROBE_COUNT, device=device, dtype=torch.float32)
+            * spread
+        )
         return (shared + noise).clamp(low, high)
 
     def sample_probe_values(n_points: int):
@@ -771,7 +833,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         float(max_people),
     )
     feature_scale = torch.tensor(feature_scale_list, device=device, dtype=torch.float32)
-    feature_offset = torch.tensor(feature_offset_list, device=device, dtype=torch.float32)
+    feature_offset = torch.tensor(
+        feature_offset_list, device=device, dtype=torch.float32
+    )
 
     def assemble_features(coords, t, probes, window_velocity, door_velocity, people):
         """Build (n, 40) from named columns, scaled, in the order the checkpoint declares.
@@ -822,6 +886,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     source_normaliser = float(
         gaussian_source_shape(source_grid, center, source_sigma_m).mean()
     )
+
     def ventilation_of(
         window_velocity: torch.Tensor,
         probe_ratio: torch.Tensor,
@@ -831,19 +896,28 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         flow = window_velocity * window_area_m2  # (n, num_windows) in m3/s
         total_flow = flow.sum(dim=1, keepdim=True)
         safe_flow = torch.clamp(total_flow, min=1e-9)
-        outdoor_ratio = (
-            flow * probe_ratio[:, 1 : 1 + num_windows]
-        ).sum(dim=1, keepdim=True) / safe_flow
-        inlet_temperature = (
-            flow * probe_temperature[:, 1 : 1 + num_windows]
-        ).sum(dim=1, keepdim=True) / safe_flow
+        outdoor_ratio = (flow * probe_ratio[:, 1 : 1 + num_windows]).sum(
+            dim=1, keepdim=True
+        ) / safe_flow
+        inlet_temperature = (flow * probe_temperature[:, 1 : 1 + num_windows]).sum(
+            dim=1, keepdim=True
+        ) / safe_flow
         return total_flow / room_volume_m3, outdoor_ratio, inlet_temperature
 
-    def probe_humidity_ratio(probe_temperature: torch.Tensor, probe_humidity: torch.Tensor) -> torch.Tensor:
+    def probe_humidity_ratio(
+        probe_temperature: torch.Tensor, probe_humidity: torch.Tensor
+    ) -> torch.Tensor:
         """The probes report RH; the balance is linear in W, so convert with their own temperature."""
-        return relative_humidity_to_ratio_torch(probe_humidity, probe_temperature, pressure_pa)
+        return relative_humidity_to_ratio_torch(
+            probe_humidity, probe_temperature, pressure_pa
+        )
 
-    wall_batch: Dict[str, Any] = {"key": None, "points": None, "normals": None, "envelope": None}
+    wall_batch: Dict[str, Any] = {
+        "key": None,
+        "points": None,
+        "normals": None,
+        "envelope": None,
+    }
 
     def draw_wall_cells(n_points: int) -> torch.Tensor:
         """Cell indices with a per-face quota, so no face is starved by area alone."""
@@ -920,18 +994,27 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 extra = draw_wall_cells(int(n_points) + 32)
                 extra_index = extra.detach().cpu().numpy()
                 more = np.asarray(
-                    sample_random_points_on_cells(mesh_walls, extra).detach().cpu().numpy(),
+                    sample_random_points_on_cells(mesh_walls, extra)
+                    .detach()
+                    .cpu()
+                    .numpy(),
                     dtype=np.float32,
                 )
                 points = np.concatenate([points, more], axis=0)
-                normals_np = np.concatenate([normals_np, wall_cell_normals[extra_index]])
-                envelope_np = np.concatenate([envelope_np, wall_is_envelope[extra_index]])
+                normals_np = np.concatenate(
+                    [normals_np, wall_cell_normals[extra_index]]
+                )
+                envelope_np = np.concatenate(
+                    [envelope_np, wall_is_envelope[extra_index]]
+                )
                 wall_batch["points"], wall_batch["normals"] = points, normals_np
                 wall_batch["envelope"] = envelope_np
             points = wall_batch["points"][:n_points]
             normals_np = wall_batch["normals"][:n_points]
             envelope_np = wall_batch["envelope"][:n_points]
-        coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
+        coords = torch.tensor(
+            points, device=device, dtype=torch.float32, requires_grad=True
+        )
         normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
         # ONE scenario for the whole wall batch: time, people, sealed state, opening speeds and probe
         # readings are drawn once and expanded. The envelope terms are aggregates - a net flow is a sum
@@ -939,7 +1022,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         # meaningless, because a leak at 5 m/s cancels against one at 0.05 m/s. At 20 000 iterations
         # that cancellation had this loss reporting 0.03 of the admitted flow while the audit, at a
         # single scenario, measured -7.3 m3/s against 4.47 admitted.
-        t_leaf = (torch.rand(1, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
+        t_leaf = (
+            torch.rand(1, 1, device=device, dtype=torch.float32) * t_max
+        ).requires_grad_(True)
         t = t_leaf.expand(n_points, 1)
         people_single = sample_people(1)
         sealed_single = draw_sealed(people_single)
@@ -999,7 +1084,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 )
             )
             t_batches.append(
-                torch.rand(n_points_per_window, 1, device=device, dtype=torch.float32) * t_max
+                torch.rand(n_points_per_window, 1, device=device, dtype=torch.float32)
+                * t_max
             )
             people_batch = sample_people(n_points_per_window)
             people_batches.append(people_batch)
@@ -1011,10 +1097,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 )
             )
             window_of_point.append(
-                torch.full((n_points_per_window,), index, device=device, dtype=torch.long)
+                torch.full(
+                    (n_points_per_window,), index, device=device, dtype=torch.long
+                )
             )
 
-        pts = torch.cat(pts_batches, dim=0).requires_grad_(True)  # sealed-window term differentiates in Y
+        pts = torch.cat(pts_batches, dim=0).requires_grad_(
+            True
+        )  # sealed-window term differentiates in Y
         t = torch.cat(t_batches, dim=0)
         window_v = torch.cat(velocity_batches, dim=0)
         people = torch.cat(people_batches, dim=0)
@@ -1054,13 +1144,17 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             pts = sample_random_points_on_cells(body_mesh, cell_indices).to(
                 device=device, dtype=torch.float32
             )
-            t = torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32) * t_max
+            t = (
+                torch.rand(n_points_per_door, 1, device=device, dtype=torch.float32)
+                * t_max
+            )
             people_batch = sample_people(n_points_per_door)
             sealed = draw_sealed(people_batch)
             # The outlet is a property of the case, not of the door: sample the windows for these same
             # points and take the door half of the tie.
             window_velocity, door_velocity = tie_openings(
-                sample_window_velocities(n_points_per_door, people_batch, sealed), sealed
+                sample_window_velocities(n_points_per_door, people_batch, sealed),
+                sealed,
             )
             feature_batches.append(
                 assemble_features(
@@ -1073,7 +1167,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 )
             )
             target_batches.append(
-                opening_target(door_velocity[:, index : index + 1], t, tau_ramp, inlet_floor)
+                opening_target(
+                    door_velocity[:, index : index + 1], t, tau_ramp, inlet_floor
+                )
             )
         return torch.cat(feature_batches, dim=0), torch.cat(target_batches, dim=0)
 
@@ -1089,17 +1185,23 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     valid_interior_pts = raw_pts[mask]
 
     # Exclude interior columns and any internal obstacles from fluid domain
-    valid_interior_pts, col_excluded_count = exclude_obstacle_volumes(valid_interior_pts, obstacle_bodies)
+    valid_interior_pts, col_excluded_count = exclude_obstacle_volumes(
+        valid_interior_pts, obstacle_bodies
+    )
     log.info(
         f"Excluded {col_excluded_count:,} points from inside {len(obstacle_bodies)} internal obstacles/columns."
     )
     interior_pool = torch.tensor(valid_interior_pts, dtype=torch.float32, device=device)
-    log.info(f"Interior point pool ready: {len(interior_pool):,} points inside watertight room (obstacles excluded).")
+    log.info(
+        f"Interior point pool ready: {len(interior_pool):,} points inside watertight room (obstacles excluded)."
+    )
 
     def sample_interior_30d(n_points):
         idx = torch.randint(0, len(interior_pool), (n_points,), device=device)
         coords = interior_pool[idx].clone().requires_grad_(True)
-        t = (torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max).requires_grad_(True)
+        t = (
+            torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max
+        ).requires_grad_(True)
         probes = sample_probe_values(n_points)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
@@ -1119,7 +1221,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             probe_humidity_ratio(probes[1], probes[2]),
             probes[1],
         )
-        return coords, t, features, ventilation, outdoor_ratio, inlet_temperature, people
+        return (
+            coords,
+            t,
+            features,
+            ventilation,
+            outdoor_ratio,
+            inlet_temperature,
+            people,
+        )
 
     def sample_initial_condition_30d(n_points):
         """t = 0 at the nine probe points: each point carries its own measured values.
@@ -1165,8 +1275,16 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         # W rises with both RH and T, so the measured envelope's corners are (min RH, min T) and
         # (max RH, max T).
         probe_humidity_ratio=(
-            float(relative_humidity_to_ratio(probe_humidity_min, probe_temperature_min, pressure_pa)),
-            float(relative_humidity_to_ratio(probe_humidity_max, probe_temperature_max, pressure_pa)),
+            float(
+                relative_humidity_to_ratio(
+                    probe_humidity_min, probe_temperature_min, pressure_pa
+                )
+            ),
+            float(
+                relative_humidity_to_ratio(
+                    probe_humidity_max, probe_temperature_max, pressure_pa
+                )
+            ),
         ),
         velocity_scale=float(cfg.physics.output_velocity_scale),
         pressure_scale=float(cfg.physics.pressure_scale),
@@ -1178,16 +1296,20 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         return model(features) * output_scale + output_offset
 
     in_features = len(layout)
-    out_features = len(build_output_layout())  # u, v, w, p, co2_ppm, temperature_c, humidity_pct
+    out_features = len(
+        build_output_layout()
+    )  # u, v, w, p, co2_ppm, temperature_c, humidity_pct
     log.info(f"Input layout ({in_features} features): {' '.join(layout)}")
-    log.info(f"Output layout ({out_features} channels): {' '.join(build_output_layout())}")
+    log.info(
+        f"Output layout ({out_features} channels): {' '.join(build_output_layout())}"
+    )
 
     model = FullyConnected(
         in_features=in_features,
         out_features=out_features,
-        num_layers=arch_num_layers,        # HIDDEN layers; a separate linear head is added on top
+        num_layers=arch_num_layers,  # HIDDEN layers; a separate linear head is added on top
         layer_size=arch_layer_size,
-        activation_fn=arch_activation,     # bare lowercase string -> physicsnemo.nn.get_activation
+        activation_fn=arch_activation,  # bare lowercase string -> physicsnemo.nn.get_activation
         skip_connections=skip_connections,
         weight_norm=weight_norm,
     ).to(device)
@@ -1298,16 +1420,29 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "inlet_floor": inlet_floor,
             "flat_lr": lr,
             "loss_weights": {
-                "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
-                "ic": w_ic, "sealed": w_sealed, "bulk": w_bulk, "face_flux": w_face_flux,
-                "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
+                "phy": w_phy,
+                "walls": w_walls,
+                "windows": w_windows,
+                "doors": w_doors,
+                "ic": w_ic,
+                "sealed": w_sealed,
+                "bulk": w_bulk,
+                "face_flux": w_face_flux,
+                "walls_normal": w_walls_normal,
+                "walls_tangential": w_walls_tangential,
                 "walls_scalar_flux": w_walls_scalar,
-                "eq_continuity": w_continuity, "eq_momentum": w_momentum, "eq_co2": w_co2,
-                "eq_energy": w_energy, "eq_humidity": w_humidity,
+                "eq_continuity": w_continuity,
+                "eq_momentum": w_momentum,
+                "eq_co2": w_co2,
+                "eq_energy": w_energy,
+                "eq_humidity": w_humidity,
             },
             "point_counts": {
-                "interior": pts_int, "walls": pts_walls, "windows_per_window": pts_win,
-                "doors_per_door": pts_doors_per_door, "ic": pts_ic,
+                "interior": pts_int,
+                "walls": pts_walls,
+                "windows_per_window": pts_win,
+                "doors_per_door": pts_doors_per_door,
+                "ic": pts_ic,
             },
             "model_config": dict(expected_arch),
         }
@@ -1363,7 +1498,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
                 "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk,raw_face_flux,"
-                "raw_walls_scalar,raw_continuity,raw_momentum,raw_co2,raw_energy,raw_humidity\n"
+                "raw_walls_scalar,raw_continuity,raw_momentum,raw_co2,raw_energy,raw_humidity,"
+                "raw_interior_speed\n"
             )
 
     log.info(
@@ -1434,7 +1570,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 window_humidity,
             ) = sample_windows(pts_win)
             door_features, door_target = sample_doors(pts_doors_per_door)
-            inp_ic, ic_co2, ic_temperature, ic_humidity = sample_initial_condition_30d(pts_ic)
+            inp_ic, ic_co2, ic_temperature, ic_humidity = sample_initial_condition_30d(
+                pts_ic
+            )
             (
                 coords_int,
                 t_int,
@@ -1504,11 +1642,26 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # Unnormalised, the wall term was a raw (m/s)^2 of order 0.05 in an argument with terms of
             # order 10, and no-penetration was never really in the argument. The reference is the mean
             # interior speed of this batch, which is what V1 and V2 divide by too.
-            interior_speed = torch.linalg.norm(out_interior[:, 0:3], dim=1).mean().clamp_min(1e-3)
+            # A reference, never a lever: detached, because an undetached bar lets the optimiser lower a
+            # relative residual by inflating the very field whose residual it is. Measured on family 11,
+            # the normal wall ratio sat at 0.76-0.92 of the interior speed for 250 iterations while every
+            # absolute term fell 100x - the walls were "improving" without closing.
+            interior_speed = (
+                torch.linalg.norm(out_interior[:, 0:3], dim=1)
+                .mean()
+                .clamp_min(1e-3)
+                .detach()
+            )
             wall_residuals = wall_velocity_residuals(out_walls, wall_normals)
-            loss_walls_normal = torch.mean((wall_residuals["normal"] / (0.05 * interior_speed)) ** 2)
+            loss_walls_normal = torch.mean(
+                (wall_residuals["normal"] / (0.05 * interior_speed)) ** 2
+            )
             loss_walls_tangential = torch.mean(
-                (torch.linalg.norm(wall_residuals["tangential"], dim=1) / (0.30 * interior_speed)) ** 2
+                (
+                    torch.linalg.norm(wall_residuals["tangential"], dim=1)
+                    / (0.30 * interior_speed)
+                )
+                ** 2
             )
             loss_walls = loss_walls_normal + loss_walls_tangential
 
@@ -1536,7 +1689,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 # away - at 11 000 iterations the y faces stood at 1.02 and 0.86 x the interior speed
                 # while the six-face mean read 0.35 and the loss read 0.05.
                 face_violations.append(
-                    (wall_normal_speed[selected].abs().mean() / (0.05 * interior_speed)) ** 2
+                    (wall_normal_speed[selected].abs().mean() / (0.05 * interior_speed))
+                    ** 2
                 )
                 net_flow = net_flow + wall_normal_speed[selected].mean() * area
                 envelope_area += area
@@ -1558,7 +1712,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # The per-face penalty joins no-penetration under the same weight: it is the same physical
             # constraint, measured the way the gate measures it.
             if face_violations:
-                loss_walls_normal = loss_walls_normal + torch.stack(face_violations).mean()
+                loss_walls_normal = (
+                    loss_walls_normal + torch.stack(face_violations).mean()
+                )
                 loss_walls = loss_walls_normal + loss_walls_tangential
 
             # 2c. A wall is impermeable, and no wall U-value is measured, so it is adiabatic too:
@@ -1588,7 +1744,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 window_target,
                 # The air entering is the ambient concentration, not the window probe's own reading:
                 # that sensor stands 70 cm inside the glass and reports the room.
-                inlet_co2=(torch.full_like(window_velocity, ambient_co2) if advected else None),
+                inlet_co2=(
+                    torch.full_like(window_velocity, ambient_co2) if advected else None
+                ),
                 gate_velocity=gate_velocity,
                 c_ref=c_ref,
                 inlet_temperature=(window_temperature if advected else None),
@@ -1616,7 +1774,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
 
             # 4. Doors: always outlets, velocity only (no imposed concentration at an outlet)
             door_res = door_boundary_residuals(out_doors, door_target)
-            loss_doors = door_res["tangential"] + door_res["normal"] + door_res["outlet_pressure"]
+            loss_doors = (
+                door_res["tangential"]
+                + door_res["normal"]
+                + door_res["outlet_pressure"]
+            )
 
             # 5. Continuity, momentum (with Boussinesq buoyancy), CO2 dispersion, energy, humidity
             #    The people add CO2 and sensible heat at the seated zone, and vapour to the room.
@@ -1625,7 +1787,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 coords_int, center, source_sigma_m, rates.co2_ppm_s, source_normaliser
             )
             temperature_source = zone_source(
-                coords_int, center, source_sigma_m, rates.temperature_k_s, source_normaliser
+                coords_int,
+                center,
+                source_sigma_m,
+                rates.temperature_k_s,
+                source_normaliser,
             )
             res_dict = compute_mass_balance_residuals(
                 coords=coords_int,
@@ -1660,6 +1826,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             )
             # One residual per equation, so the log says which equation is failing instead of one
             # number every term can hide behind.
+            # Divided by U/L and U^2/L these two would read 1.0 at the audit's tolerance, but the bar is
+            # a per-batch statistic of a field that is still forming: measured over 150 iterations the
+            # equation block then swung 100x (0.6 -> 69 -> 30), and the data terms the weights are tuned
+            # against were sacrificed (IC 0.4-3 -> 13-16). Tried and reverted; the ratios are reported by
+            # the audit, which computes them on one fixed field.
             loss_continuity = torch.mean(res_dict["continuity"] ** 2)
             loss_momentum = (
                 torch.mean(res_dict["momentum_x"] ** 2)
@@ -1695,8 +1866,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             optimizer.step()
             # (no scheduler.step())
 
-            do_short = (i % log_every == 0 and i > 0 and i % snapshot_every != 0)
-            do_block = (i % snapshot_every == 0)
+            do_short = i % log_every == 0 and i > 0 and i % snapshot_every != 0
+            do_block = i % snapshot_every == 0
 
             if do_short or do_block:
                 # .item() forces a device sync on MPS, so only fetch inside the logging branches
@@ -1713,11 +1884,21 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     r_sealed = loss_sealed.item()
                     r_walls_scalar = loss_walls_scalar.item()
                     r_continuity = loss_continuity.item()
+                    r_interior_speed = float(interior_speed)
                     r_momentum = loss_momentum.item()
                     r_co2 = loss_co2.item()
                     r_energy = loss_energy.item()
                     r_humidity = loss_humidity.item()
-                raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_bulk + r_face_flux + r_sealed
+                raw_sum = (
+                    r_phy
+                    + r_walls
+                    + r_win
+                    + r_doors
+                    + r_ic
+                    + r_bulk
+                    + r_face_flux
+                    + r_sealed
+                )
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
 
@@ -1728,7 +1909,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                             f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
                             f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_bulk:.8f},"
                             f"{r_face_flux:.8f},{r_walls_scalar:.8f},{r_continuity:.8f},"
-                            f"{r_momentum:.8f},{r_co2:.8f},{r_energy:.8f},{r_humidity:.8f}\n"
+                            f"{r_momentum:.8f},{r_co2:.8f},{r_energy:.8f},{r_humidity:.8f},"
+                            f"{r_interior_speed:.8f}\n"
                         )
 
             if do_short:
@@ -1764,7 +1946,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 eta_str = format_duration(eta_seconds) if i > 0 else "estimating..."
 
                 log.info(
-                    f"\n{'='*72}\n"
+                    f"\n{'=' * 72}\n"
                     f"[Iter: {i:05d}/{total_iters} ({pct:4.1f}%)] "
                     f"Weighted Total: {w_total:.5f} | Unweighted Sum: {raw_sum:.5f}\n"
                     f"  Raw (unweighted, comparable across weightings):\n"
@@ -1777,18 +1959,18 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"momentum={r_momentum:.5f}, co2={r_co2:.5f}, energy={r_energy:.5f}, "
                     f"humidity={r_humidity:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
-                    f"    Phy={w_phy*r_phy:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
-                    f"Walls(n)={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
-                    f"Walls(t)={w_walls_tangential*r_walls_tangential:.5f} "
+                    f"    Phy={w_phy * r_phy:.5f} (w={w_phy:g}), IC={w_ic * r_ic:.5f} (w={w_ic:g}), "
+                    f"Walls(n)={w_walls_normal * r_walls_normal:.5f} (w={w_walls_normal:g}), "
+                    f"Walls(t)={w_walls_tangential * r_walls_tangential:.5f} "
                     f"(w={w_walls_tangential:g}), "
-                    f"Win={w_windows*r_win:.5f} (w={w_windows:g}), "
-                    f"Doors={w_doors*r_doors:.5f} (w={w_doors:g}), "
-                    f"Sealed={w_sealed*r_sealed:.5f} (w={w_sealed:g})\n"
+                    f"Win={w_windows * r_win:.5f} (w={w_windows:g}), "
+                    f"Doors={w_doors * r_doors:.5f} (w={w_doors:g}), "
+                    f"Sealed={w_sealed * r_sealed:.5f} (w={w_sealed:g})\n"
                     f"  Arch: {arch_num_layers}x{arch_layer_size} [{arch_activation}] | "
                     f"LR={current_lr:.2e} (flat, no scheduler)\n"
                     f"  Time Remaining: ETA={eta_str} | Elapsed={format_duration(elapsed)}\n"
                     f"  Speed:          {avg_speed:5.1f} it/s\n"
-                    f"{'='*72}"
+                    f"{'=' * 72}"
                 )
                 last_log_time = now
                 last_log_iter = i
@@ -1803,9 +1985,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         bounds[2] : bounds[3] : complex(0, res_grid),
                         bounds[4] : bounds[5] : complex(0, res_grid),
                     ]
-                    grid_pts = np.vstack((grid_x.flatten(), grid_y.flatten(), grid_z.flatten())).T.astype(
-                        np.float32
-                    )
+                    grid_pts = np.vstack(
+                        (grid_x.flatten(), grid_y.flatten(), grid_z.flatten())
+                    ).T.astype(np.float32)
                     time_slices = np.linspace(0.0, t_max, 5)
                     pvd_entries = []
                     iter_dir = os.path.join(output_dir, f"snapshots_iter_{i:05d}")
@@ -1827,14 +2009,23 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         # would feed the network a different vector than it was trained on.
                         eval_inp = assemble_features(
                             torch.tensor(grid_pts, dtype=torch.float32, device=device),
-                            torch.full((n_pts, 1), float(t_val), dtype=torch.float32, device=device),
+                            torch.full(
+                                (n_pts, 1),
+                                float(t_val),
+                                dtype=torch.float32,
+                                device=device,
+                            ),
                             tuple(
                                 torch.tensor(
                                     np.tile(nominal, (n_pts, 1)),
                                     dtype=torch.float32,
                                     device=device,
                                 )
-                                for nominal in (probe_co2_nom, probe_temp_nom, probe_hum_nom)
+                                for nominal in (
+                                    probe_co2_nom,
+                                    probe_temp_nom,
+                                    probe_hum_nom,
+                                )
                             ),
                             torch.tensor(
                                 np.tile(window_v_nom, (n_pts, 1)),
@@ -1846,7 +2037,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                                 dtype=torch.float32,
                                 device=device,
                             ),
-                            torch.full((n_pts, 1), people_nom, dtype=torch.float32, device=device),
+                            torch.full(
+                                (n_pts, 1),
+                                people_nom,
+                                dtype=torch.float32,
+                                device=device,
+                            ),
                         )
                         preds = forward(eval_inp).cpu().numpy()
 
@@ -1854,7 +2050,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                         vtu.point_data["velocity_u"] = preds[:, 0]
                         vtu.point_data["velocity_v"] = preds[:, 1]
                         vtu.point_data["velocity_w"] = preds[:, 2]
-                        vtu.point_data["velocity_mag"] = np.linalg.norm(preds[:, 0:3], axis=1)
+                        vtu.point_data["velocity_mag"] = np.linalg.norm(
+                            preds[:, 0:3], axis=1
+                        )
                         vtu.point_data["pressure"] = preds[:, 3]
                         vtu.point_data["co2_ppm"] = preds[:, 4]
                         vtu.point_data["pollutant_c"] = preds[:, 4]
@@ -1893,7 +2091,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 evaluate_every = int(cfg.get("evaluation", {}).get("every", 0))
                 if evaluate_every > 0 and i % evaluate_every == 0:
                     evaluate_checkpoint(
-                        os.path.join(output_dir, f"model_checkpoint_{i:05d}.pth"), i, cfg
+                        os.path.join(output_dir, f"model_checkpoint_{i:05d}.pth"),
+                        i,
+                        cfg,
                     )
 
             if stop_requested["flag"]:
@@ -1912,7 +2112,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
 
     if interrupted_at is not None:
         extra_meta = build_extra_meta()
-        interrupted_path = os.path.join(output_dir, f"model_interrupted_{interrupted_at:05d}.pth")
+        interrupted_path = os.path.join(
+            output_dir, f"model_interrupted_{interrupted_at:05d}.pth"
+        )
         for path in (interrupted_path, os.path.join(output_dir, "model_latest.pth")):
             save_training_checkpoint(
                 path,
@@ -1999,7 +2201,9 @@ def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str,
     measurements = settings.get("measurements")
     if not measurements:
         return summary
-    summary_path = os.path.join(os.path.dirname(path), f"measurements_i{iteration:06d}.json")
+    summary_path = os.path.join(
+        os.path.dirname(path), f"measurements_i{iteration:06d}.json"
+    )
     command = [
         sys.executable,
         os.path.join(REPO_ROOT, "scripts", "compare_to_measurements.py"),
@@ -2022,14 +2226,23 @@ def measure_against_room(path: str, iteration: int, settings: Dict) -> Dict[str,
         )
         with open(summary_path, encoding="utf-8") as handle:
             report = json.load(handle)
-    except Exception as error:  # a missing CSV or a failed comparison must not stop training
+    except (
+        Exception
+    ) as error:  # a missing CSV or a failed comparison must not stop training
         # Say why. Swallowing the child's stderr turned "the comparison crashed" into "failed", which
         # cost a diagnosis round: the exit status and its last lines are the whole message.
         detail = ""
         if "finished" in locals() and finished is not None:
-            tail = (finished.stderr or b"").decode("utf-8", "replace").strip().splitlines()[-4:]
+            tail = (
+                (finished.stderr or b"")
+                .decode("utf-8", "replace")
+                .strip()
+                .splitlines()[-4:]
+            )
             detail = f" (exit {finished.returncode}): " + " | ".join(tail)
-        print(f"[eval {iteration}] measurement comparison failed{detail or ': ' + str(error)}")
+        print(
+            f"[eval {iteration}] measurement comparison failed{detail or ': ' + str(error)}"
+        )
         return summary
     print(
         f"[eval {iteration}] measured: k_measured={float(report['k_measured_median']):.2e} 1/s "
@@ -2082,7 +2295,13 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
             report_path,
         ]
         try:
-            subprocess.run(command, cwd=REPO_ROOT, check=False, capture_output=True, timeout=timeout_s)
+            subprocess.run(
+                command,
+                cwd=REPO_ROOT,
+                check=False,
+                capture_output=True,
+                timeout=timeout_s,
+            )
             with open(report_path, encoding="utf-8") as handle:
                 report = json.load(handle)
         except Exception as error:  # a broken audit must not stop training
@@ -2135,16 +2354,22 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
 
 
 @hydra.main(
-    version_base="1.3", config_path="../", config_name="config_openings_ventilation.yaml"
+    version_base="1.3",
+    config_path="../",
+    config_name="config_openings_ventilation.yaml",
 )
 def main(cfg: DictConfig) -> None:
     """Book the stages, then run them in order against one output directory."""
-    OmegaConf.set_struct(cfg, False)  # the driver writes each stage's settings into this config
+    OmegaConf.set_struct(
+        cfg, False
+    )  # the driver writes each stage's settings into this config
     cfg["run_date"] = str(cfg.get("run_date") or datetime.now().strftime("%Y-%m-%d"))
     base = OmegaConf.to_container(cfg, resolve=True)
     stages = plan_stages(cfg)
 
-    print(f"Planned {len(stages)} stage(s): {' -> '.join(stage.label for stage in stages)}")
+    print(
+        f"Planned {len(stages)} stage(s): {' -> '.join(stage.label for stage in stages)}"
+    )
     for index, stage in enumerate(stages, start=1):
         stage_cfg = OmegaConf.create(deepcopy(base))
         stage_cfg.max_iters = stage.target_iters
@@ -2159,7 +2384,9 @@ def main(cfg: DictConfig) -> None:
                     f"(choose from {sorted(stage_cfg.loss_weights.keys())})"
                 )
             stage_cfg.loss_weights[key] = value
-        print(f"--- stage {index}/{len(stages)}: {describe_stage(stage, stage.start_iters)}")
+        print(
+            f"--- stage {index}/{len(stages)}: {describe_stage(stage, stage.start_iters)}"
+        )
         train_stage(stage_cfg, stage)
 
 

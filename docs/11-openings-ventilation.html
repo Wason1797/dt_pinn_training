@@ -274,6 +274,14 @@ from a grid and not from finite differences. One point is not enough, because on
 by accident. The trainer therefore minimises the mean square of a residual over a batch of points, and
 that mean is a loss term.</p>
 
+<p>Each loss term is divided by the bar the audit judges the same quantity by, so that 1.0 means "at the
+tolerance" for every term and the weights compare like with like: 0.05 &times; the interior speed for
+no-penetration, 0.30 &times; for no-slip, the admitted flow for the envelope balance, and
+<i>U</i>/<i>L</i> for continuity and <i>U</i>&sup2;/<i>L</i> for momentum. The bars are computed from the
+field and then detached: an attached bar is a lever, and the optimiser lowers a relative residual just as
+well by inflating the field as by fixing it. The scalar terms are per <code>c_ref</code>,
+<code>t_ref</code> and <code>humidity_ref</code>, in the same spirit.</p>
+
 <p>The three scalar equations are written in the <b>advective</b> form,
 <i>u</i>&middot;&nabla;&phi;. The conservative form,
 &nabla;&middot;(<i>u</i>&phi;) = <i>u</i>&middot;&nabla;&phi; + &phi;&nabla;&middot;<i>u</i>, was tried and

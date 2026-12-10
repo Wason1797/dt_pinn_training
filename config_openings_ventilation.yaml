@@ -37,6 +37,13 @@ optimizer:
 
 loss_weights:
   phy: 1.0
+  # Per-equation split of `phy`. Each is in its own bar (1.0 = at the audit's tolerance), so an
+  # equal weight is the honest default; a weight here says a particular equation matters more.
+  eq_continuity: 1.0
+  eq_momentum: 1.0
+  eq_co2: 1.0
+  eq_energy: 1.0
+  eq_humidity: 1.0
   walls: 1.0
   # No-penetration is the wall term that is optimised. The tangential residual starts at 0.1 and the
   # fine-tune raises it to 0.9 (`schedule.loss_weights`). It used to be 0, on the argument that it is
