@@ -837,6 +837,38 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             ),
         )
 
+    def case_probe_values(n_points: int):
+        """The three probe blocks for the current case, or the measured draw when the case is uniform."""
+        case = current_case["case"]
+        if case.uniform:
+            return sample_probe_values(n_points)
+        return (
+            probe_block(
+                case.level("co2"),
+                probe_co2_min,
+                probe_co2_max,
+                float(cfg.physics.get("probe_co2_spread_ppm", 40.0)),
+                n_points,
+                device,
+            ),
+            probe_block(
+                case.level("temperature"),
+                probe_temperature_min,
+                probe_temperature_max,
+                float(cfg.physics.get("probe_temperature_spread_c", 0.6)),
+                n_points,
+                device,
+            ),
+            probe_block(
+                case.level("humidity"),
+                probe_humidity_min,
+                probe_humidity_max,
+                float(cfg.physics.get("probe_humidity_spread_pct", 2.5)),
+                n_points,
+                device,
+            ),
+        )
+
     # Every feature is mapped to roughly [-1, 1] before it reaches the network. Raw metres, seconds,
     # ppm and kelvin as separate inputs differ by three orders of magnitude, and a tanh MLP fed them
     # saturates in every layer at initialisation: the first run collapsed to a constant field with an
@@ -1051,7 +1083,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         window_single, door_single = tie_openings(
             sample_window_velocities(1, people_single, sealed_single), sealed_single
         )
-        probe_single = sample_probe_values(1)
+        probe_single = case_probe_values(1)
         features = assemble_features(
             coords,
             t,
@@ -1135,7 +1167,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         # Each point's own window column: the through-flow it is subject to.
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
-        probes = sample_probe_values(pts.shape[0])
+        probes = case_probe_values(pts.shape[0])
         # Each window's own probe supplies its inlet condition: one measurement, one column.
         window_temperature = probes[1][:, 1 : 1 + num_windows].gather(1, selector)
         window_humidity = probes[2][:, 1 : 1 + num_windows].gather(1, selector)
@@ -1180,7 +1212,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 assemble_features(
                     pts,
                     t,
-                    sample_probe_values(n_points_per_door),
+                    case_probe_values(n_points_per_door),
                     window_velocity,
                     door_velocity,
                     people_batch,
@@ -1222,7 +1254,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         t = (
             torch.rand(n_points, 1, device=device, dtype=torch.float32) * t_max
         ).requires_grad_(True)
-        probes = sample_probe_values(n_points)
+        probes = case_probe_values(n_points)
         people = sample_people(n_points)
         sealed = draw_sealed(people)
         window_velocity, door_velocity = tie_openings(
@@ -1262,7 +1294,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         probe_index = torch.randint(0, PROBE_COUNT, (n_points,), device=device)
         coords = probes_xyz[probe_index]
         t_zero = torch.zeros(n_points, 1, device=device, dtype=torch.float32)
-        probes = sample_probe_values(n_points)
+        probes = case_probe_values(n_points)
         co2_target = probes[0].gather(1, probe_index.view(-1, 1))
         temperature_target = probes[1].gather(1, probe_index.view(-1, 1))
         # The station reports RH; the field carries W, so the anchor is the converted value.
@@ -1659,7 +1691,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             #     tolerates - measured at ~2000 ppm while every probe read 700. A data term on a
             #     measured quantity (the room average), not a re-weighting of an existing term.
             #     One case per iteration: the spatial mean is exact, the case is a draw.
-            bulk_probes = sample_probe_values(1)
+            bulk_probes = case_probe_values(1)
             bulk_people = sample_people(1)
             bulk_sealed = draw_sealed(bulk_people)
             bulk_window, bulk_door = tie_openings(
