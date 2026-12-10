@@ -120,6 +120,20 @@ class RoomField:
     def __init__(self, checkpoint: str, device: torch.device, nu: float, diffusivity: float,
                  inference: str | None = None) -> None:
         self.inf = load_inference_module(checkpoint, inference)
+        # The audit differentiates the served field, so it needs a module that can build ONE scaled
+        # feature vector and run it with autograd. Family 13's exporter takes a dict of per-stage
+        # tensors and wraps its forward in no_grad, so it cannot serve this path: the differentiable
+        # per-stage adapter is still open (plan T7.3). Say so, instead of failing mid-run on a missing
+        # attribute.
+        needed = ("load_model", "layout_of", "scaling_from", "build_features",
+                  "predict_in_batches")
+        missing = [name for name in needed if not hasattr(self.inf, name)]
+        if missing:
+            raise SystemExit(
+                f"{checkpoint}: the {family_of(checkpoint) or 'unnamed'} exporter has no audit "
+                f"API (missing {missing}). A decoupled checkpoint needs a differentiable per-stage "
+                f"adapter; see the plan's T7.3."
+            )
         self.model, self.metadata = self.inf.load_model(checkpoint, device)
         self.layout = self.inf.layout_of(self.metadata, int(self.model.in_features))
         self.scaling = self.inf.scaling_from(self.metadata, self.layout)
