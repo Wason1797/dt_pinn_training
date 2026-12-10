@@ -929,29 +929,43 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             envelope_np = wall_batch["envelope"][:n_points]
         coords = torch.tensor(points, device=device, dtype=torch.float32, requires_grad=True)
         normals = torch.tensor(normals_np, device=device, dtype=torch.float32)
-        t, _ = sample_times(n_points)
-        t.requires_grad_(True)
-        people = sample_people(n_points)
-        sealed = draw_sealed(people)
-        window_velocity, door_velocity = tie_openings(
-            sample_window_velocities(n_points, people, sealed), sealed
+        # ONE scenario for the whole wall batch: time, people, sealed state, opening speeds and probe
+        # readings are drawn once and expanded. The envelope terms are aggregates - a net flow is a sum
+        # over one face - and an aggregate over points that answer to different scenarios is
+        # meaningless, because a leak at 5 m/s cancels against one at 0.05 m/s.
+        t_single, _ = sample_times(1)
+        t_single.requires_grad_(True)
+        t = t_single.expand(n_points, 1)
+        people_single = sample_people(1)
+        sealed_single = draw_sealed(people_single)
+        window_single, door_single = tie_openings(
+            sample_window_velocities(1, people_single, sealed_single), sealed_single
         )
+        probe_single = sample_probe_values(1)
         features = assemble_features(
             coords,
             t,
-            sample_probe_values(n_points),
-            window_velocity,
-            door_velocity,
-            people,
+            tuple(values.expand(n_points, -1) for values in probe_single),
+            window_single.expand(n_points, -1),
+            door_single.expand(n_points, -1),
+            people_single.expand(n_points, -1),
         )
         # The scale the envelope balance is judged against: the air the openings admit. The tie pins
-        # the doors to the same volumetric flow, so the openings carry twice the window flow. Each wall
-        # point carries its own scenario, so this is averaged over the same points net_flow averages.
-        opening_flow = float((2.0 * (window_velocity * window_area_m2).sum(dim=1)).mean())
+        # the doors to the same volumetric flow, so the openings carry twice the window flow, and now
+        # that the batch shares one scenario this is that scenario's flow rather than an average.
+        opening_flow = float((2.0 * (window_single * window_area_m2).sum(dim=1)).mean())
         # 0.05 m3/s is ~1 % of the flow these openings carry, and it is a floor only for a batch whose
         # openings are all shut: without it a sealed sample that leaks divides by 1e-6 and pays 1e12,
         # which is a gradient explosion rather than a constraint.
-        return coords, t, features, normals, envelope_np, max(opening_flow, 0.05)
+        return (
+            coords,
+            t,
+            features,
+            normals,
+            envelope_np,
+            max(opening_flow, 0.05),
+            float(sealed_single.item()),
+        )
 
     def sample_windows(n_points_per_window: int):
         """Points on every window body, each with that window's own target flux.
@@ -1445,9 +1459,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             current_step["iteration"] = i
             optimizer.zero_grad()
 
-            wall_coords, wall_t, inp_walls, wall_normals, wall_on_envelope, opening_flow = (
-                sample_walls(pts_walls, i)
-            )
+            (
+                wall_coords,
+                wall_t,
+                inp_walls,
+                wall_normals,
+                wall_on_envelope,
+                opening_flow,
+                wall_sealed,
+            ) = sample_walls(pts_walls, i)
             (
                 window_features,
                 window_pts,
@@ -1572,9 +1592,15 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # x opening flow). Dividing by the envelope area put a 15 m3/s leak at 1.1e-3 beside loss
             # terms of order 1, so the penalty could not bind: the net flux drifted from -11 to -15 m3/s
             # while every other term improved.
+            # Two guards, both earned by measurement. A sealed room admits no air, so "leak as a
+            # fraction of the admitted flow" is undefined there and the sealed state has its own term
+            # (loss_sealed); this one stands down. And a window barely open admits ~0.01 m3/s, so the
+            # ratio reached 1.9e6 on an early field and its square would be a gradient explosion rather
+            # than a constraint - so the penalty is Huber: quadratic to 10, linear (slope 20) beyond.
+            leak = net_flow / opening_flow
             loss_face_flux = (
-                (net_flow / opening_flow) ** 2
-                if envelope_area > 0.0
+                torch.where(leak.abs() <= 10.0, leak**2, 20.0 * leak.abs() - 100.0)
+                if envelope_area > 0.0 and wall_sealed < 0.5
                 else torch.zeros((), device=device)
             )
             # The per-face penalty joins no-penetration under the same weight: it is the same physical
