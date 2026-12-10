@@ -37,9 +37,38 @@ from training.openings_sources import people_sources  # noqa: E402
 AIR_DENSITY = 1.2
 
 
-def load_inference_module():
-    """Load the 40-column exporter by path: its name starts with a digit, so it is not importable."""
-    path = os.path.join(REPO_ROOT, "inference", "10_inference_openings_occupancy.py")
+#: The exporter each family is served by. The family string a checkpoint declares is the same string the
+#: twin's ``dt_models.model_type`` names, so one lookup here and one there cannot disagree.
+INFERENCE_BY_FAMILY = {
+    "openings_occupancy": "10_inference_openings_occupancy.py",
+    "openings_ventilation": "10_inference_openings_occupancy.py",
+    "openings_ventilation_time_induced": "10_inference_openings_occupancy.py",
+    "decoupled_openings": "13_inference_decoupled.py",
+}
+DEFAULT_INFERENCE = "10_inference_openings_occupancy.py"
+
+
+def family_of(checkpoint: str) -> str:
+    """The ``model_family`` a checkpoint declares, or "" when it predates the key."""
+    try:
+        raw = torch.load(checkpoint, map_location="cpu", weights_only=False)
+    except Exception:  # a file this script cannot read is the loader's error to report, not this one's
+        return ""
+    if not isinstance(raw, dict):
+        return ""
+    return str(raw.get("model_family") or "")
+
+
+def load_inference_module(checkpoint: str | None = None, filename: str | None = None):
+    """Load the family's exporter by path: its name starts with a digit, so it is not importable.
+
+    Family 13's checkpoint holds three networks with three input layouts, so it needs its own exporter -
+    the 40-column one would rebuild a single network out of a ``stages`` block and fail on the state dict.
+    """
+    name = filename or INFERENCE_BY_FAMILY.get(
+        family_of(checkpoint) if checkpoint else "", DEFAULT_INFERENCE
+    )
+    path = os.path.join(REPO_ROOT, "inference", name)
     spec = importlib.util.spec_from_file_location("inference_openings", path)
     if spec is None or spec.loader is None:
         raise ImportError(f"cannot load {path}")
@@ -88,8 +117,9 @@ def self_test() -> List[Tuple[str, bool, str]]:
 class RoomField:
     """The served function, plus the differentiable form the residual functions need."""
 
-    def __init__(self, checkpoint: str, device: torch.device, nu: float, diffusivity: float) -> None:
-        self.inf = load_inference_module()
+    def __init__(self, checkpoint: str, device: torch.device, nu: float, diffusivity: float,
+                 inference: str | None = None) -> None:
+        self.inf = load_inference_module(checkpoint, inference)
         self.model, self.metadata = self.inf.load_model(checkpoint, device)
         self.layout = self.inf.layout_of(self.metadata, int(self.model.in_features))
         self.scaling = self.inf.scaling_from(self.metadata, self.layout)
@@ -450,10 +480,20 @@ def main() -> int:
     )
     parser.add_argument("--json", type=str, default=None, help="also write the numbers to this path")
     parser.add_argument("--device", type=str, default="auto", choices=["auto", "cpu", "cuda", "mps"])
+    parser.add_argument(
+        "--inference",
+        type=str,
+        default=None,
+        help="exporter file in inference/ to load instead of the one the checkpoint's model_family "
+        "selects (default: by family; 13_inference_decoupled.py for a decoupled checkpoint)",
+    )
     args = parser.parse_args()
 
-    device = load_inference_module().select_device(args.device)
-    field = RoomField(args.checkpoint, device, nu=args.nu, diffusivity=args.diffusivity)
+    # One exporter for the whole run: the checkpoint's family decides it, `--inference` can override it.
+    exporter = load_inference_module(args.checkpoint, args.inference)
+    device = exporter.select_device(args.device)
+    field = RoomField(args.checkpoint, device, nu=args.nu, diffusivity=args.diffusivity,
+                      inference=args.inference)
     window_speed = args.window
     if args.balanced:
         window_area = opening_area(field.metadata["window_bounds"])
