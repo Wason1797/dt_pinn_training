@@ -541,6 +541,30 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 else "independent draw (no base histogram)"
             )
         )
+    # One histogram per curriculum stage, so a fine-tune weights a case by how often its own stage saw
+    # that state. With the ladder off, everything goes into the single table above and the labels stay
+    # `base` / `fine-tune`, so an existing run reproduces its CSV exactly.
+    case_histograms: Dict[str, WindowHistogram] = {}
+    case_sealed_histograms: Dict[str, SealedHistogram] = {}
+
+    def window_histogram_for(case_name: str) -> WindowHistogram:
+        if not curriculum_enabled:
+            return histogram
+        if case_name not in case_histograms:
+            case_histograms[case_name] = WindowHistogram(
+                bucket_width=int(cfg.sampling.people_bucket_width)
+            )
+        return case_histograms[case_name]
+
+    def sealed_histogram_for(case_name: str) -> SealedHistogram:
+        if not curriculum_enabled:
+            return sealed_histogram
+        if case_name not in case_sealed_histograms:
+            case_sealed_histograms[case_name] = SealedHistogram(
+                bucket_width=int(cfg.sampling.people_bucket_width)
+            )
+        return case_sealed_histograms[case_name]
+
     # The base stage draws independently; the fine-tune reweights by what the base stage saw. A
     # fine-tune from an outside checkpoint has no histogram and falls back to the independent draw.
     window_weights = None
@@ -554,6 +578,24 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 else f"{window_weights.shape[0]} people buckets reweighted from {histogram_path}"
             )
         )
+    window_weights_by_case: Dict[str, torch.Tensor] = {}
+    if stage.label == "fine-tune" and curriculum_enabled and reweight_by_stage:
+        window_weights_by_case = WindowHistogram.weights_by_stage(
+            histogram_path,
+            num_states=num_windows + 1,
+            cap=float(cfg.sampling.fine_tune_cap),
+        )
+        log.info(
+            "fine-tune window sampling: per-stage weights for "
+            f"{sorted(window_weights_by_case)}"
+        )
+
+    def window_weights_now():
+        """The weight table for the current case: its own stage's, or the single base table."""
+        if window_weights_by_case:
+            return window_weights_by_case.get(current_case["case"].name)
+        return window_weights
+
     for kind, bodies in (("Window", window_bodies), ("Door", door_bodies)):
         for idx, body in enumerate(bodies, start=1):
             log.info(
@@ -747,7 +789,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         closes every window too, because an inflow with no outlet is not a room state.
         """
         sealed = sealed_sampling.draw(people, sealed_weights)
-        sealed_histogram.record(people, sealed)
+        sealed_histogram_for(current_case["case"].name).record(people, sealed)
         return sealed
 
     def sample_window_velocities(
@@ -759,8 +801,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         histogram counts the state the case is actually in. Recording the raw draw would report a
         sealed case as having windows open.
         """
-        flags = torch.maximum(sampling.draw(people, window_weights), sealed)
-        histogram.record(people, flags)
+        flags = torch.maximum(sampling.draw(people, window_weights_now()), sealed)
+        window_histogram_for(current_case["case"].name).record(people, flags)
         velocity = v_min + torch.rand(n_points, num_windows, device=device) * (
             v_max - v_min
         )
@@ -777,8 +819,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         case = current_case["case"]
         if case.uniform:
             return sample_window_velocities(n_points, people, sealed)
-        flags = torch.maximum(sampling.draw(people, window_weights), sealed)
-        histogram.record(people, flags)
+        flags = torch.maximum(sampling.draw(people, window_weights_now()), sealed)
+        window_histogram_for(current_case["case"].name).record(people, flags)
         speed = lerp(case.level("window_speed"), v_min, v_max)
         velocity = torch.full((n_points, num_windows), speed, device=device)
         return velocity * (1.0 - flags)
@@ -799,7 +841,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         sealed = torch.full(
             (people.shape[0],), float(case.sealed), device=device, dtype=torch.float32
         )
-        sealed_histogram.record(people, sealed)
+        sealed_histogram_for(current_case["case"].name).record(people, sealed)
         return sealed
 
     def draw_probe(n_rows: int, values, low: float, high: float, spread: float):
@@ -2190,10 +2232,22 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     pvd_path = os.path.join(iter_dir, "openings_timelapse.pvd")
                     write_pvd_file(pvd_path, pvd_entries)
 
-                histogram.write_csv(histogram_path, iteration=i, stage=stage.label)
-                sealed_histogram.write_csv(
-                    sealed_histogram_path, iteration=i, stage=stage.label
-                )
+                if curriculum_enabled:
+                    for case_name, table in case_histograms.items():
+                        table.write_csv(
+                            histogram_path, iteration=i, stage=f"{stage.label}/{case_name}"
+                        )
+                    for case_name, sealed_table in case_sealed_histograms.items():
+                        sealed_table.write_csv(
+                            sealed_histogram_path,
+                            iteration=i,
+                            stage=f"{stage.label}/{case_name}",
+                        )
+                else:
+                    histogram.write_csv(histogram_path, iteration=i, stage=stage.label)
+                    sealed_histogram.write_csv(
+                        sealed_histogram_path, iteration=i, stage=stage.label
+                    )
                 extra_meta = build_extra_meta()
                 save_training_checkpoint(
                     os.path.join(output_dir, f"model_checkpoint_{i:05d}.pth"),

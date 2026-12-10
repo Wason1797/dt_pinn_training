@@ -11,6 +11,9 @@ while the probes still identify each window to the network.
   bucket, so an under-represented count is sampled more often. The hot rule still applies.
 
 Counts are per (people bucket, open windows) and go to ``sampling_histogram.csv``, one block per snapshot.
+With a curriculum the ``stage`` label is ``<stage>/<case>`` (``base/sealed_co2``), and the fine-tune reads
+one table per case: a state that is rare inside a short stage must not be weighted by how often the whole
+base run saw it.
 """
 
 import csv
@@ -156,6 +159,37 @@ class WindowHistogram:
                 writer.writerow(
                     [stage, iteration, bucket, state, count, f"{count / total:.6f}"]
                 )
+
+    @staticmethod
+    def stages_in_file(path: str) -> list:
+        """The distinct ``stage`` labels a histogram file carries, in first-seen order."""
+        seen: list = []
+        with open(path, newline="") as handle:
+            for row in csv.DictReader(handle):
+                label = str(row.get("stage") or "")
+                if label and label not in seen:
+                    seen.append(label)
+        return seen
+
+    @classmethod
+    def weights_by_stage(
+        cls, path: str, num_states: int, cap: float
+    ) -> Dict[str, torch.Tensor]:
+        """One weight table per ``base/<case>`` label, keyed by the case name.
+
+        A stepped ladder visits a handful of discrete states per stage, so a single table over the whole
+        base stage hides exactly what it is for: that "six windows open" is rare in the speed stage and
+        common in the full stage. Keying by the case keeps each stage's weighting honest.
+        """
+        tables: Dict[str, torch.Tensor] = {}
+        for label in cls.stages_in_file(path):
+            if not label.startswith("base/"):
+                continue
+            case = label.split("/", 1)[1]
+            table = cls.read_csv(path, stage=label)
+            if table.counts:
+                tables[case] = table.weights(num_states, cap)
+        return tables
 
     @classmethod
     def read_csv(cls, path: str, stage: str) -> "WindowHistogram":
