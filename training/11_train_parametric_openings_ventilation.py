@@ -839,7 +839,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         if case.uniform:
             return draw_sealed(people)
         sealed = torch.full(
-            (people.shape[0],), float(case.sealed), device=device, dtype=torch.float32
+            (people.shape[0], 1), float(case.sealed), device=device, dtype=torch.float32
         )
         sealed_histogram_for(current_case["case"].name).record(people, sealed)
         return sealed
