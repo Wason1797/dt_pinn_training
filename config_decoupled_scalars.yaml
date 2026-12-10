@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 #
-# LIVE config, read ONLY by training/13b_train_passive_scalars.py (family 13, stage 2).
+# LIVE config, read ONLY by training/13_train_decoupled.py (family 13, stage 2).
 #
 # Stage 2 trains two independent 1-channel networks on a flow that stage 1 has already solved and
 # this config does not touch:
@@ -10,7 +10,7 @@
 #   humidity  <- the same 22 columns, with the nine probe columns being that probe's W (kg/kg),
 #                derived from its measured %RH at its own temperature
 #
-# `flow_checkpoint` names the five-channel file from training/13a_train_flow_thermal.py. It has no
+# `flow_checkpoint` names stage 1's five-channel model_final.pth. It has no
 # default on purpose: without a stage-1 file there is nothing to advect with, and the trainer raises
 # a ValueError that names this key rather than inventing a flow.
 #

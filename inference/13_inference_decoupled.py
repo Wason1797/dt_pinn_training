@@ -3,7 +3,8 @@
 
 """Inference and visualization exporter for family 13's decoupled, three-network checkpoints.
 
-Companion to training/13a_train_flow_thermal.py and training/13b_train_passive_scalars.py. A family
+Serves a family-13 bundle written by training/13_train_decoupled.py: the exported checkpoint is the
+contract, and training/decoupled_bundle.py holds the layout. A family
 13 file is **one** ``dt_models`` row carrying **three** networks, and no single network emits the
 seven served channels:
 

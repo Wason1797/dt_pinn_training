@@ -1,14 +1,14 @@
 # SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
 # SPDX-License-Identifier: Apache-2.0
 #
-# LIVE config, read ONLY by training/13a_train_flow_thermal.py (family 13, stage 1).
+# LIVE config, read ONLY by training/13_train_decoupled.py (family 13, stage 1).
 #
 # 22 inputs = (x, y, z, t) + 6 window speeds + 2 door speeds + 6 window temperatures
 #   + 2 door temperatures + 1 centre-probe temperature + n_people.
 # Outputs, five channels: u, v, w, p, temperature_c.
 #
 # Stage 1 solves the flow and the heat and nothing else: no CO2 column and no water-vapour column
-# reaches this network. Stage 2 (config_decoupled_scalars.yaml, training/13b_...) freezes this field
+# reaches this network. Stage 2 (config_decoupled_scalars.yaml) freezes this field
 # and learns CO2 and water vapour as passive scalars carried by it.
 #
 # The CO2 and humidity probe keys below are read by the shared probe sampler

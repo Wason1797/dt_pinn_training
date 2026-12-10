@@ -255,7 +255,7 @@ back; **Open** = known and still unsolved at the last session.
   the ratio by inflating the interior speed as cheaply as by closing the wall. The terms that would resist
   were five orders of magnitude smaller in the same sum.
 - Fix: `interior_speed = ….detach()`, pass it as an explicit reference to both wall terms, in families 11, 12
-  and 13a (13b's bars are fixed constants). Commit `265e4b4`.
+  and family 13's flow stage (stage 2's bars are fixed constants). Commit `265e4b4`.
 - Status: Fixed. Measured effect at 150 iterations: walls lower through the middle of the run, `phy`/IC in the
   same regime. The term only becomes informative once the field is a fluid.
 
