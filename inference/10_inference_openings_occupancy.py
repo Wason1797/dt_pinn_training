@@ -53,7 +53,8 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
-from training.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
+from training.hard_bc import envelope_conditions  # needs REPO_ROOT on sys.path, hence the import position
+from training.openings_inputs import probe_names
 from training.openings_physics import HUMIDITY_CHANNEL
 
 
@@ -131,6 +132,7 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
     # Applied after both branches: the head's last layer is linear per channel, and every consumer
     # (audit, exporters) needs the physical units, not just the FullyConnected path.
     model = output_transform(model, metadata, out_features)
+    model = envelope_conditions(model, metadata, device)
     return model, metadata
 
 

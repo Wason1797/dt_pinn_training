@@ -11,7 +11,7 @@ tangential component stay free. The layer is thinner than the 0.70 m between a f
 line, so the boundary condition and the measured initial condition at the probes agree.
 """
 
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 
 import torch
 from torch import nn
@@ -208,3 +208,134 @@ def project_from_features(
     return torch.cat(
         [projection(coords, out[:, 0:3], win_targets, door_targets), out[:, 3:]], dim=1
     )
+
+
+class EnvelopeConditions(nn.Module):
+    """A model together with the envelope conditions declared by the checkpoint that trained it.
+
+    The conditions are part of the field the run learned, so they travel with the model: a checkpoint
+    trained with them and served without them draws a field that crosses the walls the run closed.
+    ``in_features`` and ``out_features`` are re-exposed because callers validate a checkpoint's layout
+    against the network they rebuilt.
+    """
+
+    def __init__(
+        self,
+        network: nn.Module,
+        projection: WallOpeningProjection,
+        layout: Sequence[str],
+        feature_scale: Sequence[float],
+        feature_offset: Sequence[float],
+        num_windows: int,
+        num_doors: int,
+        tau_ramp: float,
+        inlet_floor: float,
+    ) -> None:
+        super().__init__()
+        self.network = network
+        self.projection = projection
+        self.layout = list(layout)
+        self.num_windows = int(num_windows)
+        self.num_doors = int(num_doors)
+        self.tau_ramp = float(tau_ramp)
+        self.inlet_floor = float(inlet_floor)
+        self.in_features = getattr(network, "in_features", None)
+        self.out_features = getattr(network, "out_features", None)
+        self.register_buffer(
+            "feature_scale", torch.as_tensor(feature_scale, dtype=torch.float32)
+        )
+        self.register_buffer(
+            "feature_offset", torch.as_tensor(feature_offset, dtype=torch.float32)
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        out = self.network(features)
+        return project_from_features(
+            out,
+            features,
+            self.layout,
+            self.feature_scale,
+            self.feature_offset,
+            projection=self.projection,
+            num_windows=self.num_windows,
+            num_doors=self.num_doors,
+            tau_ramp=self.tau_ramp,
+            inlet_floor=self.inlet_floor,
+        )
+
+
+def _sequence(metadata: Mapping[str, object], key: str) -> list[object]:
+    value = metadata.get(key)
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"checkpoint field {key!r} is not a sequence")
+    return list(value)
+
+
+def _numbers(metadata: Mapping[str, object], key: str) -> list[float]:
+    return [float(entry) for entry in _sequence(metadata, key)]
+
+
+def _boxes(metadata: Mapping[str, object], key: str) -> list[list[float]]:
+    boxes: list[list[float]] = []
+    for box in _sequence(metadata, key):
+        if not isinstance(box, (list, tuple)):
+            raise ValueError(f"checkpoint field {key!r} holds a box that is not a sequence")
+        boxes.append([float(coordinate) for coordinate in box])
+    return boxes
+
+
+def _names(metadata: Mapping[str, object], key: str) -> list[str]:
+    return [str(entry) for entry in _sequence(metadata, key)]
+
+
+def _number(
+    metadata: Mapping[str, object], key: str, default: float | None
+) -> float | None:
+    value = metadata.get(key)
+    if value is None:
+        return default
+    return float(value)
+
+
+def envelope_conditions(
+    network: nn.Module,
+    metadata: Mapping[str, object],
+    device: torch.device | None = None,
+) -> nn.Module:
+    """Wrap ``network`` with the envelope conditions its checkpoint declares, or return it unchanged."""
+    if not metadata.get("hard_wall_bc"):
+        return network
+
+    layout = _names(metadata, "input_layout")
+    scale = _numbers(metadata, "input_scale")
+    offset = _numbers(metadata, "input_offset")
+    if len(scale) != len(layout) or len(offset) != len(layout):
+        raise ValueError(
+            "the checkpoint's feature scale/offset do not match its input_layout"
+        )
+    layer_m = _number(metadata, "hard_wall_bc_layer_m", default=None)
+    if layer_m is None:
+        raise ValueError(
+            "hard_wall_bc is set but the checkpoint carries no hard_wall_bc_layer_m"
+        )
+    windows = _boxes(metadata, "window_bounds")
+    doors = _boxes(metadata, "door_bounds")
+    projection = WallOpeningProjection(
+        _numbers(metadata, "bounds"),
+        windows,
+        doors,
+        layer_m=layer_m,
+        probe_standoff_m=_number(metadata, "probe_standoff_m", default=0.70) or 0.70,
+    )
+    wrapped = EnvelopeConditions(
+        network,
+        projection,
+        layout,
+        scale,
+        offset,
+        num_windows=len(windows),
+        num_doors=len(doors),
+        tau_ramp=_number(metadata, "tau_ramp", default=0.05) or 0.05,
+        inlet_floor=_number(metadata, "inlet_floor", default=1e-3) or 1e-3,
+    )
+    return wrapped.to(device) if device is not None else wrapped
