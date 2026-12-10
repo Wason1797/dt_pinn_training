@@ -2215,6 +2215,7 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
             print(f"[eval {iteration}] people={people} failed: {error}")
             continue
         gates = report["gates"]
+        equations = report.get("equations") or {}
         passed = sum(1 for gate in gates if gate["ok"])
         detail = {gate["gate"].split()[0]: gate["detail"] for gate in gates}
         rows.append(
@@ -2230,6 +2231,13 @@ def evaluate_checkpoint(path: str, iteration: int, cfg: DictConfig) -> None:
                 "V7": detail.get("V7", ""),
                 "S3": detail.get("S3", ""),
                 "S4": detail.get("S4", ""),
+                # The equations' own RMS, so a run's history says which equation is failing instead of
+                # one gate count that every term can hide behind. `equations` is the audit's JSON block.
+                "eq_continuity": f"{float(equations.get('continuity', 0.0)):.3e}",
+                "eq_momentum": f"{max(equations.get('momentum') or [0.0]):.3e}",
+                "eq_co2": f"{float(equations.get('transport_ppm_s', 0.0)):.3e}",
+                "eq_energy": f"{float(equations.get('energy_k_s', 0.0)):.3e}",
+                "eq_humidity": f"{float(equations.get('humidity_kg_kg_s', 0.0)):.3e}",
                 **measured,
             }
         )

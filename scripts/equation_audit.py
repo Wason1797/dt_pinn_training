@@ -530,25 +530,30 @@ def main() -> int:
                     variance_explained(np.linalg.norm(out[:, 0:3], axis=1), pts, 0))
     gate("V5 not a function of x", explained <= 0.70, f"x explains {explained:.2f} of the variance", results)
 
+    scalar = scalar_report(field, scenario, args.time, args.resolution)
     # V7 is the defect this family exists to fix: a field that does not move is an exact solution of the
     # transport equation, so every equation gate can look acceptable while the room is frozen. It only
     # means something where air actually moves or somebody is breathing: an empty, shut room at 300 s is
-    # supposed to be flat, and demanding motion there would reward a model that invents it.
+    # supposed to be flat, and demanding motion there would reward a model that invents it - and a sealed
+    # room with nobody in it must not change any of the three scalars at all. The drift is read from the
+    # same means S3/S5/S6 use, so the reported numbers agree with theirs.
     moves_air = window_speed > 0.0 or args.door > 0.0
     breathes = bool(field.takes_people and args.people > 0)
     out_early = field.at(pts, 0.0, scenario)
     moved = float(np.mean(np.abs(out[:, 4] - out_early[:, 4])))
     explained_early = variance_explained(out_early[:, 4], pts, 0)
+    drift = abs(float(scalar["means"]["co2"][-1] - scalar["means"]["co2"][0]))
+    drift_t = abs(float(scalar["means"]["temperature"][-1] - scalar["means"]["temperature"][0]))
+    drift_w = abs(float(scalar["means"]["humidity"][-1] - scalar["means"]["humidity"][0]))
     if moves_air or breathes:
         gate("V7 the field evolves in time", moved >= 50.0,
              f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm; x explains {explained_early:.2f} at "
              f"t=0, {explained:.2f} at the end", results)
     else:
-        gate("V7 the field is still with no air and no people", moved < 50.0,
-             f"mean |c({args.time:.0f}) - c(0)| {moved:.1f} ppm with every opening shut and nobody in "
-             f"the room; x explains {explained_early:.2f} at t=0, {explained:.2f} at the end", results)
-
-    scalar = scalar_report(field, scenario, args.time, args.resolution)
+        gate("V7 the field is still with no air and no people",
+             bool(drift < 5.0 and drift_t < 0.05 and drift_w < 5e-5),
+             f"CO2 {drift:.1f} ppm (< 5), T {drift_t:.3f} K (< 0.05), W {drift_w:.2e} kg/kg (< 5e-5) "
+             f"over {args.time:.0f} s, every opening shut and nobody in the room", results)
     # The probes are the checkpoint's own initial condition, not the air coming in the window. This
     # family stores a derived range and draws the nine probes across it, so the field is checked
     # against that range and the room mean against its midpoint; a checkpoint that stores measured
@@ -611,6 +616,57 @@ def main() -> int:
         ok = expected > 0 and abs(measured - expected) <= 0.30 * expected
         gate("S4 people response", ok,
              f"measured {measured:+.2f} ppm, box model {expected:+.2f} ppm at t={args.time:.0f} s", results)
+
+    # S7: a sealed room with people must gain exactly what they emit - no more (a source the model
+    # invents) and no less (a sink nobody asked for). The rates are the repo's own (opening_sources),
+    # and the bands are the plan's: +-15 % of the analytic rise.
+    if field.takes_people and args.people > 0:
+        volume = float(field.metadata["room_volume_m3"])
+        rates = people_sources(torch.tensor([float(args.people)]), volume)
+        expected_c = float(rates.co2_ppm_s) * args.time
+        expected_t = float(rates.temperature_k_s) * args.time
+        expected_w = float(rates.moisture_kg_s) / (AIR_DENSITY * volume) * args.time
+        sealed = field.scenario(args.co2, args.temperature, args.humidity, 0.0, 0.0,
+                                float(args.people))
+        sealed_scalar = scalar_report(field, sealed, args.time, args.resolution)
+        got_c = float(sealed_scalar["means"]["co2"][-1] - sealed_scalar["means"]["co2"][0])
+        got_t = float(sealed_scalar["means"]["temperature"][-1]
+                      - sealed_scalar["means"]["temperature"][0])
+        got_w = float(sealed_scalar["means"]["humidity"][-1] - sealed_scalar["means"]["humidity"][0])
+        inside = (
+            abs(got_c - expected_c) <= 0.15 * expected_c
+            and abs(got_t - expected_t) <= 0.15 * expected_t
+            and abs(got_w - expected_w) <= 0.15 * expected_w
+        )
+        gate("S7 sealed accumulation", inside,
+             f"CO2 {got_c:+.1f} of {expected_c:+.1f} ppm, T {got_t:+.3f} of {expected_t:+.3f} K, "
+             f"W {got_w:+.2e} of {expected_w:+.2e} kg/kg at {args.time:.0f} s", results)
+
+    # S8: with a concentration above the inlet's and clean air outside, the room's mean must decay at the
+    # air-change rate its own openings carry - k_eff / (Q/V) in [0.6, 1.4]. Below it the scalar is
+    # stagnant (the flow does not flush it); above it the room is ventilated twice (a Dirichlet inlet AND
+    # the room-scale exchange), which is exactly the double count the closure switch prevents. The fit
+    # starts at 60 s so the initial-condition transient is not the answer.
+    supply = float(np.mean(scenario["windows"])) * opening_area(field.metadata["window_bounds"])
+    volume = float(field.metadata["room_volume_m3"])
+    k_supply = supply / volume if volume > 0.0 else 0.0
+    if k_supply > 0.0:
+        fit_times = np.linspace(0.2 * args.time, args.time, 9)
+        fit_pts = field.grid(args.resolution)
+        means = np.array([float(np.mean(field.at(fit_pts, float(when), scenario)[:, 4]))
+                          for when in fit_times])
+        inlet_co2 = float(field.metadata.get("ambient_co2_ppm", 420.0))
+        excess = means - inlet_co2
+        keep = excess > 1.0
+        if int(keep.sum()) >= 3:
+            k_eff = -float(np.polyfit(fit_times[keep], np.log(excess[keep]), 1)[0])
+            gate("S8 decay time constant", 0.6 <= k_eff / k_supply <= 1.4,
+                 f"k_eff {k_eff:.4e} 1/s over {fit_times[0]:.0f}-{fit_times[-1]:.0f} s against the "
+                 f"supply's {k_supply:.4e} 1/s, ratio {k_eff / k_supply:.2f} (want 0.6-1.4)", results)
+        else:
+            gate("S8 decay time constant", False,
+                 f"the room's mean never fell below {inlet_co2 + 1:.0f} ppm in "
+                 f"{args.time:.0f} s: {np.round(means, 1).tolist()}", results)
 
     if args.json:
         with open(args.json, "w", encoding="utf-8") as handle:
