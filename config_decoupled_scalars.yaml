@@ -1,0 +1,224 @@
+# SPDX-FileCopyrightText: Copyright (c) 2023 - 2026 NVIDIA CORPORATION & AFFILIATES.
+# SPDX-License-Identifier: Apache-2.0
+#
+# LIVE config, read ONLY by training/13b_train_passive_scalars.py (family 13, stage 2).
+#
+# Stage 2 trains two independent 1-channel networks on a flow that stage 1 has already solved and
+# this config does not touch:
+#
+#   co2       <- (x, y, z, t) + 6 window speeds + 2 door speeds + 9 probe CO2 columns + n_people
+#   humidity  <- the same 22 columns, with the nine probe columns being that probe's W (kg/kg),
+#                derived from its measured %RH at its own temperature
+#
+# `flow_checkpoint` names the five-channel file from training/13a_train_flow_thermal.py. It has no
+# default on purpose: without a stage-1 file there is nothing to advect with, and the trainer raises
+# a ValueError that names this key rather than inventing a flow.
+#
+# The flow knobs (nu, beta, t_alpha, t_ref_scale, output_velocity_scale, pressure_scale) are stage
+# 1's equations. They stay here so the two family-13 configs stay diffable, and stage 2 reads none of
+# them: its fields are one scalar each, with no momentum and no buoyancy. `t_ambient` is the one
+# exception - the validation snapshot uses it as its nominal probe temperature.
+#
+# YAML gotcha: write exponents with a decimal point (1.0e-3, not 1e-3).
+
+arch:
+  # 4 x 256 for the two scalar nets, on purpose: the flow's width belongs to stage 1, and each of
+  # these nets maps 22 inputs to one number.
+  num_layers: 4
+  layer_size: 256
+  activation: tanh
+  skip_connections: false
+  weight_norm: false
+
+optimizer:
+  lr: 1.0e-3
+
+# The five terms of one scalar's objective, exactly family 11's:
+#   w_pde * mean(res^2) + windows * (inlet + sealed) + walls_scalar_flux * wall_flux
+#     + ic * IC + bulk * bulk
+loss_weights:
+  phy: 1.0                 # the transport residual, per scalar
+  # 3, not 1: the window condition is the one the wall and the interior compete with, and a
+  # Dirichlet that is sacrificed turns the inlet into a suggestion.
+  windows: 3.0
+  # Zero normal scalar flux on every wall. A solid face is impermeable and (no wall U-value is
+  # measured) adiabatic, so nothing in the objective may let a scalar diffuse through it.
+  walls_scalar_flux: 0.5
+  # The nine probes at t = 0. The only measured state the budget has.
+  ic: 1.0
+  # The room average against the average of the nine probes: nine pinned points cannot determine a
+  # 444.8 m3 room, and without this the nets fill the bulk with whatever the physics tolerates.
+  bulk: 1.0
+
+points:
+  interior: 8000
+  # 4x the old 2000: the wall pool covers 438 m2, so 2000 points sit 0.47 m apart - the same order
+  # as the leak between samples that the audit measures at the faces.
+  walls: 8000
+  # 1 = a fresh draw every step. A batch reused for 500 iterations is a sample the network can fit,
+  # which is how a sealed wall leaks.
+  walls_refresh_every: 1
+  # Floor on a face's share of a wall batch, so a small face is not starved by area alone.
+  walls_face_min_share: 0.08
+  windows_per_window: 200
+  doors_per_door: 200
+  ic: 2000                 # sampled at the nine probe positions, not in the interior
+
+probes:
+  # Nine CO2 probe positions, in model order: probe_0 = room centre, probe_window_1..6 =
+  # windows west -> east, probe_door_1..2 = doors. Set `explicit` to measured [x, y, z] triples
+  # (metres) and the list is used verbatim - no code change, and the checkpoint records exactly
+  # what was used. It must be the same geometry stage 1 was trained on.
+  explicit: null
+  # Used when `explicit` is null: 33 cm below the ceiling, 70 cm inside each opening.
+  drop_from_roof: 0.33
+  standoff: 0.70
+
+physics:
+  t_max: 300.0             # 5 minutes; the room's stations report every 60-67 s (meas. cadence)
+  # Measured opening speeds: windows are inlets, doors outlets. 0 = closed.
+  v_min: 0.0
+  v_max: 5.0
+  # What an open window admits. Not the window station's reading: that sensor stands 70 cm inside the
+  # glass and reports the room. Used by the `advected` window Dirichlet and by the `exchange` sink.
+  ambient_co2_ppm: 420.0
+  # The door outlet is derived from the window inflow; see the tie_openings docstring. Must stay 1.0:
+  # the velocity boundary over the geometric door area cannot carry a discharge loss without creating
+  # the mass imbalance V6 measures. Stage 2 reads it because the door speed is a feature.
+  door_discharge: 1.0
+  # Probe ranges, taken from the room's own history rather than guessed
+  # (aiq_coap_server/dump_1776863469.csv, station_id 4, 549 339 samples, 456 days):
+  #   scd41_co2         min 388, p50 466,  p99 1951, max 3759 ppm -> the range is exactly that
+  #   scd41_temperature min 15.94, p50 23.9, p99 29.9, max 30.58 degC -> 15.9-30.6
+  # Humidity: scd41_humidity min 15.4, max 63.9 % RH over the same 549 339 samples.
+  # The room's own measured shape, the same week family 12 draws from
+  # (data/sensor_data_room1_20261202T1112_20261209T1113.csv, 43 236 samples): the range runs to each
+  # quantity's measured maximum so no station reading inside the week is clamped, and the last knot is
+  # p99.9 so 1 % of the draws reach the 1 349 - 1 745 ppm tail the p99 knot used to stop at.
+  probe_co2_ppm: [425.0, 1983.0]
+  probe_temperature_c: [17.0, 25.4]
+  probe_humidity_pct: [27.9, 55.6]
+  probe_co2_quantiles: [425.0, 442.0, 536.0, 860.0, 1348.7, 1745.3]
+  probe_co2_quantile_probs: [0.01, 0.10, 0.50, 0.90, 0.99, 0.999]
+  probe_temperature_quantiles: [17.0, 19.0, 19.9, 21.0, 24.0, 24.6]
+  probe_humidity_quantiles: [27.9, 30.6, 35.4, 41.9, 48.8, 54.2]
+  # Spread of each probe's offset around the shared room level, in the quantity's own unit.
+  probe_co2_spread_ppm: 40.0
+  probe_temperature_spread_c: 0.6
+  probe_humidity_spread_pct: 2.5
+  # A closed window is exactly zero velocity, so training samples the two cases directly: a
+  # fraction of windows are set to 0 and the rest draw a uniform opening velocity.
+  closed_probability: 0.4
+  # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
+  gate_velocity: 0.1
+  # Stage 1's opening boundary: an open opening starts at `inlet_floor` and reaches its measured
+  # speed after tanh(3t/tau_ramp). Recorded in the checkpoint, not applied here.
+  tau_ramp: 0.05
+  inlet_floor: 0.001
+  nu: 0.01                 # stage 1 only
+  rho: 1.0                 # used here: m_gen/(rho V) is the moisture source
+  diffusivity: 0.005               # CO2
+  humidity_diffusivity: 0.005      # water vapour; effective, like nu and diffusivity
+  # Humidity is carried as the humidity ratio W (kg water per kg dry air) because W conserves mass
+  # linearly; the probes report RH, which the trainer converts with the Magnus-Tetens curve using
+  # that probe's own temperature. Stage 2 trains on W, never on %RH.
+  pressure_pa: 101325.0
+  humidity_ref_kg_per_kg: 0.002    # kg/kg, non-dimensionalises the humidity residual
+  # Stage 1's output conditioning. Stage 2 does not emit a velocity or a pressure; recorded here so
+  # the two family-13 configs differ only where they must.
+  output_velocity_scale: 1.0   # m/s
+  pressure_scale: 10.0         # Pa
+  # How the scalars are ventilated; exactly one of the two, never both.
+  #   `advected` (the default): no volumetric term. The window imposes its inlet value and the frozen
+  #     flow carries the air out through the doors - the physical closure.
+  #   `exchange`: the room-scale (Q/V)(phi_in - phi) is the only ventilation and the window imposes
+  #     its velocity only. Use it when the audit's decay gate (S8) shows the field cannot flush the
+  #     room, and record why in the run's notes.
+  scalar_closure: advected
+  breathing_height: 1.10
+  c_ref: 1000.0            # ppm, non-dimensionalises the CO2 residual
+  # Stage 1's buoyancy reference. `beta` is read by nothing here; `t_ambient` is the nominal probe
+  # temperature of the validation snapshot.
+  beta: 0.0334             # m/s^2 per K
+  t_ambient: 21.0          # degC
+  # Who is in the room. Every person adds 0.010 g/s of CO2, 75 W of sensible heat and 2.44e-5 kg/s of
+  # water vapour; stage 2 uses the CO2 and the vapour, both from the count.
+  people:
+    min: 0
+    max: 60
+    co2_g_s: 0.010
+    sensible_w: 75.0
+    latent_kg_s: 2.44e-5
+  # The CO2 and the sensible heat are placed at the seated breathing plane in a Gaussian of this
+  # width, renormalised so the volume average of the source is the rate above.
+  source_sigma_m: 2.5
+  # Stage 1's thermal diffusivity and energy reference. Read by nothing here.
+  t_alpha: 0.005           # m^2/s
+  t_ref_scale: 5.0         # K
+
+# The stage-1 file this stage freezes. A relative path resolves from the repo root, e.g.
+#   flow_checkpoint: outputs/2026-12-12/decoupled_flow_tanh_L6_W384/model_final.pth
+# It must be a file whose model_family is "decoupled_flow_thermal" and whose flow layout this
+# geometry produces, or the trainer refuses it by name.
+flow_checkpoint: null
+
+max_iters: 10000
+evaluation:
+  # 0, and it has to stay 0: scripts/equation_audit.py reads channels 4/5/6 as
+  # co2_ppm/temperature_c/humidity_ratio through inference/10, and this bundle emits seven channels
+  # from three networks. Judging it needs `--inference 13` (T7.3); until then the audit is run by
+  # hand on the written file, not from inside the loop.
+  every: 0
+  people: [0, 40]
+  timeout_s: 900
+  # Graded at 16^3 points with 2048-point residual blocks: a whole-grid second-order graph is the
+  # largest allocation this project makes and competes with the run for the same physical memory.
+  resolution: 16
+  chunk: 2048
+  # Inert while `every` is 0.
+  measurements: data/sensor_data_room1_20261202T1112_20261209T1113.csv
+  slices: 40
+log_every: 10
+snapshot_every: 5000
+snapshot_resolution: 35
+log_csv: true
+
+# How the window states are drawn. The state is the number of open windows, 0 to 6: which windows are
+# open is a uniform draw among the combinations with that count.
+sampling:
+  # A case with more than this many people is forced fully shut with the probability below, because a
+  # full room without ventilation is the case of interest and it happens by chance 0.4 % of the time.
+  hot_people_threshold: 25
+  hot_all_closed_probability: 0.5
+  # The histogram buckets people as 0-9, 10-19, 20-29 and so on.
+  people_bucket_width: 10
+  # The fine-tune weights a state by 1 / (its count in the base stage + 1), capped at this ratio.
+  fine_tune_cap: 10.0
+  histogram_file: sampling_histogram.csv
+  # The probability that a case is sealed: both doors at zero speed, and therefore every window
+  # shut. The fine-tune stage replaces this value with the inverse frequency of the base histogram.
+  sealed_probability: 0.1
+  sealed_histogram_file: sealed_histogram.csv
+
+resume: null
+checkpoint: null
+output_subdir: null        # null -> decoupled_scalars_<activation>_L<n>_W<n>
+
+# --------------------------------------------------------------------- stage booking
+# Two stages, as in families 11 and 12: the base stage trains from zero for `base_fraction` of
+# max_iters, the fine-tune resumes that bundle for the rest at `lr`. A budget too small to split
+# books one stage. Naming `from_checkpoint` skips the base stage entirely.
+schedule:
+  # 0.999, not 0.5: the two scalar nets are cheap per iteration, so almost the whole budget is one
+  # run, and the fine-tune is the last tenth of a percent (one iteration at 10 000).
+  base_fraction: 0.999
+  from_checkpoint: null
+  # How many iterations run from `from_checkpoint`. Ignored by the two-stage plan.
+  iters: 4000
+  # Learning rate of the fine-tune stage. The trainer re-asserts it, so this is the rate the stage
+  # actually runs at; null keeps the configured lr.
+  lr: 2.0e-4
+  # Fine-tune weights, merged over loss_weights. Only keys loss_weights carries.
+  loss_weights:
+    windows: 3.0
+    bulk: 1.0
