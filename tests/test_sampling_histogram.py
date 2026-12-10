@@ -39,5 +39,7 @@ def test_weights_are_computed_per_curriculum_stage(tmp_path):
 
 def test_stages_in_file_lists_each_label_once(tmp_path):
     path = tmp_path / "sampling_histogram.csv"
-    _write(path, [("base/a", 0, 0, 0, 1), ("base/a", 1, 0, 0, 2), ("base/b", 0, 0, 0, 1)])
+    _write(
+        path, [("base/a", 0, 0, 0, 1), ("base/a", 1, 0, 0, 2), ("base/b", 0, 0, 0, 1)]
+    )
     assert WindowHistogram.stages_in_file(str(path)) == ["base/a", "base/b"]
