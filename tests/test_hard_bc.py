@@ -1,6 +1,6 @@
 import torch
 
-from training.hard_bc import WallOpeningProjection
+from training.hard_bc import WallOpeningProjection, project_from_features
 
 BOUNDS = (0.0, 10.0, -0.013, 9.1552, 0.0, 3.131)
 # The real exports: Windows.stl spans y 8.836-9.0071 (recessed), Doors.stl -0.0033-0.0946.
@@ -71,3 +71,27 @@ def test_the_layer_refuses_to_reach_the_probes():
 
     with pytest.raises(ValueError, match="reaches the probe line"):
         WallOpeningProjection(BOUNDS, WINDOWS, DOORS, layer_m=1.0)
+
+
+def test_project_from_features_keeps_a_five_channel_layout():
+    """Family 13a's stage emits u, v, w, p and temperature: only the first three carry the condition."""
+    layout = ["x", "y", "z", "t", "window_1_velocity", "door_1_velocity"]
+    identity = torch.ones(6)
+    no_offset = torch.zeros(6)
+    features = torch.tensor([[5.0, 4.5, 0.0, 300.0, 1.5, 0.5]])
+    out = torch.tensor([[1.0, 2.0, -3.0, 7.0, 21.5]])
+    projected = project_from_features(
+        out,
+        features,
+        layout,
+        identity,
+        no_offset,
+        projection=_layer(),
+        num_windows=1,
+        num_doors=1,
+        tau_ramp=0.05,
+        inlet_floor=1e-3,
+    )
+    assert projected.shape == (1, 5)
+    assert abs(float(projected[0, 2])) < 1e-6
+    assert torch.allclose(projected[0, 3:], out[0, 3:])

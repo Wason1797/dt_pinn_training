@@ -111,6 +111,12 @@ physics:
   closed_probability: 0.4
   # Scale of the CO2 inlet gate: gate = V / (V + gate_velocity). 0.5 at 0.1 m/s, ~0.9 at 1 m/s.
   gate_velocity: 0.1
+  # The envelope is impermeable: the velocity normal to a wall is zero, and across an opening it is the
+  # measured speed. Carried by the field itself inside a layer measured into the room from each face,
+  # thinner than the 0.70 m probe standoff. Stage 2 advects on this flow, so a checkpoint trained with
+  # this must be served with it.
+  hard_wall_bc: false
+  hard_wall_bc_layer_m: 0.30
   # Stage 1's opening boundary: an open opening starts at `inlet_floor` and reaches its measured
   # speed after tanh(3t/tau_ramp). Recorded in the checkpoint, not applied here.
   tau_ramp: 0.05

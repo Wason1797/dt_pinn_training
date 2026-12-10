@@ -109,6 +109,7 @@ from training.openings_physics import (
     wall_scalar_flux,
     window_scalar_residuals,
 )
+from training.hard_bc import WallOpeningProjection, project_from_features
 from training.openings_sampling import (
     SealedHistogram,
     SealedSampling,
@@ -1305,13 +1306,47 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """One stage in physical units: its raw head times its own (scale, offset) pair."""
         return bundle.forward_stage(name, feats[name]) * out_scale[name] + out_offset[name]
 
+    # The flow was trained with the envelope conditions, and the scalars advect on its velocity: the
+    # frozen stage has to carry them too, or stage 2 describes transport through the walls.
+    flow_scale_tensor = torch.tensor(flow_feature_scale, device=device, dtype=torch.float32)
+    flow_offset_tensor = torch.tensor(flow_feature_offset, device=device, dtype=torch.float32)
+    flow_projection = (
+        WallOpeningProjection(
+            tuple(float(value) for value in flow_state["bounds"]),
+            [list(box) for box in flow_state["window_bounds"]],
+            [list(box) for box in flow_state["door_bounds"]],
+            layer_m=float(flow_state["hard_wall_bc_layer_m"]),
+            probe_standoff_m=float(flow_state.get("probe_standoff_m") or 0.70),
+        ).to(device)
+        if flow_state.get("hard_wall_bc")
+        else None
+    )
+    log.info(
+        f"Frozen flow envelope conditions: {'on' if flow_projection is not None else 'off'}"
+    )
+
+    def flow_output(feats: torch.Tensor) -> torch.Tensor:
+        """The frozen flow in physical units, with the envelope conditions it was trained with."""
+        flow = bundle.forward_stage("flow", feats) * out_scale["flow"] + out_offset["flow"]
+        if flow_projection is None:
+            return flow
+        return project_from_features(
+            flow,
+            feats,
+            flow_layout,
+            flow_scale_tensor,
+            flow_offset_tensor,
+            projection=flow_projection,
+            num_windows=num_windows,
+            num_doors=num_doors,
+            tau_ramp=tau_ramp,
+            inlet_floor=inlet_floor,
+        )
+
     def flow_velocity(feats: Dict[str, torch.Tensor]) -> torch.Tensor:
         """The frozen flow's (u, v, w) in m/s, detached: a boundary condition, not a parameter."""
         with torch.no_grad():
-            flow = (
-                bundle.forward_stage("flow", feats["flow"]) * out_scale["flow"] + out_offset["flow"]
-            )
-            return flow[:, 0:3].detach()
+            return flow_output(feats["flow"])[:, 0:3].detach()
 
     def predict_channels(
         coords: torch.Tensor,
@@ -1324,7 +1359,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """``(n, 7)`` in ``OUTPUT_LAYOUT`` order: three stages, three pairs, concatenated by name."""
         feats = stage_features(coords, t, probes, window_velocity, door_velocity, people)
         with torch.no_grad():
-            flow = bundle.forward_stage("flow", feats["flow"]) * out_scale["flow"] + out_offset["flow"]
+            flow = flow_output(feats["flow"])
             co2 = bundle.forward_stage("co2", feats["co2"]) * out_scale["co2"] + out_offset["co2"]
             humidity = (
                 bundle.forward_stage("humidity", feats["humidity"]) * out_scale["humidity"]
@@ -1342,6 +1377,21 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             }
             return torch.cat([channels[name] for name in OUTPUT_LAYOUT], dim=1)
 
+    # The frozen flow's envelope conditions, recorded on its stage: the exporter has to impose them on
+    # the velocity the scalars advect on, and a checkpoint that does not say so cannot be served right.
+    flow_envelope_block: dict[str, Any] = {}
+    if flow_state.get("hard_wall_bc"):
+        flow_envelope_block = {
+            "hard_wall_bc": True,
+            "hard_wall_bc_layer_m": flow_state["hard_wall_bc_layer_m"],
+            "probe_standoff_m": flow_state.get("probe_standoff_m"),
+            "bounds": flow_state["bounds"],
+            "window_bounds": flow_state["window_bounds"],
+            "door_bounds": flow_state["door_bounds"],
+            "tau_ramp": tau_ramp,
+            "inlet_floor": inlet_floor,
+        }
+
     def build_extra_meta() -> Dict[str, Any]:
         """Checkpoint metadata. Plain Python types only - never pickle a DictConfig, or every future
         loader of this .pth would depend on omegaconf."""
@@ -1353,6 +1403,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             # single scale table is committed anywhere.
             "stages": {
                 "flow": {
+                    **(flow_envelope_block or {}),
                     "input_layout": list(flow_layout),
                     "output_layout": list(flow_output_layout),
                     "input_scale": [float(value) for value in flow_feature_scale],

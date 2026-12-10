@@ -51,6 +51,7 @@ GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
 # Needs REPO_ROOT on sys.path, hence the import position.
 from training.decoupled_bundle import OUTPUT_LAYOUT, STAGES, DecoupledBundle  # noqa: E402
+from training.hard_bc import WallOpeningProjection, project_from_features
 from training.openings_inputs import probe_names  # noqa: E402
 from training.openings_physics import relative_humidity_to_ratio  # noqa: E402
 
@@ -126,7 +127,9 @@ class DecoupledExport(torch.nn.Module):
     ``(physical - offset) / scale``. The seven channels are concatenated in ``OUTPUT_LAYOUT`` order.
     """
 
-    def __init__(self, bundle: DecoupledBundle, stages: Dict) -> None:
+    def __init__(
+        self, bundle: DecoupledBundle, stages: Dict, device: torch.device | None = None
+    ) -> None:
         super().__init__()
         self.bundle = bundle
         self.layouts: Dict[str, List[str]] = {
@@ -173,6 +176,26 @@ class DecoupledExport(torch.nn.Module):
             ).reshape(1, -1)
             for name in STAGES
         }
+        # The flow stage's envelope conditions, if the run that wrote it imposed them. The scalars
+        # advect on this velocity, so the exporter has to reproduce them before the scalar stages read.
+        flow = stages["flow"]
+        self.flow_projection = (
+            WallOpeningProjection(
+                flow["bounds"],
+                flow["window_bounds"],
+                flow["door_bounds"],
+                layer_m=float(flow["hard_wall_bc_layer_m"]),
+                probe_standoff_m=float(flow.get("probe_standoff_m") or 0.70),
+            )
+            if flow.get("hard_wall_bc")
+            else None
+        )
+        self.flow_tau_ramp = float(flow.get("tau_ramp") or 0.05)
+        self.flow_inlet_floor = float(flow.get("inlet_floor") or 1e-3)
+        self.num_windows = len(flow.get("window_bounds") or [])
+        self.num_doors = len(flow.get("door_bounds") or [])
+        if self.flow_projection is not None and device is not None:
+            self.flow_projection = self.flow_projection.to(device)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         """The union matrix in, the seven served channels out."""
@@ -198,9 +221,23 @@ class DecoupledExport(torch.nn.Module):
                 device
             ) + self.input_offset[name].to(device)
             raw = self.bundle.forward_stage(name, scaled)
-            outputs[name] = raw * self.output_scale[name].to(
-                device
-            ) + self.output_offset[name].to(device)
+            stage_out = raw * self.output_scale[name].to(device) + self.output_offset[
+                name
+            ].to(device)
+            if name == "flow" and self.flow_projection is not None:
+                stage_out = project_from_features(
+                    stage_out,
+                    scaled,
+                    self.layouts["flow"],
+                    self.input_scale["flow"][0].to(device),
+                    self.input_offset["flow"][0].to(device),
+                    projection=self.flow_projection,
+                    num_windows=self.num_windows,
+                    num_doors=self.num_doors,
+                    tau_ramp=self.flow_tau_ramp,
+                    inlet_floor=self.flow_inlet_floor,
+                )
+            outputs[name] = stage_out
         # By name, never by position in the concatenation: OUTPUT_LAYOUT is the served order and
         # no single network emits it.
         channels = {
@@ -283,7 +320,7 @@ def load_model(
     bundle = DecoupledBundle(configs).to(device)
     bundle.load_state_dict(checkpoint["model_state_dict"])
     bundle.eval()
-    return DecoupledExport(bundle, stages), metadata
+    return DecoupledExport(bundle, stages, device), metadata
 
 
 def probe_blocks(
