@@ -67,7 +67,7 @@ td.tight code{white-space:nowrap}
 @media (max-width:900px){
   .wrap{grid-template-columns:1fr;gap:0}
   nav{position:static;border-bottom:1px solid var(--line);padding:14px 0}
-  nav a{display:inline-block;border-left:0;padding:2px 10px 2px 0}
+  nav a{display:inline-block;border-left:0;padding:2px 10px 0 0}
 }
 @media print{nav{display:none}.wrap{grid-template-columns:1fr}}
 </style>
@@ -76,199 +76,651 @@ td.tight code{white-space:nowrap}
 <div class="wrap">
 <nav>
   <div class="brand">Family 12</div>
-  <a href="#what">What it is</a>
-  <a href="#before">What came before</a>
-  <a href="#network">The network</a>
-  <a href="#equations">The equation change</a>
-  <a href="#interface">Interface</a>
-  <a href="#mechanisms">Mechanisms</a>
-  <a href="#initial">Initial conditions</a>
-  <a href="#judge">How to judge a run</a>
-  <a href="#limits">Limits</a>
+  <a href="#idea">The idea</a>
+  <a href="#contract">1. Inputs and outputs</a>
+  <a href="#network">2. The network</a>
+  <a href="#equations">3. The equations</a>
+  <a href="#boundaries">4. Boundary conditions</a>
+  <a href="#loss">5. The loss</a>
+  <a href="#iteration">6. One iteration</a>
+  <a href="#sampling">7. What is sampled</a>
+  <a href="#schedule">8. The schedule</a>
+  <a href="#serve">9. Serving a checkpoint</a>
+  <a href="#check">10. How to check a run</a>
+  <a href="#limits">11. Limits</a>
 </nav>
 <main>
 
 <h1>The time-induced model</h1>
-<p class="sub">Family 12. The equations of family 11, a network whose hidden layers follow a learned function
-of time, and an initial condition drawn from the room's measured distribution. The caller's contract does
-not change.</p>
+<p class="sub">Family 12. A physics-informed network that predicts airflow, pressure, CO2, temperature and
+humidity in one room over five minutes. Time does not enter the network as an input column; it scales
+and shifts the hidden layers. The equations carry a room-scale ventilation exchange. This page is the
+specification: read it top to bottom and you can write the trainer yourself.</p>
 
-<h2 id="what">What it is</h2>
-<p>Family 12 trains the ventilated room with time removed from the backbone and re-introduced as a
-parameter: <code>u(x,t) = f(x; theta(t))</code>, where a small embedding network turns the time column into
-a 64-number code and one affine lift per hidden layer turns that code into a per-unit scale and shift. The
-trainer is <code>training/12_train_parametric_openings_ventilation_time_induced.py</code>, the config
-<code>config_openings_time_induced.yaml</code>, the module <code>training/time_induced.py</code>.</p>
-
-<h2 id="before">What families 08–11 were doing</h2>
-<p>Measured on their checkpoints with <code>scripts/equation_audit.py</code>, not inferred from the loss.</p>
+<h2 id="terms">Terms</h2>
 <table>
-<thead><tr><th>Symptom</th><th>Measurement</th></tr></thead>
+<caption>The words this page uses</caption>
+<thead><tr><th>Term</th><th>Meaning</th></tr></thead>
 <tbody>
-<tr><td>The field is frozen in time</td><td>room-mean CO2 at 0 / 75 / 150 / 225 / 300 s reads
-2067.4 → 2071.7 → 2071.8 → 2071.8 → 2071.7 ppm; the well-mixed box for the same scenario decays
-2067 → 1003 ppm. <b>+4 ppm against −1064 ppm expected</b>.</td></tr>
-<tr><td>The field is nearly uniform in x</td><td><code>V5</code> = 0.97 — x alone explains 97 % of the
-variance of the CO2 and of the speed. A field flat in x is an exact solution of the transport equation,
-which is why it and the frozen field appear together.</td></tr>
-<tr><td>The cheap solution shows in the loss</td><td><code>raw_ic</code> = 0.97–1.02 against
-<code>raw_phy</code> = 0.056: the optimiser prefers being wrong at the nine probes by ~1000 ppm to building
-the gradients the initial condition asks for.</td></tr>
-<tr><td>The bulk term worked, and that was the problem</td><td><code>S2</code> passed: interior mean
-2068 ppm against a probe mean of 2074 ppm — because the probes were drawn uniformly over
-<code>[388, 3759]</code>, whose midpoint is 2073. The measured room median is <b>536 ppm</b>. The model was
-obeying its data.</td></tr>
-<tr><td>One equation win was a denominator</td><td><code>A2</code> 97 → 21 looked like a 4.5× improvement,
-but the mean speed rose 0.043 → 0.112 m/s, so the normaliser <code>U²/L</code> grew 6.3×: the absolute
-momentum residual went <i>up</i>, 0.0115 → 0.0173 m/s².</td></tr>
-<tr><td>Air is invented at the envelope</td><td>net flow through the wall portions of the six faces
-−3.65 m³/s against 2.23 m³/s through the openings; the door sits at 0.40 m/s where 0.50 was asked.</td></tr>
-<tr><td>No people response</td><td>40 people move the room mean by −0.02 ppm where the box model says
-+76 ppm.</td></tr>
+<tr><td><b>field</b></td><td>One predicted quantity over the whole room and the whole horizon.</td></tr>
+<tr><td><b>point</b></td><td>One position (x, y, z) and one time t. A batch is a set of points.</td></tr>
+<tr><td><b>scenario</b></td><td>One room state: the six window speeds, the two door speeds, the nine probe
+readings and the number of people. A point carries a scenario.</td></tr>
+<tr><td><b>residual</b></td><td>An equation rewritten so that the true answer makes it zero. Put the
+network's prediction into it; what is left is the residual.</td></tr>
+<tr><td><b>loss term</b></td><td>The mean of a squared residual over a batch. The trainer multiplies each
+term by a weight and adds them into one number.</td></tr>
+<tr><td><b>probe</b></td><td>One of nine sensor positions: the room centre, six windows, two doors.</td></tr>
+<tr><td><b>opening</b></td><td>A window or a door. Windows are inlets, doors are outlets.</td></tr>
+<tr><td><b>Q/V</b></td><td>The air-change rate, in 1/s: the air entering through the windows divided by
+the room volume.</td></tr>
+<tr><td><b>W</b></td><td>Humidity ratio: kilograms of water vapour per kilogram of dry air. The sensors
+report %RH; the equations use W because W conserves mass linearly.</td></tr>
+<tr><td><b>code</b></td><td>A 64-number vector computed from time alone. It controls the hidden layers.</td></tr>
+<tr><td><b>checkpoint</b></td><td>One <code>.pth</code> file: weights, optimiser state and the metadata a
+consumer needs to rebuild the model.</td></tr>
 </tbody>
 </table>
 
-<h2 id="network">The network</h2>
-<pre><code>z(t)   = tanh( e(t) )                       e: 1 -> 32 -> 32 -> 64, GELU
-s_k, b_k = W_k z + b_k                      one lift per hidden layer
-h_k    = tanh(A_k h_{k-1} + c_k) * (1 + s_k) + b_k
-u      = f(x; theta(t))                     backbone: 39 -> 6 x 384 [tanh] -> 7</code></pre>
-<p>Both lifts initialise to zero, so at step 0 the module is <b>bit-identical</b> to the plain tanh MLP it
-wraps — the run starts from the family-11 function, not from a random one. The verifier asserts it:</p>
-<pre><code>PASS init equals a plain tanh MLP | max |difference| 0.000e+00
-PASS du/dt matches a central difference | relative gap 4.98e-04
-parameter count: 1,055,399 (backbone 757,255)</code></pre>
-<p>The verifier reads the shipping width out of <code>config_openings_time_induced.yaml</code> rather than
-pinning one, after it went on printing the 412-unit counts long after the config had moved to 384. The
-width is 384 for a measured reason: four iterations take 5 s per iteration at 384, 8&ndash;32 s at 412 and
-420, and 210 s at 512, on this machine with nothing else running. That is a working-set cliff, not
-alignment &mdash; 416 (16-aligned) and 420 (not 8-aligned) are indistinguishable.</p>
-<p>The lift is applied to feature gains rather than to the weight matrices on purpose. Every point carries
-its own time, so per-sample weights would be <code>(n, out, in)</code> floats: at 8 000 points and width 384
-that is 8 000 × 384 × 384 × 4 B ≈ 4.7 GB per layer per forward, times six layers and backward. A gain on the
-features gives the same direct control of a layer's spatial response that TINN argues an input-only shift
-cannot provide (arXiv:2601.20361, §3.1).</p>
-
-<h2 id="equations">The equation change</h2>
-<p>One term is added, and it is not a weight: dispersion gains the room-scale exchange that the other two
-scalars already carried.</p>
-<pre><code>energy    openings_physics.py:  ventilation * (T_in - T)      residual carries - exchange
-humidity  openings_physics.py:  ventilation * (W_out - W)     residual carries - exchange
-CO2       openings_physics.py:  ventilation * (c_in - c)      added by family 12, same sign convention</code></pre>
-<p>Without it a scalar moves only if the resolved velocity carries it, and in a barely moving field it is
-static by construction — which is the 2067 → 2072 ppm above. The term is behind
-<code>scalar_exchange=False</code>, so families 08–11 keep their checkpoint semantics bit for bit; family 12
-passes <code>True</code> and records <code>scalar_exchange: true</code>. The sign matches the energy and
-moisture balances: the residual subtracts the exchange, so a room above the inlet concentration decays
-toward it.</p>
-
-<h2 id="interface">Interface</h2>
-<p>Unchanged, and deliberately so. The caller passes one tensor of 40 columns and receives 7 channels.
-Column 3 is time; the module removes it before the backbone (<code>39</code> input units) and uses it only
-to build the code. <code>input_layout</code> still has 40 names, <code>model_config["in_features"]</code>
-is still 40, and <code>layout_of</code>, <code>scaling_from</code> and the twin's layout check needed no
-edit.</p>
-
-<h2 id="mechanisms">Mechanisms, and what is on</h2>
-<table>
-<thead><tr><th>Mechanism</th><th>Key</th><th>Default</th><th>What it does</th></tr></thead>
-<tbody>
-<tr><td>Time-induced modulation</td><td><code>arch.code_dim</code> 64, <code>arch.embedding_width</code> 32</td><td>on</td><td>The network's hidden features follow a learned function of time instead of receiving it.</td></tr>
-<tr><td>Binned time sampling</td><td><code>sampling.time_bins</code> 20</td><td>on</td><td>Residual averages per part of the horizon; <code>1</code> reproduces the old uniform draw.</td></tr>
-<tr><td>Causal weighting</td><td><code>loss_weights.causal</code> 1.2, <code>causal_band</code> 1.5</td><td>on</td><td>A residual later in the horizon is paid for only after the earlier part has been reduced. Clamped to [1/1.5, 1.5], so nothing is scaled by more than 1.5×.</td></tr>
-<tr><td>Horizon curriculum</td><td><code>schedule.horizon_warmup_iters</code> 8000</td><td>on</td><td>The horizon grows from one bin to <code>t_max</code> over that many iterations.</td></tr>
-<tr><td>CO2 exchange</td><td><code>scalar_exchange</code></td><td>on</td><td>Room-scale exchange for CO2, matching energy and humidity.</td></tr>
-<tr><td>In-training audit</td><td><code>evaluation.every</code> 10000</td><td>on</td><td>Audits each snapshot, prints one line, appends to <code>audit_history.csv</code>.</td></tr>
-<tr><td>L-BFGS tail</td><td>—</td><td>not implemented</td><td>The loss is not the bottleneck; the paper's LM is not reproducible at 1.2 M parameters (a Jacobian that size is not a laptop operation).</td></tr>
-</tbody>
-</table>
-
-<h2 id="initial">Initial conditions from the measured distribution</h2>
-<p>One week of the room, 43 236 rows, seven stations:</p>
-<table>
-<thead><tr><th>quantity</th><th>p1</th><th>p10</th><th>p50</th><th>p90</th><th>p99</th></tr></thead>
-<tbody>
-<tr><td>CO2 ppm</td><td>425.0</td><td>442.0</td><td>536.0</td><td>860.0</td><td>1348.7</td></tr>
-<tr><td>temperature °C</td><td>17.0</td><td>19.0</td><td>19.9</td><td>21.0</td><td>24.0</td></tr>
-<tr><td>RH %</td><td>27.9</td><td>30.6</td><td>35.4</td><td>41.9</td><td>48.8</td></tr>
-</tbody>
-</table>
-<p>The draw is uniform in probability and linear in value, so it follows that shape rather than its edges:
-a uniform draw over <code>[425, 1349]</code> would still put the room at a mean of 887 ppm against a median
-of 536. One room level is drawn and the nine probes receive small independent offsets (40 ppm for CO2), because
-independently drawing nine probes makes a uniformly elevated room essentially impossible while the measured
-room does exactly that.</p>
-
-<h2 id="judge">How to judge a run</h2>
-<p>The loss is not the verdict. Three things are, all on the finished checkpoint:</p>
-<pre><code>.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 0  --balanced --json audit_p0.json
-.venv/bin/python scripts/equation_audit.py &lt;ckpt&gt; --people 40 --balanced --json audit_p40.json
-.venv/bin/python scripts/compare_to_measurements.py &lt;ckpt&gt; --csv data/&lt;dump&gt;.csv --json report.json</code></pre>
-<p><code>--balanced</code> derives the window speed from the requested door speed so the scenario satisfies
-continuity. The default pair (<code>--window 0 --door 0.5</code>) asks for 2.2 m³/s of outflow with no
-inflow, which no field can satisfy: it measures the scenario, not the model, and it is why <code>V6</code>
-used to look unfixable.</p>
-<p><code>V7 the field evolves in time</code> is the gate this family exists to move: it fails when the
-room-mean CO2 moves less than 50 ppm over 300 s, which is how every previous family failed. <code>S3</code>
-says whether the decay matches the well-mixed box, and the measured comparison says whether it matches the
-room. A run where V7 passes and S3 still fails has motion but not the right motion.</p>
-<p>The budget is <code>max_iters</code> = 40 000 at <code>schedule.base_fraction</code> = 0.5, so
-20 000 iterations from scratch at lr 1e-3 and 20 000 of fine-tune at 2e-4, with an audit every 10 000 and
-a numbered checkpoint every <code>snapshot_every</code> = 5 000.
-Every 10 000 iterations the trainer audits what it just saved and prints
-<code>[eval N] people=… : P/M gates | …</code>, so the trajectory of the gates is in the log and in
-<code>audit_history.csv</code>.</p>
-
-<h2 id="limits">Limits and open questions</h2>
+<h2 id="idea">The idea</h2>
+<p>The model answers one question. Given how far the six windows are open, which doors are open, what the
+nine sensors read and how many people are in the room, what are the velocity and pressure fields, and the
+CO2, temperature and humidity fields, for the next 300 seconds?</p>
+<p>It answers with one network trained on the equations of the air, not on a table of recorded answers.
+The network sees 40 numbers: the position, the time and the measured state. It returns 7 numbers: the
+fields. Training makes those 7 numbers satisfy five physical laws at every point, obey the measured
+boundary values on the openings, and start from the measured state at t = 0.</p>
+<p>Two things make this family different from families 08–11:</p>
 <ul>
-<li><b>Several things changed at once</b> (the user's decision, after incremental changes kept converging to
-the cheap solution). Attribution comes from when a gate moves in the 10 k audit history, not from
-construction.</li>
-<li><b>The feature-gain lift is not the paper's weight modulation.</b> It controls a layer's response
-scale, not its spatial frequency. Weight modulation remains the option if a narrow network is ever tried.</li>
-<li><b>The door outlet is derived from the window inflow</b> (<code>tie_openings</code>): the windows admit
-<code>Q</code> and the doors discharge the same <code>Q</code> at <code>Q / A_door</code>, because the door
-boundary pins a speed over the geometric area the mesh gives it. <code>physics.door_discharge</code> exists
-for a future flux-conditioned door and must stay 1.0 — at 0.8 the doors would discharge 25 % more air than
-the windows admit and the walls would have to supply it, which is precisely the <code>V6</code> leak. A
-sealed or all-shut case derives a zero outlet with no special case, and the windows are scaled down when the
-derived door speed would leave <code>[v_min, v_max]</code>, so the sampled ventilation is door-limited.</li>
-<li><b>The envelope's face flux is held to zero over the room's own walls only, and measured against the
-air the openings admit.</b> The wall surface carries the obstacle faces too, and an obstacle's
-<code>+y</code> face shares a normal direction with the <code>y-min</code> wall: averaging them let wall
-penetration cancel against furniture. The term is now the net flow across the six envelope faces divided by
-the opening flow, which is the scale V6 itself uses. The old form divided by the 453 m² of shell and
-squared, so an 18.7 m³/s leak &mdash; 4.2× what the openings carry &mdash; entered the loss as 0.0017
-beside a window term of order 3, and could not bind: V6 drifted from −11.3 to −18.7 m³/s while everything
-else improved. Two guards: a sealed case admits no air, so the ratio is undefined there and the sealed term
-owns that state; and a barely open window admits ~0.01 m³/s, so the penalty is Huber (quadratic to 10,
-linear beyond) instead of a square that reached 1e6 on an early field.</li>
-<li><b>Every wall point in a batch answers to the same scenario.</b> Each point used to draw its own window
-speed, people count and time, which made the net flow an average over a mixture where a leak at 5 m/s
-cancels against one at 0.05 m/s. At 20 000 iterations that cancellation had the loss reporting 0.03 of the
-admitted flow while the audit, pinning one scenario, measured −7.3 m³/s against 4.47 admitted. One draw,
-expanded over the batch, is the only form in which the envelope numbers can mean what V1 and V6 mean.</li>
-<li><b>The wall terms are divided by their own gates' bars.</b> No-penetration is measured against
-0.05 × the interior speed of the batch, no-slip against 0.30 ×, so a term reads 1.0 exactly where the audit
-would fail it. Before this they were raw (m/s)² of order 0.05 and the loss averaged them over 8 000 points
-of which ~81 % are obstacle faces: at 11 000 iterations the two faces carrying the openings ran at 1.02 and
-0.86 × the interior speed while the loss read 0.05. The per-face no-penetration penalty joins it under the
-same weight, so those two faces cannot be averaged away, and the tangential weight &mdash; previously zero,
-on the argument that a half-metre cell cannot hold a one-centimetre boundary layer &mdash; now runs 0.1 in
-the base stage and 0.9 in the fine-tune, because the audit measures the worst face at 1.80 × interior.</li>
-<li><b>No door station and no occupancy column.</b> Doors stay at the sampled default; occupancy is inferred
-from the CO2 balance in the evaluation, with the same 0.010 g/s per person the model uses.</li>
-<li><b>Servable by the twin.</b> <code>digital_twin/model/pinn_model.py</code> reads
-<code>model_config.time_induced</code> and builds <code>TimeInducedMLP</code>; the caller still sends 40 named
-columns and receives seven channels, and <code>tests/test_digital_twin_time_induced.py</code> holds that
-contract. What the twin cannot do yet is <i>derive</i> a door speed when no station is mapped to a door: the
-checkpoint records both opening areas, but <code>derive_openings</code> still falls back to zero.</li>
-<li><b>The inlet column carries room air, not outside air.</b> <code>window_k_co2</code> is both the inlet
-condition and that probe's measured <code>t = 0</code> value, and the station reads 70 cm inside the glass:
-on the measured record it sits ~32 ppm below the room mean while the room is decaying 200 ppm in 300 s.
-A model trained on that column has almost nothing to decay toward, so the measured comparison's
-<code>tau_model / tau_measured</code> cannot land in band until the inlet is fed the air that is actually
-entering. This is a contract question, not a bug in the trainer.</li>
+<li><b>Time is not an input to the spatial network.</b> It is removed from the feature vector and used
+only to compute a small code that scales and shifts each hidden layer. A model that receives time as an
+ordinary input can satisfy the data with a field that never changes: the optimiser simply ignores the
+time column. Here it cannot, because the only way time can affect the answer is through the modulation.</li>
+<li><b>The CO2, heat and moisture equations carry a room-scale exchange term.</b> A scalar in a nearly
+still room otherwise cannot change: without the term, CO2 moves only where the resolved velocity carries
+it, and a smooth, almost uniform field carries it nowhere. The exchange term pulls each scalar toward the
+air entering through the windows at the measured air-change rate.</li>
+</ul>
+
+<h2 id="contract">1. Inputs and outputs</h2>
+<h3>1.1 The domain</h3>
+<p>The room interior, minus the furniture and columns. Coordinates are metres in the geometry's own
+frame; the bounding box is recorded in the checkpoint. The horizon is 0 &le; t &le; 300 s. Nothing
+exists outside the room: the network's answer at a point inside the furniture has no meaning.</p>
+
+<h3>1.2 The 40 input columns</h3>
+<p>One tensor row per point. The names and the order are part of the contract. The serving side rebuilds
+its vector by looking names up, never by index arithmetic.</p>
+<table>
+<caption>The input layout, in order</caption>
+<thead><tr><th>#</th><th>Column</th><th>Unit</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>0</td><td class="tight"><code>x</code></td><td>m</td><td>The point's x.</td></tr>
+<tr><td>1</td><td class="tight"><code>y</code></td><td>m</td><td>The point's y.</td></tr>
+<tr><td>2</td><td class="tight"><code>z</code></td><td>m</td><td>The point's z.</td></tr>
+<tr><td>3</td><td class="tight"><code>t</code></td><td>s</td><td>The point's time. Removed before the backbone.</td></tr>
+<tr><td>4</td><td class="tight"><code>window_1_velocity</code></td><td>m/s</td><td>Inlet speed of window 1; 0 m/s means closed.</td></tr>
+<tr><td>5</td><td class="tight"><code>window_2_velocity</code></td><td>m/s</td><td>Inlet speed of window 2; 0 m/s means closed.</td></tr>
+<tr><td>6</td><td class="tight"><code>window_3_velocity</code></td><td>m/s</td><td>Inlet speed of window 3; 0 m/s means closed.</td></tr>
+<tr><td>7</td><td class="tight"><code>window_4_velocity</code></td><td>m/s</td><td>Inlet speed of window 4; 0 m/s means closed.</td></tr>
+<tr><td>8</td><td class="tight"><code>window_5_velocity</code></td><td>m/s</td><td>Inlet speed of window 5; 0 m/s means closed.</td></tr>
+<tr><td>9</td><td class="tight"><code>window_6_velocity</code></td><td>m/s</td><td>Inlet speed of window 6; 0 m/s means closed.</td></tr>
+<tr><td>10</td><td class="tight"><code>window_1_co2</code></td><td>ppm</td><td>Window 1's CO2 probe.</td></tr>
+<tr><td>11</td><td class="tight"><code>window_2_co2</code></td><td>ppm</td><td>Window 2's CO2 probe.</td></tr>
+<tr><td>12</td><td class="tight"><code>window_3_co2</code></td><td>ppm</td><td>Window 3's CO2 probe.</td></tr>
+<tr><td>13</td><td class="tight"><code>window_4_co2</code></td><td>ppm</td><td>Window 4's CO2 probe.</td></tr>
+<tr><td>14</td><td class="tight"><code>window_5_co2</code></td><td>ppm</td><td>Window 5's CO2 probe.</td></tr>
+<tr><td>15</td><td class="tight"><code>window_6_co2</code></td><td>ppm</td><td>Window 6's CO2 probe.</td></tr>
+<tr><td>16</td><td class="tight"><code>window_1_temperature</code></td><td>&deg;C</td><td>Window 1's temperature probe.</td></tr>
+<tr><td>17</td><td class="tight"><code>window_2_temperature</code></td><td>&deg;C</td><td>Window 2's temperature probe.</td></tr>
+<tr><td>18</td><td class="tight"><code>window_3_temperature</code></td><td>&deg;C</td><td>Window 3's temperature probe.</td></tr>
+<tr><td>19</td><td class="tight"><code>window_4_temperature</code></td><td>&deg;C</td><td>Window 4's temperature probe.</td></tr>
+<tr><td>20</td><td class="tight"><code>window_5_temperature</code></td><td>&deg;C</td><td>Window 5's temperature probe.</td></tr>
+<tr><td>21</td><td class="tight"><code>window_6_temperature</code></td><td>&deg;C</td><td>Window 6's temperature probe.</td></tr>
+<tr><td>22</td><td class="tight"><code>window_1_humidity</code></td><td>% RH</td><td>Window 1's humidity probe.</td></tr>
+<tr><td>23</td><td class="tight"><code>window_2_humidity</code></td><td>% RH</td><td>Window 2's humidity probe.</td></tr>
+<tr><td>24</td><td class="tight"><code>window_3_humidity</code></td><td>% RH</td><td>Window 3's humidity probe.</td></tr>
+<tr><td>25</td><td class="tight"><code>window_4_humidity</code></td><td>% RH</td><td>Window 4's humidity probe.</td></tr>
+<tr><td>26</td><td class="tight"><code>window_5_humidity</code></td><td>% RH</td><td>Window 5's humidity probe.</td></tr>
+<tr><td>27</td><td class="tight"><code>window_6_humidity</code></td><td>% RH</td><td>Window 6's humidity probe.</td></tr>
+<tr><td>28</td><td class="tight"><code>door_1_velocity</code></td><td>m/s</td><td>Outlet speed of door 1.</td></tr>
+<tr><td>29</td><td class="tight"><code>door_2_velocity</code></td><td>m/s</td><td>Outlet speed of door 2.</td></tr>
+<tr><td>30</td><td class="tight"><code>door_1_co2</code></td><td>ppm</td><td>Door 1's CO2 probe.</td></tr>
+<tr><td>31</td><td class="tight"><code>door_2_co2</code></td><td>ppm</td><td>Door 2's CO2 probe.</td></tr>
+<tr><td>32</td><td class="tight"><code>door_1_temperature</code></td><td>&deg;C</td><td>Door 1's temperature probe.</td></tr>
+<tr><td>33</td><td class="tight"><code>door_2_temperature</code></td><td>&deg;C</td><td>Door 2's temperature probe.</td></tr>
+<tr><td>34</td><td class="tight"><code>door_1_humidity</code></td><td>% RH</td><td>Door 1's humidity probe.</td></tr>
+<tr><td>35</td><td class="tight"><code>door_2_humidity</code></td><td>% RH</td><td>Door 2's humidity probe.</td></tr>
+<tr><td>36</td><td class="tight"><code>probe_0_co2</code></td><td>ppm</td><td>The room-centre probe's co2.</td></tr>
+<tr><td>37</td><td class="tight"><code>probe_0_temperature</code></td><td>&deg;C</td><td>The room-centre probe's temperature.</td></tr>
+<tr><td>38</td><td class="tight"><code>probe_0_humidity</code></td><td>% RH</td><td>The room-centre probe's humidity.</td></tr>
+<tr><td>39</td><td class="tight"><code>n_people</code></td><td>count</td><td>People in the room, 0–60.</td></tr>
+</tbody>
+</table>
+<p>A window probe sits 70 cm inside the glass. One measurement therefore serves two purposes: it is the
+inlet condition of that window, and it is the initial value at t = 0. There is no second column for
+"outside air". The nine probe positions are ordered centre first, then windows west to east, then doors.
+The network learns the initial field at those nine points only.</p>
+
+<h3>1.3 The 7 output channels</h3>
+<table>
+<caption>In channel order</caption>
+<thead><tr><th>Channel</th><th>Quantity</th><th>Unit</th><th>Note</th></tr></thead>
+<tbody>
+<tr><td>0–2</td><td><code>u</code>, <code>v</code>, <code>w</code></td><td>m/s</td><td>Velocity, x/y/z.</td></tr>
+<tr><td>3</td><td><code>p</code></td><td>Pa</td><td>Pressure. Only its gradient enters the equations.</td></tr>
+<tr><td>4</td><td><code>co2_ppm</code></td><td>ppm</td><td>Volume fraction.</td></tr>
+<tr><td>5</td><td><code>temperature_c</code></td><td>&deg;C</td><td></td></tr>
+<tr><td>6</td><td><code>humidity_ratio</code></td><td>kg/kg</td>
+<td>Humidity ratio W, not %RH. The trainer predicts W/0.01 and multiplies by 0.01 before use.</td></tr>
+</tbody>
+</table>
+
+<h3>1.4 Scaling</h3>
+<p>Every input column is mapped to roughly [&minus;1, 1] before it reaches the network, with one affine
+pair per column: <code>scaled = value &times; scale + offset</code>. Raw metres, seconds, ppm and percent
+differ by three orders of magnitude. A tanh network fed them saturates in every layer at initialisation.
+The pairs are computed once from fixed ranges and written into the checkpoint. The serving side applies
+the identical transform:</p>
+<table>
+<caption>The ranges the scaling is built from</caption>
+<thead><tr><th>Column group</th><th>Low</th><th>High</th></tr></thead>
+<tbody>
+<tr><td><code>x</code>, <code>y</code>, <code>z</code></td><td colspan="2">the room's bounding box, per axis</td></tr>
+<tr><td><code>t</code></td><td>0</td><td>300 s</td></tr>
+<tr><td>every <code>*_velocity</code></td><td>0</td><td>5 m/s</td></tr>
+<tr><td>every <code>*_co2</code></td><td>425</td><td>1983 ppm</td></tr>
+<tr><td>every <code>*_temperature</code></td><td>17.0</td><td>25.4 &deg;C</td></tr>
+<tr><td>every <code>*_humidity</code></td><td>27.9</td><td>55.6 % RH</td></tr>
+<tr><td><code>n_people</code></td><td>0</td><td>60</td></tr>
+</tbody>
+</table>
+<p>The scale is a constant, so differentiating the scaled input with respect to the raw coordinate still
+gives the physical derivative. Only the features are scaled; the residuals are not rescaled by this
+transform.</p>
+
+<h2 id="network">2. The network</h2>
+<p>Call the spatial input <i>x&#771;</i> (the 39 columns left after time is removed) and the scaled time
+<i>t&#771;</i>. The network is a plain tanh MLP whose hidden features are gained and shifted by a function
+of time:</p>
+
+<pre><code>z        = tanh( E(t&#771;) )                  E: 1 -&gt; 32 -&gt; 32 -&gt; 64, with GELU between
+g_k, s_k = W_k z ,  V_k z                  k = 1..6, no bias
+h_1      = tanh(A_1 x&#771; + a_1) * (1 + g_1) + s_1
+h_k      = tanh(A_k h_(k-1) + a_k) * (1 + g_k) + s_k       k = 2..6
+y        = A_7 h_6 + a_7                   y has 7 channels</code></pre>
+
+<p>Every hidden layer is modulated, the first included. Dimensions: 39 inputs, six hidden layers of 384 units, 7 outputs; the embedding is 1&rarr;32&rarr;32&rarr;64.
+That is 1,055,399 parameters: 757,255 in the backbone <i>A<sub>k</sub></i>, <i>a<sub>k</sub></i>, 294,912
+in the twelve lifts, and 3,232 in the embedding.</p>
+
+<p>Read the fourth line as: compute the layer exactly as an ordinary MLP would, then stretch each unit's
+activation by <code>1 + g</code> and offset it by <code>s</code>. <code>g</code> and <code>s</code> are
+the same for every point that shares a time and different for every time. The result is a different
+function of space at every instant, produced by a modulation network that never sees a coordinate.</p>
+
+<div class="note">
+<b>Initialisation is part of the definition.</b> Every lift starts at zero, so at step 0
+<code>g = s = 0</code> and the module is bit-identical to the plain tanh MLP it wraps. Training therefore
+starts from a smooth, ordinary network and learns the time dependence on top of it, instead of starting
+from noise. A verifier asserts the equality (<code>max |difference| = 0</code>) and that an untrained model's
+output does not depend on time at all.
+</div>
+
+<p>The modulation acts on the features, not on the weight matrices. Per-sample weights would be
+<code>(points, out, in)</code> floats: several gigabytes per layer per forward pass at 8,000 points. A
+per-unit gain gives the same direct control over a layer's spatial response at a tiny fraction of the
+memory. This is the compact-code construction of TINN (arXiv:2601.20361, §3.2).</p>
+
+<h2 id="equations">3. The equations</h2>
+<p>Five laws, written so that the true field makes each one zero. The network's prediction is substituted
+and the remainder is the residual.</p>
+
+<div class="eq"><span class="tag">1 &middot; continuity</span>
+&part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i> = 0
+</div>
+
+<div class="eq"><span class="tag">2 &middot; momentum, x and y</span>
+&part;<i>u</i>/&part;<i>t</i> + <i>u</i>&part;<i>u</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>u</i>/&part;<i>y</i> + <i>w</i>&part;<i>u</i>/&part;<i>z</i>
++ (1/&rho;)&part;<i>p</i>/&part;<i>x</i> &minus; &nu;&nabla;&sup2;<i>u</i> = 0<br>
+&part;<i>v</i>/&part;<i>t</i> + <i>u</i>&part;<i>v</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>v</i>/&part;<i>y</i> + <i>w</i>&part;<i>v</i>/&part;<i>z</i>
++ (1/&rho;)&part;<i>p</i>/&part;<i>y</i> &minus; &nu;&nabla;&sup2;<i>v</i> = 0
+</div>
+
+<div class="eq"><span class="tag">3 &middot; momentum, z</span>
+&part;<i>w</i>/&part;<i>t</i> + <i>u</i>&part;<i>w</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>w</i>/&part;<i>y</i> + <i>w</i>&part;<i>w</i>/&part;<i>z</i>
++ (1/&rho;)&part;<i>p</i>/&part;<i>z</i> &minus; &nu;&nabla;&sup2;<i>w</i>
+&minus; &beta;(<i>T</i> &minus; <i>T</i><sub>amb</sub>) = 0
+</div>
+
+<div class="eq"><span class="tag">4 &middot; CO2</span>
+&part;<i>c</i>/&part;<i>t</i> + <i>u</i>&part;<i>c</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>c</i>/&part;<i>y</i> + <i>w</i>&part;<i>c</i>/&part;<i>z</i>
++ <i>c</i>(&part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i>)
+&minus; <i>D</i>&nabla;&sup2;<i>c</i>
+= <i>S</i><sub>c</sub> + (<i>Q</i>/<i>V</i>)(<i>c</i><sub>in</sub> &minus; <i>c</i>)
+</div>
+
+<div class="eq"><span class="tag">5 &middot; temperature</span>
+&part;<i>T</i>/&part;<i>t</i> + <i>u</i>&part;<i>T</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>T</i>/&part;<i>y</i> + <i>w</i>&part;<i>T</i>/&part;<i>z</i>
++ <i>T</i>(&part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i>)
+&minus; &alpha;&nabla;&sup2;<i>T</i>
+= <i>S</i><sub>T</sub> + (<i>Q</i>/<i>V</i>)(<i>T</i><sub>in</sub> &minus; <i>T</i>)
+</div>
+
+<div class="eq"><span class="tag">6 &middot; humidity ratio</span>
+&part;<i>W</i>/&part;<i>t</i> + <i>u</i>&part;<i>W</i>/&part;<i>x</i> +
+<i>v</i>&part;<i>W</i>/&part;<i>y</i> + <i>w</i>&part;<i>W</i>/&part;<i>z</i>
++ <i>W</i>(&part;<i>u</i>/&part;<i>x</i> + &part;<i>v</i>/&part;<i>y</i> + &part;<i>w</i>/&part;<i>z</i>)
+&minus; <i>D</i><sub>h</sub>&nabla;&sup2;<i>W</i>
+= <i>m</i><sub>gen</sub>/(&rho;<i>V</i>) + (<i>Q</i>/<i>V</i>)(<i>W</i><sub>in</sub> &minus; <i>W</i>)
+&minus; <i>m</i><sub>cond</sub>/(&rho;<i>V</i>)
+</div>
+
+<table>
+<caption>The constants, and what they mean</caption>
+<thead><tr><th>Symbol</th><th>Value</th><th>Meaning</th></tr></thead>
+<tbody>
+<tr><td>&rho;</td><td>1.0</td><td>Density, absorbed into the pressure scale.</td></tr>
+<tr><td>&nu;</td><td>0.01 m&sup2;/s</td><td>Effective kinematic viscosity. Larger than air's, because a
+coarse network cannot resolve a thin boundary layer.</td></tr>
+<tr><td><i>D</i></td><td>0.005 m&sup2;/s</td><td>Effective CO2 diffusivity.</td></tr>
+<tr><td>&alpha;</td><td>0.005 m&sup2;/s</td><td>Effective thermal diffusivity.</td></tr>
+<tr><td><i>D</i><sub>h</sub></td><td>0.005 m&sup2;/s</td><td>Effective water-vapour diffusivity.</td></tr>
+<tr><td>&beta;</td><td>0.0334 m/s&sup2; per K</td><td>Buoyancy coefficient, <i>g</i>/<i>T</i><sub>mean</sub>
+with <i>T</i><sub>mean</sub> in kelvin. Warm air rises.</td></tr>
+<tr><td><i>T</i><sub>amb</sub></td><td>21 &deg;C</td><td>The temperature the buoyancy term is linearised
+about. Not a boundary condition.</td></tr>
+<tr><td><i>V</i></td><td>444.8 m&sup3;</td><td>The room's bounding-box volume. Every scenario uses the same one.</td></tr>
+<tr><td><i>m</i><sub>cond</sub></td><td>0</td><td>Condensation is off; the term exists in the balance.</td></tr>
+</tbody>
+</table>
+
+<h3>3.1 Why the transport is advective, not conservative</h3>
+<p>Equations 4–6 carry the <b>advective</b> form, <i>u</i>&middot;&nabla;&phi;. The conservative form adds
+<i>&phi;</i>&nabla;&middot;<b>u</b>, and that term is a trap here: continuity is enforced softly, so the
+network's divergence is never exactly zero, and the extra term is proportional to that residual. The
+optimiser can then lower the transport residual by raising the scalar wherever the flow is not
+divergence-free — the equation carries what reads as a source of its own CO2. The two forms agree only
+where the flow is divergence-free, which is exactly where neither form needs help. A solid wall therefore
+carries zero normal scalar flux (a wall is impermeable), and a shut window is a wall for all three
+scalars.</p>
+
+<h3>3.2 The exchange term</h3>
+<p>Q/V is computed per point and per scenario, not fitted:</p>
+<div class="eq">
+<i>Q</i> = &Sigma;<sub>k</sub> <i>v</i><sub>k</sub><i>A</i><sub>k</sub>, &nbsp;&nbsp;
+<i>Q</i>/<i>V</i> in 1/s, &nbsp;&nbsp; <i>A</i><sub>k</sub> &asymp; 5.04 m&sup2; per window
+</div>
+<p>Each of the three scalars is pulled toward the air entering through the windows:</p>
+<ul>
+<li><b>CO2</b>: toward <i>c</i><sub>in</sub> = 420 ppm, the outside concentration. Deliberately not the
+window probe's reading: that sensor stands inside the room, so a sealed room reading its own CO2 is not
+evidence that clean air is arriving.</li>
+<li><b>Temperature</b>: toward the flow-weighted mean of the six window probe temperatures.</li>
+<li><b>Humidity</b>: toward the flow-weighted mean of the six window probe humidity ratios.</li>
+</ul>
+<p>The term is multiplied by Q, so a sealed room (every window at 0 m/s) exchanges nothing at all. That
+also means the room's decay rate is not a tunable coefficient: it is the measured window flow divided by
+the room volume.</p>
+
+<h3>3.3 What the people add</h3>
+<p>Each person adds three rates. They are placed at the seated breathing plane, 1.10 m up, in a Gaussian
+of width &sigma; = 2.5 m. The Gaussian is renormalised so that its volume average equals the rate:</p>
+<table>
+<caption>The three rates one person adds</caption>
+<thead><tr><th>Quantity</th><th>Rate per person</th><th>Equation term</th></tr></thead>
+<tbody>
+<tr><td>CO2</td><td>0.010 g/s (18 L/h)</td><td><i>S</i><sub>c</sub> = <i>N</i> &middot; 0.010 /
+(<i>V</i> &middot; 1.83&times;10<sup>&minus;3</sup> g/m&sup3; per ppm), in ppm/s</td></tr>
+<tr><td>Sensible heat</td><td>75 W</td><td><i>S</i><sub>T</sub> = <i>N</i> &middot; 75 /
+(1.2 kg/m&sup3; &middot; 1005 J/kg&middot;K &middot; <i>V</i>), in K/s</td></tr>
+<tr><td>Water vapour</td><td>2.44&times;10<sup>&minus;5</sup> kg/s</td><td><i>m</i><sub>gen</sub> =
+<i>N</i> &middot; 2.44&times;10<sup>&minus;5</sup>, in kg/s</td></tr>
+</tbody>
+</table>
+
+<h3>3.4 Normalisation for the loss</h3>
+<p>The three scalar residuals are divided by reference values so that they are comparable with the
+momentum residuals instead of dominating them by six orders of magnitude:
+<i>c</i> by 1000 ppm, <i>T</i> by 5 K, <i>W</i> by 0.002 kg/kg. The momentum and continuity residuals are
+used as they are.</p>
+
+<h2 id="boundaries">4. Boundary and initial conditions</h2>
+<table>
+<caption>One condition for each surface</caption>
+<thead><tr><th>Surface</th><th>Condition</th></tr></thead>
+<tbody>
+<tr><td><b>windows</b></td><td>Normal velocity is the measured inlet speed, along &minus;Y. Tangential
+velocity is zero. The air entering carries that window's measured CO2 and temperature.</td></tr>
+<tr><td><b>doors</b></td><td>Normal velocity is the derived outlet speed, along &minus;Y. Tangential velocity
+is zero. Relative pressure is zero. No concentration condition: whatever reaches an outlet leaves with the
+flow.</td></tr>
+<tr><td><b>walls</b></td><td>No penetration (normal velocity zero) and no slip (tangential velocity zero).
+Furniture and columns are walls.</td></tr>
+<tr><td><b>envelope</b></td><td>The net flow across the six faces of the room's own shell is zero: air enters
+through the openings and leaves through the openings, not through the plaster.</td></tr>
+<tr><td><b>initial</b></td><td>At t = 0: velocity zero, CO2, temperature and humidity ratio equal to each
+probe's own measured value at that probe's position.</td></tr>
+<tr><td><b>bulk</b></td><td>At t = 0: the volume mean of CO2, temperature and humidity equals the mean of the
+nine probe readings.</td></tr>
+</tbody>
+</table>
+
+<h3>4.1 Windows</h3>
+<p>A window point carries its own window's speed <i>v</i>. The boundary asks for</p>
+<div class="eq">
+<i>v</i><sub>n</sub> = &minus;<i>v</i><sub>target</sub>, &nbsp;&nbsp; <i>u</i> = <i>w</i> = 0
+</div>
+<p>where the target starts at 1 mm/s and reaches the measured speed within 50 ms:</p>
+<div class="eq">
+<i>v</i><sub>target</sub> = min(<i>v</i>, 0.001) + (<i>v</i> &minus; min(<i>v</i>, 0.001)) &middot;
+tanh(3<i>t</i>/0.05)
+</div>
+<p>The floor keeps t = 0 from being a point where the target has no gradient. Because it is a cap, a
+closed window (<i>v</i> = 0) still carries exactly zero and behaves as a wall. The same ramp is applied to
+the doors.</p>
+<p>The two inlet scalars are gated by the speed itself, with</p>
+<div class="eq">
+gate = <i>v</i> / (<i>v</i> + 0.1 m/s)
+</div>
+<p>so the gate is 0 at a shut window, 0.5 at 0.1 m/s and about 0.9 at 1 m/s. The residuals are</p>
+<div class="eq">
+mean[ gate &middot; ((<i>c</i> &minus; <i>c</i><sub>w</sub>)/1000)<sup>2</sup> ], &nbsp;
+mean[ gate &middot; ((<i>T</i> &minus; <i>T</i><sub>w</sub>)/5)<sup>2</sup> ]
+</div>
+<p>where <i>c</i><sub>w</sub> and <i>T</i><sub>w</sub> are that window's probe readings. A shut window is
+also held to have no diffusive CO2 flux, because a solid pane does not leak gas:</p>
+<div class="eq">
+mean[ (1 &minus; gate) &middot; (&part;<i>c</i>/&part;<i>y</i> / 1000)<sup>2</sup> ]
+</div>
+
+<h3>4.2 Doors</h3>
+<p>Doors are outlets only. Their speed is not drawn; it is derived so that the air leaving equals the air
+entering:</p>
+<div class="eq">
+<i>v</i><sub>door</sub> = <i>Q</i><sub>window</sub> / <i>A</i><sub>door</sub>, &nbsp;
+<i>Q</i><sub>window</sub> = &Sigma;<sub>k</sub> <i>v</i><sub>k</sub><i>A</i><sub>k</sub>, &nbsp;
+<i>A</i><sub>door</sub> &asymp; 18.78 m&sup2;
+</div>
+<p>If that speed would exceed 5 m/s, the window speeds are scaled down until it does not, so the sampled
+case is door-limited rather than contradictory. A sealed case derives zero. The residuals are the same
+velocity ones, plus a zero relative pressure:</p>
+<div class="eq">
+mean[ <i>u</i><sup>2</sup> ] + mean[ <i>w</i><sup>2</sup> ], &nbsp;
+mean[ (<i>v</i> + <i>v</i><sub>target</sub>)<sup>2</sup> ], &nbsp;
+mean[ (<i>p</i>/100)<sup>2</sup> ]
+</div>
+
+<h3>4.3 Walls</h3>
+<p>At each wall point, with the unit normal <b>n</b>:</p>
+<div class="eq">
+<b>u</b><sub>n</sub> = <b>u</b>&middot;<b>n</b>, &nbsp;&nbsp; <b>u</b><sub>t</sub> = <b>u</b> &minus;
+<b>u</b><sub>n</sub><b>n</b>
+</div>
+<p>The two are penalised separately and divided by the bars the same quantities are judged against later:
+0.05&times; and 0.30&times; the mean interior speed <i>U</i> of the same batch. A term then reads 1.0 exactly
+where the field would be called wrong.</p>
+<div class="eq">
+mean[ (<b>u</b><sub>n</sub> / (0.05<i>U</i>))<sup>2</sup> ], &nbsp;&nbsp;
+mean[ (|<b>u</b><sub>t</sub>| / (0.30<i>U</i>))<sup>2</sup> ]
+</div>
+<p>The envelope flux is measured per face, not per point. Take the mean normal speed over one face's
+envelope points, multiply by that face's area, then sum the six faces:</p>
+<div class="eq">
+<i>F</i> = &Sigma;<sub>faces</sub> <i>A</i><sub>face</sub> &middot; mean(<b>u</b>&middot;<b>n</b>),
+&nbsp;&nbsp; leak = <i>F</i> / <i>Q</i><sub>openings</sub>
+</div>
+<p>where <i>Q</i><sub>openings</sub> is twice the admitted window flow (the doors carry the same flow
+again). The penalty is Huber: <code>leak&sup2;</code> while |leak| &le; 10, and
+<code>20|leak| &minus; 100</code> beyond, so an early field cannot produce a huge gradient. A sealed batch
+stands this term down, because its opening flow is zero and the sealed term owns that state. Each face also
+contributes its own no-penetration penalty, averaged over the six faces, so a leak on one face cannot be
+hidden by the mean over all of them.</p>
+
+<h3>4.4 Initial condition and bulk mean</h3>
+<p>At the nine probe positions, at t = 0:</p>
+<div class="eq">
+mean[ <i>u</i><sup>2</sup> + <i>v</i><sup>2</sup> + <i>w</i><sup>2</sup> ] +
+mean[ ((<i>c</i> &minus; <i>c</i><sub>p</sub>)/1000)<sup>2</sup> ] +
+mean[ ((<i>T</i> &minus; <i>T</i><sub>p</sub>)/5)<sup>2</sup> ] +
+mean[ ((<i>W</i> &minus; <i>W</i><sub>p</sub>)/0.002)<sup>2</sup> ]
+</div>
+<p>Nine pinned points cannot determine a 444.8 m&sup3; room, so a second term pins the room average. A
+fixed 4&times;4&times;4 lattice of cell centres is evaluated at t = 0 for one drawn scenario. Its volume
+mean is compared with the mean of that scenario's nine probes, for all three scalars:</p>
+<div class="eq">
+((&lt;<i>c</i>&gt; &minus; mean <i>c</i><sub>p</sub>)/1000)<sup>2</sup> +
+((&lt;<i>T</i>&gt; &minus; mean <i>T</i><sub>p</sub>)/5)<sup>2</sup> +
+((&lt;<i>W</i>&gt; &minus; mean <i>W</i><sub>p</sub>)/0.002)<sup>2</sup>
+</div>
+
+<h2 id="loss">5. The loss</h2>
+<p>Nine terms. Each is a mean over its batch of points; each has a weight; the weighted sum is the only
+number the optimiser sees. The weights of the two stages are given below.</p>
+<table>
+<caption>The objective</caption>
+<thead><tr><th>Term</th><th>What it measures</th><th>Points</th><th>Weight</th></tr></thead>
+<tbody>
+<tr><td><b>phy</b></td><td>Equations 1–6, summed and causally weighted (5.2).</td><td>8,000 interior</td><td>1.0</td></tr>
+<tr><td><b>walls_normal</b></td><td>No penetration, pointwise plus the six per-face means.</td><td>8,000 wall</td><td>1.0</td></tr>
+<tr><td><b>walls_tangential</b></td><td>No slip.</td><td>8,000 wall</td><td>0.1 &rarr; 0.9</td></tr>
+<tr><td><b>windows</b></td><td>Inlet speed, zero tangential speed, inlet CO2, inlet temperature.</td><td>200 &times; 6</td><td>3.0</td></tr>
+<tr><td><b>doors</b></td><td>Outlet speed, zero tangential speed, zero relative pressure.</td><td>200 &times; 2</td><td>1.0</td></tr>
+<tr><td><b>ic</b></td><td>The nine probes at t = 0.</td><td>2,000</td><td>1.0</td></tr>
+<tr><td><b>bulk</b></td><td>Volume mean against probe mean at t = 0.</td><td>4&sup3; lattice</td><td>1.0</td></tr>
+<tr><td><b>face_flux</b></td><td>Net flow across the room's envelope.</td><td>wall batch</td><td>1.0</td></tr>
+<tr><td><b>sealed</b></td><td>No diffusive CO2 flux through a shut window.</td><td>window batch</td><td>1.0</td></tr>
+</tbody>
+</table>
+
+<h3>5.1 The wall terms are normalised, the opening terms are not</h3>
+<p>The wall residuals carry the 0.05<i>U</i> and 0.30<i>U</i> denominators of section 4.3. The window and
+door velocity residuals are raw (m/s)&sup2;: they are already the measured boundary values themselves, and
+dividing them by an interior speed would let a still room excuse a wrong inlet. The scalar inlet residuals
+carry their reference values (1000 ppm, 5 K).</p>
+
+<h3>5.2 The causal weight</h3>
+<p>Time is drawn in 20 equal bins over the horizon, and the loss treats an early instant differently from a
+late one. Compute, for each bin, the mean over its points of the sum of the seven squared residuals. Then,
+for a point in bin <i>j</i>, let <i>E<sub>j</sub></i> be the sum of those means over bins before <i>j</i>,
+and scale the point's whole physics contribution by</p>
+<div class="eq">
+<i>w<sub>j</sub></i> = clamp( exp(&minus;1.2 &middot; <i>E<sub>j</sub></i>), 1/1.5, 1.5 )
+</div>
+<p>So a point later in the horizon is paid for in proportion to how little residual the earlier part still
+carries. Once the early bins are solved, later ones are paid nearly in full. No point is ever scaled by
+more than 1.5 either way. <i>E<sub>j</sub></i> is detached, so the weight steers the model without being
+differentiated. With one bin the weight is 1 everywhere and the term is the ordinary mean.</p>
+
+<h2 id="iteration">6. One iteration</h2>
+<ol>
+<li>Draw the times of the batch from the 20 bins, over the current horizon (8.2).</li>
+<li>Draw the scenarios: people, open/closed windows, sealed state, window speeds (7.2–7.5).</li>
+<li>Draw 8,000 interior points from the room's fluid domain. Draw 8,000 wall points with a per-face quota.
+Draw 200 points per window and 200 per door. Draw 2,000 initial-condition points at the nine probes.</li>
+<li>Build each point's 40-column row by name and apply the recorded scaling. The wall batch expands one
+scenario over all its points.</li>
+<li>Evaluate the network once per batch: interior, walls, windows, doors, initial condition, bulk lattice.</li>
+<li>Differentiate the outputs with respect to the raw coordinates and time for all required first and second
+derivatives. Apply the laws of section 3 at the interior points.</li>
+<li>Form the nine loss terms, apply the weights and sum.</li>
+<li>Back-propagate, step Adam, increment the counter. Every 10 iterations log the raw terms; every 5,000
+write a numbered checkpoint and a snapshot grid.</li>
+</ol>
+
+<h2 id="sampling">7. What is sampled</h2>
+<h3>7.1 Interior points</h3>
+<p>A pool of points inside the room is prepared once. It holds 200,000 candidates drawn uniformly over the
+bounding box, minus those outside the watertight room volume or inside a column or a piece of furniture.
+Each iteration draws 8,000 with replacement from that pool. Each point gets its own time and its own
+scenario.</p>
+
+<h3>7.2 Times</h3>
+<p>The horizon is split into 20 equal bins. A point draws a bin uniformly, then a time uniformly inside it.
+Equal counts per bin mean every part of the horizon carries the same sample budget. During the first 8,000
+iterations the reachable horizon grows linearly from one bin (15 s) to the full 300 s; the bin edges scale
+with it. This lets the model learn the first seconds before it is asked about the fifth minute.</p>
+
+<h3>7.3 People and openings</h3>
+<ul>
+<li><b>People</b>: a uniform integer 0–60, one draw per scenario. Integer because the serving side will send
+an integer count.</li>
+<li><b>Windows, base stage</b>: each window is shut independently with probability 0.4; the others draw a
+speed uniformly from 0 to 5 m/s. A case with more than 25 people is forced fully shut with probability 0.5,
+because the full-room-unventilated case is the one of interest and occurs by chance too rarely.</li>
+<li><b>Sealed</b>: with probability 0.1 the room is sealed: both doors zero and therefore every window shut.
+A sealed case always closes the windows as well, because an inflow with no outlet is not a room state.</li>
+<li><b>Windows, fine-tune stage</b>: the number of open windows is drawn from the inverse frequency of what
+the base stage saw in that people bucket. The weights are 1/(count+1), capped at 10&times;. Under-sampled
+states are revisited, and the sealed state is drawn the same way.</li>
+<li><b>Door speeds</b>: never drawn. Always derived from the window flow (4.2).</li>
+</ul>
+
+<h3>7.4 Probe readings</h3>
+<p>One room level and nine small offsets. The room level is drawn from the measured distribution, not
+uniformly over its range. The quantile table below is interpolated uniformly in probability: about one draw
+in ten lands below 442 ppm, one in ten above 860 ppm, and one in a hundred above 1349 ppm. That is the shape
+the room actually has. Each probe then receives an independent Gaussian offset: 40 ppm for CO2,
+0.6 K for temperature, 2.5 %RH for humidity. The result is clamped to the valid range. Independent
+per-probe draws would make a uniformly elevated room essentially impossible, while the measured room does
+exactly that.</p>
+<table>
+<caption>The measured distribution the probe draws follow</caption>
+<thead><tr><th>Quantity</th><th>p1</th><th>p10</th><th>p50</th><th>p90</th><th>p99</th><th>p99.9</th><th>valid range</th></tr></thead>
+<tbody>
+<tr><td>CO2, ppm</td><td>425.0</td><td>442.0</td><td>536.0</td><td>860.0</td><td>1348.7</td><td>1745.3</td><td>425–1983</td></tr>
+<tr><td>temperature, &deg;C</td><td>17.0</td><td>19.0</td><td>19.9</td><td>21.0</td><td>24.0</td><td>24.6</td><td>17.0–25.4</td></tr>
+<tr><td>humidity, % RH</td><td>27.9</td><td>30.6</td><td>35.4</td><td>41.9</td><td>48.8</td><td>54.2</td><td>27.9–55.6</td></tr>
+</tbody>
+</table>
+<p>The same nine readings fill that scenario's probe columns and are the target of its initial condition, so
+the two can never disagree inside one case.</p>
+
+<h3>7.5 Wall points</h3>
+<p>Points are drawn on the room's own boundary surface plus the furniture, never inside an opening footprint:
+a window or door imposes its own condition instead. The draw is stratified by face with a floor of 8 % of
+the batch per face, so a small wall is not starved by area alone. The coordinates are refreshed every
+iteration; the times always are.</p>
+
+<h2 id="schedule">8. The schedule</h2>
+<h3>8.1 The two stages</h3>
+<table>
+<caption>The two stages</caption>
+<thead><tr><th>Stage</th><th>Iterations</th><th>Learning rate</th><th>What changes</th></tr></thead>
+<tbody>
+<tr><td>base</td><td>0–20,000</td><td>1&times;10<sup>&minus;3</sup></td><td>Everything is trained from scratch.</td></tr>
+<tr><td>fine-tune</td><td>20,000–40,000</td><td>2&times;10<sup>&minus;4</sup></td><td>Resumes the base checkpoint; the no-slip weight rises from 0.1 to 0.9. All weights stay comparable otherwise.</td></tr>
+</tbody>
+</table>
+<p>Adam, flat learning rate, no scheduler anywhere. The fine-tune re-asserts its rate after loading, because
+an optimiser state carries its own. Naming a checkpoint in <code>schedule.from_checkpoint</code> runs a
+single stage from that file instead of the two above, which is also how an interrupted run is resumed.</p>
+
+<h3>8.2 Horizon curriculum</h3>
+<p>For the first 8,000 iterations, a point's time is drawn from [0, <i>H</i>] with <i>H</i> growing linearly
+from 15 s to 300 s; after that the whole horizon is available. Horizons shorter than 300 s change nothing
+else: the exchange, the boundary targets and the initial condition are the same expressions.</p>
+
+<h3>8.3 Logging and checkpoints</h3>
+<p>Every 10 iterations: one log line with the weighted total and every raw term. Every 5,000: a numbered
+checkpoint plus a snapshot grid at five times. Every 10,000: the checkpoint is audited by the same scripts
+that judge the finished run, and the result is appended to <code>audit_history.csv</code>. The raw terms are
+logged beside the weighted ones so runs with different weights stay comparable.</p>
+
+<h3>8.4 What a checkpoint must carry</h3>
+<p>Weights and optimiser state are not enough. A consumer cannot rebuild the model without the rest, so
+the checkpoint also carries:</p>
+<ul>
+<li>the architecture: <code>num_layers</code>, <code>layer_size</code>, activation, and
+<code>time_induced: {code_dim, embedding_width, time_column}</code>;</li>
+<li>the input and output layouts, by name;</li>
+<li>the input scale and offset of every column;</li>
+<li>the room bounds and volume, and <code>t_max</code>;</li>
+<li>the nine probe positions;</li>
+<li>the window and door areas and centres;</li>
+<li>the velocity and probe ranges, the door-discharge convention and the per-channel
+<code>output_scale</code>/<code>output_offset</code> table;</li>
+<li>the flags <code>scalar_form: "advective"</code> and <code>scalar_closure</code>
+(<code>advected</code> or <code>exchange</code>).</li>
+</ul>
+<p>A loader must refuse to build a model whose architecture block is missing, rather than guess.</p>
+
+<h2 id="serve">9. Serving a checkpoint</h2>
+<ol>
+<li>Rebuild the module from <code>model_config.time_induced</code>. It takes 40 columns and returns 7; the
+time column is removed inside the module, so the caller's interface is the same as every other family's.</li>
+<li>Build the input row by name from the layout, then apply <code>input_scale</code> and
+<code>input_offset</code>.</li>
+<li>Apply each channel's own pair: <code>physical = raw * output_scale[i] + output_offset[i]</code>.
+A checkpoint written before that table carries <code>humidity_output_scale</code> instead, which scales
+channel 6 alone — the same transform with a scale of 1 and an offset of 0 everywhere else.</li>
+<li>When the doors have no measured speed of their own, derive it from the window flow with the checkpoint's
+<code>door_discharge</code> and areas, exactly as the trainer did. The two door columns then carry that same
+speed.</li>
+<li>Convert W and the predicted temperature into %RH with Magnus-Tetens:
+<code>RH = 100 &middot; p &middot; W / (p_sat(T) &middot; (0.62198 + W))</code> and
+<code>p_sat(T) = 610.94 &middot; exp(17.625 T / (T + 243.04))</code> Pa, with T in &deg;C.</li>
+<li>Warn rather than clamp when an input falls outside the ranges recorded in the checkpoint.</li>
+</ol>
+
+<h3>9.1 Where each piece lives</h3>
+<table>
+<caption>The modules this page describes</caption>
+<thead><tr><th>Piece</th><th>File</th><th>Contents</th></tr></thead>
+<tbody>
+<tr><td>the network</td><td><code>training/time_induced.py</code></td><td><code>TimeInducedMLP</code>, the
+time code and the twelve lifts.</td></tr>
+<tr><td>the laws</td><td><code>training/openings_physics.py</code></td><td>The five residuals, the wall split,
+the window and door terms, the RH&nbsp;&harr;&nbsp;W conversion.</td></tr>
+<tr><td>the opening states</td><td><code>training/openings_sampling.py</code></td><td>Which windows are open,
+whether the room is sealed, and the inverse-frequency weights.</td></tr>
+<tr><td>the people</td><td><code>training/openings_sources.py</code></td><td>The three rates and the Gaussian
+source shape.</td></tr>
+<tr><td>the layout</td><td><code>training/openings_inputs.py</code></td><td>The 40 input names and the 7
+output names.</td></tr>
+<tr><td>the trainer</td><td><code>training/12_train_parametric_openings_ventilation_time_induced.py</code></td>
+<td>Sampling, the loss assembly, the two stages, the checkpoints.</td></tr>
+<tr><td>inference</td><td><code>inference/12_inference_time_induced.py</code></td><td>A prediction series and
+the grid exports from a finished checkpoint.</td></tr>
+</tbody>
+</table>
+
+<h2 id="check">10. How to check a run</h2>
+<p>The training loss is not the verdict. A low loss says the batch was fitted, not that the field is right.
+Judge a finished checkpoint on three measurements.</p>
+<ol>
+<li><b>The equations, at a fixed scenario.</b> <code>scripts/equation_audit.py &lt;ckpt&gt; --people 0
+--balanced</code> and the same with <code>--people 40</code>. This reports the wall speeds, the net flow
+across the envelope and the scalar balances as numbers, not as loss terms.</li>
+<li><b>Whether the field moves.</b> The audit's V7 gate fails when the room-mean CO2 moves less than 50 ppm
+over 300 s. That is the failure this family exists to fix. S3 asks whether the decay matches a well-mixed
+box with the same air-change rate.</li>
+<li><b>Whether it matches the room.</b> <code>scripts/compare_to_measurements.py &lt;ckpt&gt; --csv
+data/&lt;dump&gt;.csv</code> replays measured days through the model and reports the residuals.</li>
+</ol>
+<p><code>--balanced</code> derives the window speed from a requested door speed, so the scenario conserves
+air. Without it the default pair, every window shut with the doors at 0.5 m/s, asks for outflow with no
+inflow: it measures the scenario, not the model.</p>
+<p>A run where V7 passes and S3 fails has motion, but not the right motion.</p>
+
+<h2 id="limits">11. Limits</h2>
+<ul>
+<li><b>Ranges are the model's definition.</b> It answers for 0–5 m/s openings, 0–60 people and the measured
+probe ranges over 0–300 s. Outside them it extrapolates, and nothing in the physics stops it.</li>
+<li><b>The field is smooth.</b> A mesh cell of half a metre cannot hold a centimetre boundary layer, so the
+wall conditions are enforced on average, with effective viscosities and diffusivities far above air's. Do not
+read a wall gradient off this model.</li>
+<li><b>The physics residual is not the real room.</b> It says the prediction obeys the equations; only the
+comparison with measured data says it obeys the room.</li>
+<li><b>The inlet column is room air.</b> A window probe stands 70 cm inside the glass and reports what it
+measures there, not the outside air; the CO2 exchange therefore pulls toward the configured 420 ppm rather
+than toward the probe. Feeding a true outside-air reading into the model is a contract change, not a
+configuration change.</li>
 </ul>
 
 </main>
