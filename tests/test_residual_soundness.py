@@ -7,7 +7,6 @@ import torch
 from training.openings_physics import (
     G_PER_M3_PER_PPM,
     compute_mass_balance_residuals,
-    opening_target,
     ratio_to_relative_humidity,
     relative_humidity_to_ratio,
 )
@@ -104,13 +103,28 @@ def test_transport_is_advective_and_the_exchange_is_the_whole_decay():
         ],
         dim=1,
     )
-    kwargs = dict(
-        coords=coords, t=t, out=out, nu=1.5e-5, rho=1.2, D=0.05, humidity_diffusivity=0.05,
-        ventilation=torch.full((64, 1), 0.01), outdoor_ratio=torch.full((64, 1), 0.008),
-        moisture_generation_kg_s=0.0, condensation_kg_s=0.0, room_volume_m3=400.0,
-        humidity_ref=0.002, beta=0.033, t_ambient=20.0, alpha=2e-5, t_ref=5.0, c_ref=1000.0,
-        co2_source_ppm_s=0.0, co2_exchange=500.0,
-    )
+    kwargs = {
+        "coords": coords,
+        "t": t,
+        "out": out,
+        "nu": 1.5e-5,
+        "rho": 1.2,
+        "D": 0.05,
+        "humidity_diffusivity": 0.05,
+        "ventilation": torch.full((64, 1), 0.01),
+        "outdoor_ratio": torch.full((64, 1), 0.008),
+        "moisture_generation_kg_s": 0.0,
+        "condensation_kg_s": 0.0,
+        "room_volume_m3": 400.0,
+        "humidity_ref": 0.002,
+        "beta": 0.033,
+        "t_ambient": 20.0,
+        "alpha": 2e-5,
+        "t_ref": 5.0,
+        "c_ref": 1000.0,
+        "co2_source_ppm_s": 0.0,
+        "co2_exchange": 500.0,
+    }
     on = compute_mass_balance_residuals(**kwargs, scalar_exchange=True)["transport"]
     assert on.abs().max().item() < 1e-6, "the exchange must carry the decay sign"
 
@@ -122,8 +136,8 @@ def test_energy_and_humidity_carry_their_own_signs_and_sources():
     """Review 2.1: the three scalars answer one question, but their terms differ; check each."""
     coords, t = _leaves(32, seed=2)
     x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
-    temperature = _flat(21.0, x, y, z, t)   # T_t = 0
-    humidity = _flat(0.0075, x, y, z, t)    # W_t = 0
+    temperature = _flat(21.0, x, y, z, t)  # T_t = 0
+    humidity = _flat(0.0075, x, y, z, t)  # W_t = 0
     out = torch.cat(
         [
             _flat(0.0, x, y, z, t),
@@ -137,16 +151,32 @@ def test_energy_and_humidity_carry_their_own_signs_and_sources():
         dim=1,
     )
     vent = torch.full((32, 1), 0.02)
-    base = dict(
-        coords=coords, t=t, out=out, nu=1.5e-5, rho=1.2, D=0.05,
-        humidity_diffusivity=0.05, ventilation=vent, outdoor_ratio=torch.full((32, 1), 0.006),
-        condensation_kg_s=0.0, room_volume_m3=400.0,
-        humidity_ref=0.002, beta=0.033, t_ambient=20.0, alpha=2e-5, t_ref=5.0, c_ref=1000.0,
-    )
+    base = {
+        "coords": coords,
+        "t": t,
+        "out": out,
+        "nu": 1.5e-5,
+        "rho": 1.2,
+        "D": 0.05,
+        "humidity_diffusivity": 0.05,
+        "ventilation": vent,
+        "outdoor_ratio": torch.full((32, 1), 0.006),
+        "condensation_kg_s": 0.0,
+        "room_volume_m3": 400.0,
+        "humidity_ref": 0.002,
+        "beta": 0.033,
+        "t_ambient": 20.0,
+        "alpha": 2e-5,
+        "t_ref": 5.0,
+        "c_ref": 1000.0,
+    }
     # Energy: T_in = 25 C and no source -> residual = -(Q/V)(T_in - T)/T_ref = -(0.02*4)/5 = -0.016
     energy = compute_mass_balance_residuals(
-        **base, moisture_generation_kg_s=0.0, temperature_source_k_s=0.0,
-        energy_exchange=torch.full((32, 1), 25.0), scalar_exchange=True,
+        **base,
+        moisture_generation_kg_s=0.0,
+        temperature_source_k_s=0.0,
+        energy_exchange=torch.full((32, 1), 25.0),
+        scalar_exchange=True,
     )["energy"]
     assert torch.allclose(energy, torch.full_like(energy, -0.016), atol=1e-6)
 
@@ -154,10 +184,10 @@ def test_energy_and_humidity_carry_their_own_signs_and_sources():
     humidity_res = compute_mass_balance_residuals(
         **base, moisture_generation_kg_s=2.44e-5, scalar_exchange=True
     )["humidity"]
-    expected = (
-        -(2.44e-5 / (1.2 * 400.0)) - 0.02 * (0.006 - 0.0075)
-    ) / 0.002
-    assert torch.allclose(humidity_res, torch.full_like(humidity_res, expected), atol=1e-6)
+    expected = (-(2.44e-5 / (1.2 * 400.0)) - 0.02 * (0.006 - 0.0075)) / 0.002
+    assert torch.allclose(
+        humidity_res, torch.full_like(humidity_res, expected), atol=1e-6
+    )
 
 
 def test_constants_and_psychrometrics():
@@ -165,4 +195,6 @@ def test_constants_and_psychrometrics():
     for rh in (20.0, 50.0, 85.0):
         for temp in (17.0, 25.0):
             ratio = relative_humidity_to_ratio(rh, temp)
-            assert math.isclose(ratio_to_relative_humidity(ratio, temp), rh, rel_tol=1e-5)
+            assert math.isclose(
+                ratio_to_relative_humidity(ratio, temp), rh, rel_tol=1e-5
+            )
