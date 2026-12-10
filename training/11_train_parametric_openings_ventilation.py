@@ -1602,6 +1602,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
 
     try:
         for i in range(start_iter, total_iters):
+            if curriculum_enabled:
+                current_case["case"] = case_at(i, total_iters)
+                if i % curriculum_log_every == 0:
+                    log.info(f"[{i:>6}] case {current_case['case'].describe()}")
             optimizer.zero_grad()
 
             (
