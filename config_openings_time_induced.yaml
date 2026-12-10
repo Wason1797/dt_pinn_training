@@ -216,7 +216,7 @@ evaluation:
   measurements: data/sensor_data_room1_20261202T1112_20261209T1113.csv
   slices: 40
 log_every: 10
-snapshot_every: 1000
+snapshot_every: 5000
 snapshot_resolution: 35
 log_csv: true
 

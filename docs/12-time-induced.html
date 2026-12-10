@@ -213,7 +213,8 @@ room-mean CO2 moves less than 50 ppm over 300 s, which is how every previous fam
 says whether the decay matches the well-mixed box, and the measured comparison says whether it matches the
 room. A run where V7 passes and S3 still fails has motion but not the right motion.</p>
 <p>The budget is <code>max_iters</code> = 40 000 at <code>schedule.base_fraction</code> = 0.5, so
-20 000 iterations from scratch at lr 1e-3 and 20 000 of fine-tune at 2e-4, with an audit every 10 000.
+20 000 iterations from scratch at lr 1e-3 and 20 000 of fine-tune at 2e-4, with an audit every 10 000 and
+a numbered checkpoint every <code>snapshot_every</code> = 5 000.
 Every 10 000 iterations the trainer audits what it just saved and prints
 <code>[eval N] people=… : P/M gates | …</code>, so the trajectory of the gates is in the log and in
 <code>audit_history.csv</code>.</p>

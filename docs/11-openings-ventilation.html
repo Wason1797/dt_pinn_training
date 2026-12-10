@@ -698,6 +698,11 @@ the penalty is Huber &mdash; quadratic to 10, linear beyond &mdash; rather than 
 </tbody>
 </table>
 
+<p>A numbered checkpoint is written every <code>snapshot_every</code> = 5 000 iterations, alongside
+<code>model_latest.pth</code>, so a run can be restarted from any of them. Coarser than the old 1 000
+because a 9 MB file every thousand iterations bought nothing: the audit fires on the same schedule as the
+stage boundaries, and the only reason to stop early is a gate.</p>
+
 <p><code>max_iters</code> is 40 000, split at <code>schedule.base_fraction</code> = 0.5. Both stages
 write into one run directory. A run that names <code>schedule.from_checkpoint</code> skips the base
 stage and spends its budget on that file. The trainer re-asserts the configured learning rate after it
