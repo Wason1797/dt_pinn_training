@@ -132,15 +132,20 @@ momentum residual went <i>up</i>, 0.0115 → 0.0173 m/s².</td></tr>
 <pre><code>z(t)   = tanh( e(t) )                       e: 1 -> 32 -> 32 -> 64, GELU
 s_k, b_k = W_k z + b_k                      one lift per hidden layer
 h_k    = tanh(A_k h_{k-1} + c_k) * (1 + s_k) + b_k
-u      = f(x; theta(t))                     backbone: 39 -> 6 x 412 [tanh] -> 7</code></pre>
+u      = f(x; theta(t))                     backbone: 39 -> 6 x 384 [tanh] -> 7</code></pre>
 <p>Both lifts initialise to zero, so at step 0 the module is <b>bit-identical</b> to the plain tanh MLP it
 wraps — the run starts from the family-11 function, not from a random one. The verifier asserts it:</p>
 <pre><code>PASS init equals a plain tanh MLP | max |difference| 0.000e+00
 PASS du/dt matches a central difference | relative gap 4.98e-04
-parameter count: 1,189,799 (backbone 870,151)</code></pre>
+parameter count: 1,055,399 (backbone 757,255)</code></pre>
+<p>The verifier reads the shipping width out of <code>config_openings_time_induced.yaml</code> rather than
+pinning one, after it went on printing the 412-unit counts long after the config had moved to 384. The
+width is 384 for a measured reason: four iterations take 5 s per iteration at 384, 8&ndash;32 s at 412 and
+420, and 210 s at 512, on this machine with nothing else running. That is a working-set cliff, not
+alignment &mdash; 416 (16-aligned) and 420 (not 8-aligned) are indistinguishable.</p>
 <p>The lift is applied to feature gains rather than to the weight matrices on purpose. Every point carries
-its own time, so per-sample weights would be <code>(n, out, in)</code> floats: at 8 000 points and width 412
-that is 8 000 × 412 × 412 × 4 B ≈ 5.4 GB per layer per forward, times six layers and backward. A gain on the
+its own time, so per-sample weights would be <code>(n, out, in)</code> floats: at 8 000 points and width 384
+that is 8 000 × 384 × 384 × 4 B ≈ 4.7 GB per layer per forward, times six layers and backward. A gain on the
 features gives the same direct control of a layer's spatial response that TINN argues an input-only shift
 cannot provide (arXiv:2601.20361, §3.1).</p>
 
@@ -207,7 +212,9 @@ used to look unfixable.</p>
 room-mean CO2 moves less than 50 ppm over 300 s, which is how every previous family failed. <code>S3</code>
 says whether the decay matches the well-mixed box, and the measured comparison says whether it matches the
 room. A run where V7 passes and S3 still fails has motion but not the right motion.</p>
-<p>Every 10 000 iterations the trainer audits what it just saved and prints
+<p>The budget is <code>max_iters</code> = 40 000 at <code>schedule.base_fraction</code> = 0.5, so
+20 000 iterations from scratch at lr 1e-3 and 20 000 of fine-tune at 2e-4, with an audit every 10 000.
+Every 10 000 iterations the trainer audits what it just saved and prints
 <code>[eval N] people=… : P/M gates | …</code>, so the trajectory of the gates is in the log and in
 <code>audit_history.csv</code>.</p>
 
@@ -225,10 +232,29 @@ for a future flux-conditioned door and must stay 1.0 — at 0.8 the doors would 
 the windows admit and the walls would have to supply it, which is precisely the <code>V6</code> leak. A
 sealed or all-shut case derives a zero outlet with no special case, and the windows are scaled down when the
 derived door speed would leave <code>[v_min, v_max]</code>, so the sampled ventilation is door-limited.</li>
-<li><b>The envelope's face flux is held to zero over the room's own walls only.</b> The wall surface carries
-the obstacle faces too, and an obstacle's <code>+y</code> face shares a normal direction with the
-<code>y-min</code> wall: averaging them let wall penetration cancel against furniture. The term is now the
-area-weighted net flow across the six envelope faces, in <code>(m/s)²</code>.</li>
+<li><b>The envelope's face flux is held to zero over the room's own walls only, and measured against the
+air the openings admit.</b> The wall surface carries the obstacle faces too, and an obstacle's
+<code>+y</code> face shares a normal direction with the <code>y-min</code> wall: averaging them let wall
+penetration cancel against furniture. The term is now the net flow across the six envelope faces divided by
+the opening flow, which is the scale V6 itself uses. The old form divided by the 453 m² of shell and
+squared, so an 18.7 m³/s leak &mdash; 4.2× what the openings carry &mdash; entered the loss as 0.0017
+beside a window term of order 3, and could not bind: V6 drifted from −11.3 to −18.7 m³/s while everything
+else improved. Two guards: a sealed case admits no air, so the ratio is undefined there and the sealed term
+owns that state; and a barely open window admits ~0.01 m³/s, so the penalty is Huber (quadratic to 10,
+linear beyond) instead of a square that reached 1e6 on an early field.</li>
+<li><b>Every wall point in a batch answers to the same scenario.</b> Each point used to draw its own window
+speed, people count and time, which made the net flow an average over a mixture where a leak at 5 m/s
+cancels against one at 0.05 m/s. At 20 000 iterations that cancellation had the loss reporting 0.03 of the
+admitted flow while the audit, pinning one scenario, measured −7.3 m³/s against 4.47 admitted. One draw,
+expanded over the batch, is the only form in which the envelope numbers can mean what V1 and V6 mean.</li>
+<li><b>The wall terms are divided by their own gates' bars.</b> No-penetration is measured against
+0.05 × the interior speed of the batch, no-slip against 0.30 ×, so a term reads 1.0 exactly where the audit
+would fail it. Before this they were raw (m/s)² of order 0.05 and the loss averaged them over 8 000 points
+of which ~81 % are obstacle faces: at 11 000 iterations the two faces carrying the openings ran at 1.02 and
+0.86 × the interior speed while the loss read 0.05. The per-face no-penetration penalty joins it under the
+same weight, so those two faces cannot be averaged away, and the tangential weight &mdash; previously zero,
+on the argument that a half-metre cell cannot hold a one-centimetre boundary layer &mdash; now runs 0.1 in
+the base stage and 0.9 in the fine-tune, because the audit measures the worst face at 1.80 × interior.</li>
 <li><b>No door station and no occupancy column.</b> Doors stay at the sampled default; occupancy is inferred
 from the CO2 balance in the evaluation, with the same 0.010 g/s per person the model uses.</li>
 <li><b>Servable by the twin.</b> <code>digital_twin/model/pinn_model.py</code> reads

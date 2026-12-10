@@ -16,7 +16,13 @@ if str(REPO_ROOT) not in sys.path:
 
 from training.time_induced import TIME_COLUMN, TimeInducedMLP  # noqa: E402
 
-CALLER_FEATURES, OUT_FEATURES, HIDDEN, WIDTH = 40, 7, 6, 412
+CALLER_FEATURES, OUT_FEATURES = 40, 7
+# Read the shipped architecture rather than pinning one: this verifier printed 1,189,799 parameters
+# (backbone 870,151) long after the config had moved to 384, which is a verification that describes a
+# model nobody trains.
+_CONFIG = yaml.safe_load((REPO_ROOT / "config_openings_time_induced.yaml").read_text())
+HIDDEN = int(_CONFIG["arch"]["num_layers"])
+WIDTH = int(_CONFIG["arch"]["layer_size"])
 FAILURES = []
 
 

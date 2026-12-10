@@ -183,8 +183,11 @@ measured value at <i>t</i> = 0. There is no second column for the inlet.</p>
 </tbody>
 </table>
 
-<p>The trainable part has six hidden layers of 412 units with the tanh activation, and 870 563
-parameters at the settings in <code>config_openings_ventilation.yaml</code>. The layer width is
+<p>The trainable part has six hidden layers of 384 units with the tanh activation, and 757 639
+parameters at the settings in <code>config_openings_ventilation.yaml</code>. The width is 384 rather
+than wider because of a measured cliff on this machine: the same four-iteration run takes 5 s per
+iteration at 384, 8&ndash;32 s at 412 and 420, and 210 s at 512, which is a working-set effect and not
+an alignment one (416, which is 16-aligned, and 420, which is not 8-aligned, are indistinguishable). The layer width is
 <code>arch.layer_size</code>. Each input column is scaled to roughly &minus;1 to 1 with one scale and
 one offset, and the serving side applies the same pair. The humidity ratio is predicted as
 <code>W / 0.01</code> and multiplied back, because 7e-3 kg/kg is three orders below the natural range
@@ -646,48 +649,68 @@ exchange terms and the sources inside them.</li>
 <tbody>
 <tr><td>physics</td><td>Continuity, the three momentum equations, CO2, energy and humidity</td>
 <td class="tight">1.0</td></tr>
-<tr><td>walls, normal</td><td>Velocity across the wall surface</td><td class="tight">1.0</td></tr>
-<tr><td>walls, tangential</td><td>Velocity along the wall surface. Reported, not optimised</td>
-<td class="tight">0.0</td></tr>
+<tr><td>walls, normal</td><td>Velocity across the wall surface, measured pointwise and also per face,
+both as a multiple of the audit's 0.05 &times; interior-speed bar</td><td class="tight">1.0</td></tr>
+<tr><td>walls, tangential</td><td>Velocity along the wall surface, as a multiple of the audit's
+0.30 &times; interior-speed bar</td><td class="tight">0.1, then 0.9</td></tr>
 <tr><td>windows</td><td>Inlet speed, inlet CO2, inlet temperature and the shut-window condition</td>
 <td class="tight">3.0</td></tr>
 <tr><td>doors</td><td>Outlet speed and zero relative pressure</td><td class="tight">1.0</td></tr>
 <tr><td>initial condition</td><td>The nine probes at <i>t</i> = 0</td><td class="tight">1.0</td></tr>
 <tr><td>bulk</td><td>The room average against the average of the nine probes at <i>t</i> = 0</td>
 <td class="tight">1.0</td></tr>
-<tr><td>face flux</td><td>Each wall face's mean normal speed</td><td class="tight">1.0</td></tr>
+<tr><td>face flux</td><td>Net flow through the six envelope faces, as a fraction of the air the
+openings admit; Huber-capped, and stood down when the drawn case is sealed</td>
+<td class="tight">1.0</td></tr>
 <tr><td>sealed</td><td>Zero diffusive CO2 flux at a shut window</td><td class="tight">1.0</td></tr>
 </tbody>
 </table>
 
-<p>The window term carries weight 3 because the wall term competes with it. The tangential wall term is
-reported and not optimised, because a cell of half a metre cannot hold a boundary layer of one
-centimetre.</p>
+<p>The window term carries weight 3 because the wall terms compete with it. Every wall residual is
+divided by the bar its own audit gate uses &mdash; 0.05 &times; the interior speed for no-penetration,
+0.30 &times; for no-slip &mdash; so a term reads 1.0 exactly where the gate would fail. Unnormalised, the
+wall term was a raw (m/s)&sup2; of order 0.05 in an argument whose window term was of order 10, and
+no-penetration was never really in the argument: the field ran at 1.02 &times; the interior speed across
+the two faces that carry the openings while the loss reported 0.05.</p>
 
-<p>The face flux term is a second, coarser statement of the wall condition. The pointwise term asks each
-point for zero normal speed. The face term asks each of the six faces for a zero mean, which is the part
-that makes air appear: when the mean is not zero the room creates or destroys air, and the transport then
-reports it as a scalar that no source produced. The face batch carries 8 000 points, and the batch is
-redrawn every iteration. Both the pointwise and the face term have weight 1.0, so neither hides the
-other.</p>
+<p>The tangential weight used to be zero, on the argument that a half-metre cell cannot hold a
+one-centimetre boundary layer. The audit measures the worst face at 1.80 &times; the interior speed,
+which is not a truncation, so it now starts at 0.1 and the fine-tune raises it to 0.9 through
+<code>schedule.loss_weights</code>. It starts low because the window condition still loses its own
+argument (V3 asks 0.195 m/s and gets 0.246) and the two compete for the same margin.</p>
+
+<p>The face term is the coarse statement of the same condition, and it is measured per face, because the
+mean over all wall points is roughly 81 % obstacle faces and the two envelope faces that carry the
+openings were being averaged away. It is a net flow divided by the air the openings admit &mdash; the
+same ratio the audit's V6 gate uses &mdash; so a leak the size of the admitted flow reads 1.0 and the
+18.7 m&sup3;/s leak measured at 11 000 iterations reads 17.5, where the old form (net flow over the
+453 m&sup2; of shell) read 0.0017. Two guards: a sealed case admits no air, so the ratio is undefined and
+that state is owned by the sealed term instead; and a barely open window admits about 0.01 m&sup3;/s, so
+the penalty is Huber &mdash; quadratic to 10, linear beyond &mdash; rather than a square that reaches
+1e6 on an early field.</p>
 
 <table>
 <caption>Table 15. The two stages of a run.</caption>
 <thead><tr><th>Stage</th><th>Iterations</th><th>Learning rate</th><th>Starts from</th></tr></thead>
 <tbody>
-<tr><td>base</td><td>30 000</td><td class="tight">1.0e-3</td><td>Nothing, from the first iteration</td></tr>
-<tr><td>fine-tune</td><td>30 000</td><td class="tight">2.0e-4</td><td>The base checkpoint</td></tr>
+<tr><td>base</td><td>20 000</td><td class="tight">1.0e-3</td><td>Nothing, from the first iteration</td></tr>
+<tr><td>fine-tune</td><td>20 000</td><td class="tight">2.0e-4</td><td>The base checkpoint</td></tr>
 </tbody>
 </table>
 
-<p><code>max_iters</code> is 60 000, split at <code>schedule.base_fraction</code> = 0.5. Both stages
+<p><code>max_iters</code> is 40 000, split at <code>schedule.base_fraction</code> = 0.5. Both stages
 write into one run directory. A run that names <code>schedule.from_checkpoint</code> skips the base
 stage and spends its budget on that file. The trainer re-asserts the configured learning rate after it
 loads the optimiser state, so the fine-tune runs at 2.0e-4 and not at the rate the file recorded.</p>
 
-<p>Each iteration draws 8000 interior points, 2000 wall points, 200 points on each of the six windows,
-200 on each door and 2000 initial-condition points. The wall batch is reused for 500 iterations, and
-every face keeps a share of at least <code>walls_face_min_share</code> = 0.08.</p>
+<p>Each iteration draws 8 000 interior points, 8 000 wall points, 200 points on each of the six
+windows, 200 on each door and 2 000 initial-condition points. The wall batch is redrawn every iteration
+(<code>walls_refresh_every</code> = 1), and every face keeps a share of at least
+<code>walls_face_min_share</code> = 0.08. The whole wall batch shares one scenario &mdash; one time, one
+people count, one sealed state, one set of window and door speeds and one set of probe readings &mdash;
+because its terms are aggregates, and an aggregate over points that answer to different scenarios
+cancels: at 20 000 iterations the mixed batch had the loss reporting 0.03 of the admitted flow while the
+audit, pinning one scenario, measured &minus;7.3 m&sup3;/s against 4.47 admitted.</p>
 
 <h2 id="functions">7. Function reference</h2>
 
