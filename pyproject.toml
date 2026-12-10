@@ -7,5 +7,10 @@ requires-python = ">=3.11"
 dependencies = [
     "matplotlib>=3.11.1",
     "nvidia-physicsnemo[sym]>=2.2.1",
+    "pytest>=9.2.0",
     "pyvista>=0.48.4",
 ]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
