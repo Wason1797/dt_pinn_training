@@ -242,6 +242,17 @@ sampling:
   # shut. The fine-tune stage replaces this value with the inverse frequency of the base histogram.
   sealed_probability: 0.1
   sealed_histogram_file: sealed_histogram.csv
+  # The curriculum: instead of drawing every case uniformly, walk a stepped ladder - sealed at the probe
+  # minimum, then CO2 climbing with the occupancy, then temperature, then humidity, then the openings,
+  # then the measured distribution for the last third. Off by default: a run with it on is not comparable
+  # to any run before it. The ladder itself lives in training/curriculum.py.
+  curriculum:
+    enabled: false
+    # How often to log which case the run is on.
+    log_every: 500
+    # One histogram per curriculum stage, so a fine-tune weights each case by how often its own stage saw
+    # that state. False reproduces the single base-stage table.
+    reweight_by_stage: true
 
 resume: null
 checkpoint: null
