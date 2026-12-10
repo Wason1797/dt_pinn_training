@@ -474,14 +474,27 @@ def wall_report(
 
 
 def _inside_any_opening(
-    pts: np.ndarray, metadata: Dict, margin: float = 0.05
+    pts: np.ndarray,
+    metadata: Dict,
+    margin: float = 0.05,
+    reveal_margin_m: float = 0.30,
 ) -> np.ndarray:
+    """Points of a bounding plane that belong to an opening rather than to the wall.
+
+    The lateral margin is small: a point 5 cm beside a frame is wall. The margin along the
+    opening's normal is a reveal, because the opening bodies sit inside the room's bounding box
+    (``Windows.stl`` spans y 8.836-9.0071 against a bound of 9.1552), so the wall plane crosses the
+    opening's mouth. A point there is the opening, not a wall that leaks its inflow.
+    """
     inside = np.zeros(len(pts), dtype=bool)
     for bounds in list(metadata.get("window_bounds") or []) + list(
         metadata.get("door_bounds") or []
     ):
+        axis = _opening_axis(bounds)
         low = np.array([bounds[0], bounds[2], bounds[4]], dtype=np.float32) - margin
         high = np.array([bounds[1], bounds[3], bounds[5]], dtype=np.float32) + margin
+        low[axis] -= reveal_margin_m
+        high[axis] += reveal_margin_m
         inside |= np.all((pts >= low) & (pts <= high), axis=1)
     return inside
 
