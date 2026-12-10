@@ -82,7 +82,8 @@ td.tight code{white-space:nowrap}
 <a href="#scalars">4. Stage 2: passive scalars</a>
 <a href="#checkpoint">5. The checkpoint</a>
 <a href="#serving">6. Serving</a>
-<a href="#limits">7. What this does not claim</a>
+<a href="#running">7. Running it</a>
+<a href="#limits">8. What this does not claim</a>
 </nav>
 <main>
 
@@ -214,7 +215,43 @@ checkpoint's <code>model_family</code>. A stage-1 file (five channels) is never 
 audit reads channels 4, 5 and 6 as CO2, temperature and humidity, so it would misread it. Stage 1's flow is
 judged on stage 2's checkpoint, which carries the same frozen network.</p>
 
-<h2 id="limits">7. What this does not claim</h2>
+<h2 id="running">7. Running it</h2>
+
+<p>One command, both stages, one bundle. The driver
+(<code>training/13_train_decoupled.py</code>) runs stage 1, hands its <code>model_final.pth</code> to
+stage 2 and prints the path of the file it produced:</p>
+
+<pre><code>caffeinate -i env PYTHONPATH= uv run python training/13_train_decoupled.py</code></pre>
+
+<p>It lands in <code>outputs/&lt;date&gt;/f13_flow/</code> and <code>outputs/&lt;date&gt;/f13_scalars/</code>.
+The two stages stay two files because they differentiate two different graphs; what the driver adds is
+only the hand-off, so a single command cannot leave the path stale. Useful arguments:</p>
+
+<table>
+<caption>Arguments of the family-13 driver</caption>
+<tbody>
+<tr><th>Argument</th><th>Effect</th></tr>
+<tr><td><code>run_date=2026-12-11</code></td><td>Pin the session's directory. Both stages read the same
+value, so a run that crosses midnight still finds stage 1's file.</td></tr>
+<tr><td><code>subdir=f13_adv</code></td><td>Rename both directories: <code>f13_adv_flow</code> and
+<code>f13_adv_scalars</code>. Use it to keep an <code>advected</code> run and an
+<code>exchange</code> run apart.</td></tr>
+<tr><td><code>--dry-run</code></td><td>Print the two trainer commands and stop. Check the paths before
+committing a night to it.</td></tr>
+<tr><td><code>--stage1-only</code> / <code>--stage2-only</code></td><td>Run one half. Use
+<code>--from PATH</code> to point stage 2 at an existing flow checkpoint.</td></tr>
+<tr><td><code>max_iters=2000</code></td><td>Any override is passed to <b>both</b> trainers, so it must be
+a key both configs declare (<code>max_iters</code>, <code>points.*</code>,
+<code>loss_weights.*</code>, <code>arch.*</code>).</td></tr>
+</tbody>
+</table>
+
+<p>Grade the result with the measurement comparison; the equation audit cannot read a five-channel flow
+file, and its family-13 adapter is still outstanding:</p>
+
+<pre><code>PYTHONPATH= uv run python scripts/compare_to_measurements.py outputs/&lt;date&gt;/f13_scalars/model_final.pth</code></pre>
+
+<h2 id="limits">8. What this does not claim</h2>
 
 <ul>
 <li>No occupancy channel. The people are a scenario input (<code>n_people</code>), never a prediction.</li>
