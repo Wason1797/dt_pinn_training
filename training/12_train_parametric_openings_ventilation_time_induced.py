@@ -115,11 +115,21 @@ from training.openings_physics import (
     door_boundary_residuals,
     feature_scaling,
     opening_target,
+    output_scaling,
+    relative_humidity_to_ratio,
     relative_humidity_to_ratio_torch,
     resolve_probe_positions,
+    wall_scalar_flux_residuals,
     wall_velocity_residuals,
     window_boundary_residuals,
 )
+
+
+def _weight(weights: Any, key: str, default: float) -> float:
+    # `0.0` is a legitimate "this term is off", so the default applies only to None: `get(key) or
+    # default` would quietly restore the default over an explicit 0.0 in the YAML.
+    value = weights.get(key)
+    return default if value is None else float(value)
 
 
 def format_duration(seconds: float) -> str:
@@ -336,6 +346,14 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     w_doors = float(cfg.loss_weights.doors)
     w_ic = float(cfg.loss_weights.ic)
     w_sealed = float(cfg.loss_weights.sealed)
+    # Zero normal scalar flux on every wall (CO2, temperature and humidity, summed).
+    w_walls_scalar = _weight(cfg.loss_weights, "walls_scalar_flux", 0.5)
+    # One weight per equation, 1.0 each: the objective is the old sum until a config reweights a term.
+    w_continuity = _weight(cfg.loss_weights, "eq_continuity", 1.0)
+    w_momentum = _weight(cfg.loss_weights, "eq_momentum", 1.0)
+    w_co2 = _weight(cfg.loss_weights, "eq_co2", 1.0)
+    w_energy = _weight(cfg.loss_weights, "eq_energy", 1.0)
+    w_humidity = _weight(cfg.loss_weights, "eq_humidity", 1.0)
     # A new physical/data term, not a re-weighting: the interior mean against the probe mean.
     # `get` with an explicit None test, because 0.0 is a legitimate "this term is off".
     bulk_weight = cfg.loss_weights.get("bulk")
@@ -407,6 +425,16 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
     t_ambient = float(cfg.physics.t_ambient)
     t_alpha = float(cfg.physics.t_alpha)
     t_ref_scale = float(cfg.physics.t_ref_scale)
+    # How the three scalars are ventilated; exactly one of the two, never both.
+    #   `advected` (default): no volumetric term. The window imposes its inlet value and the resolved
+    #     flow carries the air out through the doors.
+    #   `exchange`: the room-scale (Q/V)(phi_in - phi) is the only ventilation and the window imposes
+    #     its velocity only. The fallback for a run whose decay gate says the field cannot flush.
+    scalar_closure = str(cfg.physics.get("scalar_closure") or "advected").lower()
+    if scalar_closure not in ("exchange", "advected"):
+        raise ValueError(
+            f"physics.scalar_closure must be 'exchange' or 'advected', got {scalar_closure!r}"
+        )
 
     # ------------------------------------------------------------- people and their sources
     max_people = int(cfg.physics.people.max)
@@ -1020,10 +1048,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         selector = torch.cat(window_of_point).view(-1, 1)
         velocity = window_v.gather(1, selector)
         probes = sample_probe_values(pts.shape[0])
-        # The window's own probe column supplies the inlet condition: one measurement, one column.
-        window_inlet = probes[0][:, 1 : 1 + num_windows]
-        inlet_co2 = window_inlet.gather(1, selector)
+        # Each window's own probe supplies its inlet condition: one measurement, one column.
         window_temperature = probes[1][:, 1 : 1 + num_windows].gather(1, selector)
+        window_humidity = probes[2][:, 1 : 1 + num_windows].gather(1, selector)
 
         features = assemble_features(
             pts,
@@ -1037,7 +1064,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         # so no frame of a served timeline but t = 0 is short of the speed it was given. A closed
         # window stays exactly 0, because the floor caps the start value.
         target = opening_target(velocity, t, tau_ramp, inlet_floor)
-        return features, pts, target, velocity, inlet_co2, window_temperature
+        return features, pts, target, velocity, window_temperature, window_humidity
 
     def sample_doors(n_points_per_door: int):
         """Points on every door, each with that door's own outlet flux (velocity only)."""
@@ -1195,18 +1222,28 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         )
         return features, co2_target, temperature_target, ratio_target
 
-    # The humidity ratio is ~7e-3 kg/kg, three orders below what an untrained tanh MLP emits, so a
-    # raw channel 6 starts ~250 sigma away from its target and its IC term alone reaches 1e4, which
-    # swamps everything else. Train that channel as W / humidity_scale and multiply it back here:
-    # inputs were scaled for the same reason, and the pair is written into the checkpoint.
-    humidity_scale = float(cfg.physics.humidity_output_scale)
+    # One linear head emits 0.0 for a room at 1 204 ppm and 21.2 degC at once, so every channel is
+    # trained as (physical - offset) / scale and multiplied back here. The pair is written into the
+    # checkpoint and the serving side applies the identical transform; it replaces the single
+    # humidity_scale, which fixed one channel of seven.
+    out_scale_list, out_offset_list = output_scaling(
+        build_output_layout(),
+        probe_co2_ppm=(probe_co2_min, probe_co2_max),
+        probe_temperature_c=(probe_temperature_min, probe_temperature_max),
+        # W rises with both RH and T, so the measured envelope's corners are (min RH, min T) and
+        # (max RH, max T).
+        probe_humidity_ratio=(
+            float(relative_humidity_to_ratio(probe_humidity_min, probe_temperature_min, pressure_pa)),
+            float(relative_humidity_to_ratio(probe_humidity_max, probe_temperature_max, pressure_pa)),
+        ),
+        velocity_scale=float(cfg.physics.output_velocity_scale),
+        pressure_scale=float(cfg.physics.pressure_scale),
+    )
+    output_scale = torch.tensor(out_scale_list, device=device, dtype=torch.float32)
+    output_offset = torch.tensor(out_offset_list, device=device, dtype=torch.float32)
 
     def forward(features: torch.Tensor) -> torch.Tensor:
-        out = model(features)
-        scaled = torch.cat(
-            [out[:, :6], out[:, 6:7] * humidity_scale], dim=1
-        )
-        return scaled
+        return model(features) * output_scale + output_offset
 
     in_features = len(layout)
     out_features = len(build_output_layout())  # u, v, w, p, co2_ppm, temperature_c, humidity_pct
@@ -1261,7 +1298,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         """Checkpoint metadata. Plain Python types only - never pickle a DictConfig, or every
         future loader of this .pth would depend on omegaconf."""
         return {
-            "model_family": "openings_ventilation",
+            "model_family": "openings_ventilation_time_induced",
             "input_layout": list(layout),
             "output_layout": build_output_layout(),
             "co2_unit": "ppm",
@@ -1301,7 +1338,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
             "humidity_diffusivity": humidity_diffusivity,
             "pressure_pa": pressure_pa,
             "humidity_ref_kg_per_kg": humidity_ref,
-            "humidity_output_scale": humidity_scale,
+            "output_scale": out_scale_list,
+            "output_offset": out_offset_list,
             "condensation_kg_s": condensation_kg_s,
             "room_volume_m3": room_volume_m3,
             # The network's inputs are scaled by these, one pair per layout column: the serving side
@@ -1331,7 +1369,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "probe_humidity": [probe_humidity_min, probe_humidity_max],
                 "n_people": [min_people, max_people],
             },
-            "scalar_form": "conservative",
+            "scalar_form": "advective",
+            "scalar_closure": scalar_closure,
+            "output_velocity_scale": float(cfg.physics.output_velocity_scale),
+            "pressure_scale": float(cfg.physics.pressure_scale),
             "scalar_exchange": True,
             "time_induced": {
                 "code_dim": int(cfg.arch.get("code_dim", 64)),
@@ -1347,6 +1388,9 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 "phy": w_phy, "walls": w_walls, "windows": w_windows, "doors": w_doors,
                 "ic": w_ic, "sealed": w_sealed, "bulk": w_bulk, "face_flux": w_face_flux,
                 "walls_normal": w_walls_normal, "walls_tangential": w_walls_tangential,
+                "walls_scalar_flux": w_walls_scalar,
+                "eq_continuity": w_continuity, "eq_momentum": w_momentum, "eq_co2": w_co2,
+                "eq_energy": w_energy, "eq_humidity": w_humidity,
             },
             "point_counts": {
                 "interior": pts_int, "walls": pts_walls, "windows_per_window": pts_win,
@@ -1405,7 +1449,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
         with open(csv_path, "w") as fh:
             fh.write(
                 "iter,weighted_total,raw_sum,raw_phy,raw_ic,raw_walls,raw_windows,raw_doors,"
-                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk,raw_face_flux\n"
+                "raw_sealed,lr,raw_walls_normal,raw_walls_tangential,raw_bulk,raw_face_flux,"
+                "raw_walls_scalar,raw_continuity,raw_momentum,raw_co2,raw_energy,raw_humidity\n"
             )
 
     log.info(
@@ -1473,8 +1518,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 window_pts,
                 window_target,
                 window_velocity,
-                window_co2,
                 window_temperature,
+                window_humidity,
             ) = sample_windows(pts_win)
             door_features, door_target = sample_doors(pts_doors_per_door)
             inp_ic, ic_co2, ic_temperature, ic_humidity = sample_initial_condition_30d(pts_ic)
@@ -1609,25 +1654,58 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 loss_walls_normal = loss_walls_normal + torch.stack(face_violations).mean()
                 loss_walls = loss_walls_normal + loss_walls_tangential
 
+            # 2c. A wall is impermeable, and no wall U-value is measured, so it is adiabatic too:
+            #     zero normal flux for every scalar. Without this nothing in the objective objects to
+            #     a scalar diffusing through a solid face, whatever the transport form.
+            wall_scalar = wall_scalar_flux_residuals(
+                out_walls,
+                wall_coords,
+                wall_normals,
+                c_ref=c_ref,
+                t_ref=t_ref_scale,
+                humidity_ref=humidity_ref,
+            )
+            loss_walls_scalar = sum(wall_scalar.values())
+
             # 3. Windows: measured inflow, measured inlet air, both gated by the velocity itself
+            # One closure for the three scalars, so the room is ventilated exactly once. `advected`
+            # lets the resolved flow carry the air, so the window imposes its inlet value and no
+            # volumetric term exists; `exchange` asks the window for its velocity only and closes the
+            # room through (Q/V)(phi_in - phi). Never both: that ventilates at twice the air-change
+            # rate, which is what the audit's decay gate measures.
+            advected = scalar_closure == "advected"
             window_res = window_boundary_residuals(
                 out_windows,
                 window_pts,
                 window_velocity,
                 window_target,
-                window_co2,
+                # The air entering is the ambient concentration, not the window probe's own reading:
+                # that sensor stands 70 cm inside the glass and reports the room.
+                inlet_co2=(torch.full_like(window_velocity, ambient_co2) if advected else None),
                 gate_velocity=gate_velocity,
                 c_ref=c_ref,
-                inlet_temperature=window_temperature,
+                inlet_temperature=(window_temperature if advected else None),
                 t_ref=t_ref_scale,
+                inlet_humidity=(
+                    probe_humidity_ratio(window_temperature, window_humidity)
+                    if advected
+                    else None
+                ),
+                humidity_ref=humidity_ref,
             )
             loss_windows = (
                 window_res["tangential"]
                 + window_res["normal"]
                 + window_res["inlet_co2"]
                 + window_res["inlet_temperature"]
+                + window_res["inlet_humidity"]
             )
-            loss_sealed = window_res["sealed_co2"]
+            # Every scalar, in both closures: a shut window is a wall.
+            loss_sealed = (
+                window_res["sealed_co2"]
+                + window_res["sealed_temperature"]
+                + window_res["sealed_humidity"]
+            )
 
             # 4. Doors: always outlets, velocity only (no imposed concentration at an outlet)
             door_res = door_boundary_residuals(out_doors, door_target)
@@ -1663,12 +1741,13 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 c_ref=c_ref,
                 co2_source_ppm_s=co2_source,
                 temperature_source_k_s=temperature_source,
-                energy_exchange=inlet_temperature,
+                # In `exchange` mode the room loses each scalar at (Q/V)(phi_in - phi); in `advected`
+                # mode no volumetric term exists and the window boundary carries the inlet instead.
+                energy_exchange=None if advected else inlet_temperature,
                 # The flow-weighted window reading is kept in the tuple for logging and for the
                 # backport, but it is NOT the inlet: see ambient_co2 above.
                 co2_exchange=ambient_co2,
-                scalar_exchange=True,
-                scalar_form="conservative",
+                scalar_exchange=not advected,
             )
             # Causal weighting (see time_dependent_strategies.md): a residual later in the horizon is
             # only paid for once the earlier part of it has been reduced. On by default for this family,
@@ -1700,14 +1779,24 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 point_weight = torch.ones(
                     res_dict["continuity"].shape[0], device=device, dtype=res_dict["continuity"].dtype
                 )
-            loss_phy = (
-                torch.mean(point_weight * res_dict["continuity"] ** 2)
-                + torch.mean(point_weight * res_dict["momentum_x"] ** 2)
+            # One residual per equation, so the log says which equation is failing instead of one
+            # number every term can hide behind. The causal weight is per point, so it multiplies
+            # inside each mean exactly as it did in the single sum.
+            loss_continuity = torch.mean(point_weight * res_dict["continuity"] ** 2)
+            loss_momentum = (
+                torch.mean(point_weight * res_dict["momentum_x"] ** 2)
                 + torch.mean(point_weight * res_dict["momentum_y"] ** 2)
                 + torch.mean(point_weight * res_dict["momentum_z"] ** 2)
-                + torch.mean(point_weight * res_dict["transport"] ** 2)
-                + torch.mean(point_weight * res_dict["energy"] ** 2)
-                + torch.mean(point_weight * res_dict["humidity"] ** 2)
+            )
+            loss_co2 = torch.mean(point_weight * res_dict["transport"] ** 2)
+            loss_energy = torch.mean(point_weight * res_dict["energy"] ** 2)
+            loss_humidity = torch.mean(point_weight * res_dict["humidity"] ** 2)
+            loss_phy = (
+                w_continuity * loss_continuity
+                + w_momentum * loss_momentum
+                + w_co2 * loss_co2
+                + w_energy * loss_energy
+                + w_humidity * loss_humidity
             )
 
             # Weighted objective: the only thing that is optimized. The per-term formulas above
@@ -1720,6 +1809,7 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                 + w_doors * loss_doors
                 + w_ic * loss_ic
                 + w_bulk * loss_bulk
+                + w_walls_scalar * loss_walls_scalar
                 + w_face_flux * loss_face_flux
                 + w_sealed * loss_sealed
             )
@@ -1748,6 +1838,12 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     r_bulk = loss_bulk.item()
                     r_face_flux = loss_face_flux.item()
                     r_sealed = loss_sealed.item()
+                    r_walls_scalar = loss_walls_scalar.item()
+                    r_continuity = loss_continuity.item()
+                    r_momentum = loss_momentum.item()
+                    r_co2 = loss_co2.item()
+                    r_energy = loss_energy.item()
+                    r_humidity = loss_humidity.item()
                 raw_sum = r_phy + r_walls + r_win + r_doors + r_ic + r_bulk + r_face_flux + r_sealed
                 w_total = total_loss.item()
                 current_lr = optimizer.param_groups[0]["lr"]
@@ -1758,7 +1854,8 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                             f"{i},{w_total:.8f},{raw_sum:.8f},{r_phy:.8f},{r_ic:.8f},"
                             f"{r_walls:.8f},{r_win:.8f},{r_doors:.8f},{r_sealed:.8f},{current_lr:.8e},"
                             f"{r_walls_normal:.8f},{r_walls_tangential:.8f},{r_bulk:.8f},"
-                            f"{r_face_flux:.8f}\n"
+                            f"{r_face_flux:.8f},{r_walls_scalar:.8f},{r_continuity:.8f},"
+                            f"{r_momentum:.8f},{r_co2:.8f},{r_energy:.8f},{r_humidity:.8f}\n"
                         )
 
             if do_short:
@@ -1776,7 +1873,10 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"raw Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, t={r_walls_tangential:.5f}), "
                     f"Win={r_win:.5f}, Doors={r_doors:.5f}, Bulk={r_bulk:.5f}, "
-                    f"FaceFlux={r_face_flux:.5f}, Sealed={r_sealed:.5f} | "
+                    f"FaceFlux={r_face_flux:.5f}, Sealed={r_sealed:.5f}, "
+                    f"ScalarFlux={r_walls_scalar:.5f} | "
+                    f"Eq(c/m/co2/T/W)={r_continuity:.4f}/{r_momentum:.4f}/{r_co2:.4f}/"
+                    f"{r_energy:.4f}/{r_humidity:.4f} | "
                     f"Speed: {sec_per_it:.2f} s/it ({speed:4.2f} it/s) | "
                     f"Elapsed: {format_duration(elapsed)} | "
                     f"ETA: {format_duration(eta_seconds)}"
@@ -1798,7 +1898,11 @@ def train_stage(cfg: DictConfig, stage: TrainStage) -> None:
                     f"    Phy={r_phy:.5f}, IC={r_ic:.5f}, "
                     f"Walls={r_walls:.5f} (n={r_walls_normal:.5f}, "
                     f"t={r_walls_tangential:.5f}), "
-                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}\n"
+                    f"Win={r_win:.5f}, Doors={r_doors:.5f}, Sealed={r_sealed:.5f}, "
+                    f"ScalarFlux={r_walls_scalar:.5f}\n"
+                    f"  Per equation (unweighted): continuity={r_continuity:.5f}, "
+                    f"momentum={r_momentum:.5f}, co2={r_co2:.5f}, energy={r_energy:.5f}, "
+                    f"humidity={r_humidity:.5f}\n"
                     f"  Weighted contributions (weight x raw):\n"
                     f"    Phy={w_phy*r_phy_causal:.5f} (w={w_phy:g}), IC={w_ic*r_ic:.5f} (w={w_ic:g}), "
                     f"Walls(n)={w_walls_normal*r_walls_normal:.5f} (w={w_walls_normal:g}), "
