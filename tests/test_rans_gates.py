@@ -370,8 +370,10 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     box = pv.Box(bounds=(-3.0, 3.0, -2.0, 2.0, -1.0, 2.0)).triangulate()
     grid = build_distance_grid(box, dims=(64, 48, 36), pad=0.0, smooth_voxels=0.0)
     mask = FluidMask(grid, delta_wall=0.12).to(DTYPE)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    # seed BEFORE constructing the net: only its Fourier frequencies come from a local generator, so
+    # the linear layers otherwise differ on every run and the test fails about one run in six
     torch.manual_seed(0)
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     scales = dataclasses.replace(reference_scales(load_geometry(GEOMETRY_DIR), 5.0, 1.51e-5,
                                                  (0.0, 15.0, 75.0, 300.0)),
                                  centre=np.zeros(3), l_ref=1.0)
@@ -391,7 +393,11 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     field = evaluate(net, mask, features.clone(), scales, transient=False)
     gradient = torch.autograd.grad(field.uvw[:, 0].sum(), field.coords)[0][0, :3].detach().numpy()
 
+    # two different steps: a first difference is best at h ~ eps^(1/3) = 6e-6, a second difference at
+    # h ~ eps^(1/4) = 1e-4. Using 1e-6 for both puts the second one's roundoff at eps/h^2 = 2e-4,
+    # the same size as the tolerance, which made this gate fail about one run in six.
     step = 1e-6
+    step_second = 1e-4
     numeric = np.zeros(3)
     for axis in range(3):
         plus, minus = point.copy(), point.copy()
@@ -404,8 +410,9 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     # the Laplacian of that component is the sum of the three second differences
     laplacian = float(field.laplacian[0, 0].detach())
     centre = sum_at(point)
-    second = sum((sum_at(point + step * np.eye(3)[axis]) - 2 * centre
-                  + sum_at(point - step * np.eye(3)[axis])) / step ** 2 for axis in range(3))
+    second = sum((sum_at(point + step_second * np.eye(3)[axis]) - 2 * centre
+                  + sum_at(point - step_second * np.eye(3)[axis])) / step_second ** 2
+                 for axis in range(3))
     assert abs(laplacian - second) / max(abs(laplacian), 1e-6) < 1e-5, (laplacian, second)
 
 
