@@ -2687,8 +2687,13 @@ def _renderer():
     return module
 
 
-def show_image(path: Path, width: int = 110, enabled: bool = True) -> bool:
+def show_image(path: Path, width: int | None = None, panels: int = 1,
+               enabled: bool = True) -> bool:
     """Draw a PNG in the terminal as ANSI half-blocks. Returns whether anything was drawn.
+
+    ``width=None`` means "as wide as this terminal allows": a picture wider than the terminal does not
+    shrink, the terminal wraps every row and the image shears into a diagonal. ``panels`` splits a wide
+    multi-panel figure so that each panel gets the full width instead of a third of it.
 
     Never raises, and does nothing when stdout is not a terminal: a run started under ``nohup ... >
     training_console.log`` must not fill its log with escape codes, and a missing renderer must never
@@ -2701,11 +2706,14 @@ def show_image(path: Path, width: int = 110, enabled: bool = True) -> bool:
         log.debug("not a terminal; %s stays on disk", path)
         return False
     try:
-        render = _renderer().render
-        print(render(path, width))
+        pieces = _renderer().render_panels(path, width, panels)
     except (ImportError, OSError, ValueError, KeyError, IndexError) as error:
         log.warning("could not draw %s in the terminal: %s", path, error)
         return False
+    for index, piece in enumerate(pieces):
+        if panels > 1:
+            print("panel %d/%d" % (index + 1, panels))
+        print(piece)
     return True
 
 
@@ -2784,7 +2792,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[5/7] setup figure ....", end=" ", flush=True)
     paths = write_startup_artifacts(cfg, geometry, scales, grids, sampled.points, run_dir)
     print(paths["conditions"])
-    show_image(paths["conditions"], enabled=cfg.terminal_images)
+    show_image(paths["conditions"], panels=3, enabled=cfg.terminal_images)
 
     if cfg.dry_run:
         print("[dry run] geometry, mask and figures only; no training")
@@ -2942,7 +2950,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plot_training_setup(geometry, scales, sampled.points, grids.mask, progress_path,
                                     coords=slice_points, uvw=predicted, step=iteration,
                                     note="total %.2e" % row["loss"])
-                show_image(progress_path, enabled=cfg.terminal_images)
+                show_image(progress_path, panels=3, enabled=cfg.terminal_images)
 
             if iteration % cfg.inference_every == 0:
                 # the physical time this stage stands at: a window-1 snapshot at 15 s, not 300 s

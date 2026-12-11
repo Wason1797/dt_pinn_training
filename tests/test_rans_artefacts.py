@@ -288,6 +288,7 @@ def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(tmp_path, 
     terminal = _Terminal()
     plot_training_setup(geometry, scales, np.zeros((1, 3)), grids.mask, terminal.picture)
     monkeypatch.setattr("sys.stdout", terminal)
+    monkeypatch.setenv("COLORTERM", "truecolor")      # the mode is read from the environment
     assert show_image(terminal.picture, width=40) is True
     assert "\x1b[38;2;" in terminal.written, "the picture is ANSI half-blocks"
     assert "\u2580" in terminal.written

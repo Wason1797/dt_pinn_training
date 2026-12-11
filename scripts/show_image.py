@@ -13,6 +13,8 @@ A 1980x660 figure at the default width is 120 columns x 20 rows: the whole pictu
 from __future__ import annotations
 
 import argparse
+import os
+import shutil
 from pathlib import Path
 from typing import Any
 
@@ -22,9 +24,31 @@ UPPER_HALF = "\u2580"
 RESET = "\x1b[0m"
 
 
-def render(path: Path | str, width: int = 120) -> str:
-    """A PNG as ANSI half-block text, ``width`` terminal columns wide."""
-    image = Image.open(Path(path)).convert("RGB")
+def colour_mode(requested: str | None = None) -> str:
+    """``truecolor`` or ``256``.
+
+    ``\x1b[38;2;r;g;bm`` is 24-bit and not every terminal implements it: Terminal.app does not, and
+    a terminal that ignores the extended form draws the numbers as nothing, so the picture comes out
+    in flat wrong blocks. ``COLORTERM`` is the conventional advertisement; without it, use the 256
+    colour cube, which every terminal since xterm-256color understands.
+    """
+    if requested in {"truecolor", "256"}:
+        return str(requested)
+    advertised = os.environ.get("COLORTERM", "").lower()
+    return "truecolor" if ("truecolor" in advertised or "24bit" in advertised) else "256"
+
+
+def _cube_index(rgb: tuple[int, int, int]) -> int:
+    """The nearest xterm-256 colour: the 6x6x6 cube at 16..231."""
+    red, green, blue = (min(5, max(0, int(round(channel / 255.0 * 5.0)))) for channel in rgb)
+    return 16 + 36 * red + 6 * green + blue
+
+
+def render(source: Path | str | Image.Image, width: int = 120,
+           mode: str | None = None) -> str:
+    """A PNG, or an already-open image, as ANSI half-block text ``width`` columns wide."""
+    image = (source.convert("RGB") if isinstance(source, Image.Image)
+             else Image.open(Path(source)).convert("RGB"))
     source_w, source_h = image.size
     columns = max(2, int(width))
     # two pixels per row, and an even row count, so no cell is left half-filled
@@ -33,26 +57,82 @@ def render(path: Path | str, width: int = 120) -> str:
     image = image.resize((columns, rows), resample)
     pixels: Any = image.load()
 
+    truecolor = colour_mode(mode) == "truecolor"
     lines: list[str] = []
     for row in range(0, rows, 2):
         cells: list[str] = []
         for column in range(columns):
             top = pixels[column, row]
             bottom = pixels[column, row + 1]
-            cells.append("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm%s"
-                         % (*top, *bottom, UPPER_HALF))
+            if truecolor:
+                cells.append("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm%s"
+                             % (*top, *bottom, UPPER_HALF))
+            else:
+                cells.append("\x1b[38;5;%dm\x1b[48;5;%dm%s"
+                             % (_cube_index(top), _cube_index(bottom), UPPER_HALF))
         lines.append("".join(cells) + RESET)
     return "\n".join(lines)
+
+
+def terminal_width(requested: int | None = None, margin: int = 2) -> int:
+    """The width to draw at: what fits, never more.
+
+    A picture wider than the terminal does not shrink -- the terminal wraps every row, which shears
+    the image into an unreadable diagonal. Measured: a 1980-pixel figure drawn at 110 columns into an
+    80-column terminal was exactly that.
+    """
+    columns = shutil.get_terminal_size(fallback=(110, 40)).columns
+    limit = max(20, columns - margin)
+    return limit if requested is None else max(20, min(int(requested), limit))
+
+
+def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
+                  overlap: float = 0.01, trim_top: float = 0.05,
+                  mode: str | None = None) -> list[str]:
+    """Render a wide multi-panel figure one panel at a time, each ``width`` columns wide.
+
+    ``panels=3`` on a 1x3 figure gives each panel the whole terminal width instead of a third of it,
+    which is the difference between a thumbnail and something whose axes can be read. The 1 % overlap
+    keeps the panel frame from being cut in half.
+    """
+    columns = terminal_width(width)
+    if panels <= 1:
+        return [render(path, columns, mode)]
+    image = Image.open(Path(path)).convert("RGB")
+    source_w, source_h = image.size
+    # The figure's suptitle spans the whole width, so cutting the figure into thirds chops it into
+    # three fragments ("step 0 -- RANS-NS PINN: 4800 i", "flow:"). Dropping the top 5 % removes it and
+    # keeps each panel's own title; the log line already states everything the suptitle said.
+    if 0.0 < trim_top < 0.3:
+        image = image.crop((0, int(round(source_h * trim_top)), source_w, source_h))
+        source_h = image.size[1]
+    step = source_w / panels
+    margin = max(1, int(round(step * overlap)))
+    pieces: list[str] = []
+    for index in range(panels):
+        left = max(0, int(round(index * step)) - margin)
+        right = min(source_w, int(round((index + 1) * step)) + margin)
+        pieces.append(render(image.crop((left, 0, right, source_h)), columns, mode))
+    return pieces
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="PNG to draw")
-    parser.add_argument("--width", type=int, default=120, help="terminal columns (default 120)")
+    parser.add_argument("--width", type=int, default=None,
+                        help="terminal columns (default: what the terminal fits)")
+    parser.add_argument("--panels", type=int, default=1,
+                        help="split a wide figure into N panels, each drawn at full width")
+    parser.add_argument("--mode", default=None, choices=("truecolor", "256"),
+                        help="colour mode (default: from COLORTERM, else 256)")
     arguments = parser.parse_args(argv)
     if not arguments.path.exists():
         parser.error(f"no such file: {arguments.path}")
-    print(render(arguments.path, arguments.width))
+    for index, piece in enumerate(render_panels(arguments.path, arguments.width,
+                                                arguments.panels, mode=arguments.mode)):
+        if arguments.panels > 1:
+            print("panel %d/%d" % (index + 1, arguments.panels))
+        print(piece)
     return 0
 
 
