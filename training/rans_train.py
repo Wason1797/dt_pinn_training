@@ -293,6 +293,23 @@ def cut_openings(room: pv.PolyData, openings: Sequence[Patch],
     return surface.extract_surface(algorithm="dataset_surface")
 
 
+def sealed_quad(patch: Patch) -> pv.PolyData:
+    """A one-face cap over an opening's aperture, on its plane. Used to seal a closed pane."""
+    low = patch.aperture_low
+    high = patch.aperture_high
+    corners = []
+    for first in (low, high):
+        for second in (0.0, 1.0):
+            corner = np.asarray(patch.centre, dtype=np.float64)
+            in_plane = [axis for axis in range(3) if axis != patch.axis]
+            corner[in_plane[0]] = first[in_plane[0]]
+            corner[in_plane[1]] = low[in_plane[1]] + second * (high[in_plane[1]] - low[in_plane[1]])
+            corners.append(corner)
+    # a quad over the four corners, in order around the rectangle
+    points = np.array([corners[0], corners[1], corners[3], corners[2]])
+    return pv.PolyData(points, faces=np.array([4, 0, 1, 2, 3]))
+
+
 def load_geometry(geometry_dir: Path) -> Geometry:
     """Read the four STLs, partition, cut the mask surface, validate. Logs the manifest."""
     geometry_dir = Path(geometry_dir)
@@ -308,6 +325,21 @@ def load_geometry(geometry_dir: Path) -> Geometry:
             f"{len(inlets)} / {len(door_patches)} / {len(closed)}")
 
     mask_surface = cut_openings(room, list(inlets) + list(door_patches))
+    # The two closed end panels are NOT openings: they are sealed panes. Cutting only the eight
+    # openings leaves the envelope's own window pocket exposed behind each closed pane, 0.1-0.16 m
+    # away, where the mask reads 0.68 and the network can blow air straight through a sealed wall --
+    # measured, uvw ~0.35 on window_0 with random weights. Their own bodies are appended to the mask
+    # surface as caps, which drops the mask there to exactly 0.000.
+    # A flat quad at the aperture plane, not the whole window body: inside the prism the distance to
+    # the nearest triangle is ~0.1 m (the back face), so the interpolated mask *at* the pane reads
+    # 0.4-0.6 and the sealed panel leaks. A plane gives |y - plane|, which is 0 exactly where the
+    # fluid meets it.
+    caps = pv.merge([sealed_quad(patch) for patch in closed])
+    if not isinstance(mask_surface, pv.PolyData):
+        mask_surface = mask_surface.extract_surface(algorithm="dataset_surface")
+    mask_surface = mask_surface.merge(caps, inplace=False)
+    if not isinstance(mask_surface, pv.PolyData):
+        mask_surface = mask_surface.extract_surface(algorithm="dataset_surface")
     geometry = Geometry(room=room, mask_surface=mask_surface, walls=walls,
                         closed_windows=closed, inlets=inlets, doors=door_patches,
                         bounds=tuple(float(value) for value in room.bounds))
@@ -1401,8 +1433,14 @@ def momentum_residual(uvw: torch.Tensor, p: torch.Tensor, coords: torch.Tensor,
     product_rule = -2.0 * (strain * nu_gradient.unsqueeze(1)).sum(dim=-1)
     divergence = jac.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
     if keep_divergence:
-        divergence_gradient = torch.autograd.grad(divergence.sum(), coords, create_graph=True,
-                                                  retain_graph=True)[0]
+        if divergence.requires_grad:
+            divergence_gradient = torch.autograd.grad(divergence.sum(), coords, create_graph=True,
+                                                      retain_graph=True)[0]
+        else:
+            # An identically-zero or analytically-constant field has a divergence with no graph --
+            # autograd returns a detached constant for a linear function, and asking again raises
+            # "does not require grad". Its gradient is zero, which is the answer, not an error.
+            divergence_gradient = torch.zeros_like(coords)
         viscous = -nu_eff * (lap + divergence_gradient)
     else:
         viscous = -nu_eff * lap

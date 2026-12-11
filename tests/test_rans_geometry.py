@@ -67,8 +67,10 @@ def test_cut_removes_every_opening_and_leaves_the_room():
     cut = geo.mask_surface
     area_before = float(np.asarray(geo.room.compute_cell_sizes(area=True)["Area"]).sum())
     area_after = float(np.asarray(cut.compute_cell_sizes(area=True)["Area"]).sum())
-    assert 900.0 < area_after < 935.0, area_after          # measured 922.66
-    assert abs((area_before - area_after) - 30.4) < 1.0    # measured 30.44 m2 removed
+    # measured 926.18: the eight openings take 30.44 m2 out, and the two closed end panels put
+    # 2 x 1.7587 = 3.52 m2 back as flat caps, because they are sealed panes
+    assert 924.0 < area_after < 929.0, area_after
+    assert abs((area_before - area_after) - 26.92) < 0.3, area_before - area_after
     assert cut.n_cells > geo.room.n_cells                  # clipping subdivides
 
     survivors = np.asarray(cut.cell_centers().points)
@@ -78,6 +80,26 @@ def test_cut_removes_every_opening_and_leaves_the_room():
         for axis in range(3):
             inside &= (survivors[:, axis] > box[2 * axis]) & (survivors[:, axis] < box[2 * axis + 1])
         assert not inside.any(), patch.name
+
+
+def test_the_closed_end_panels_are_sealed_and_the_inlets_are_not():
+    """A closed pane must be a wall in the mask; an inlet must be a hole. Measured 0.000 vs 0.09 m."""
+    from training.rans_train import FluidMask, to_features
+
+    geo = _geometry()
+    grids = build_grids(geo, dims=(96, 64, 32))
+    scales = reference_scales(geo, 5.0, 1.51e-5, WINDOW_EDGES)
+    mask = FluidMask(grids.mask, delta_wall=0.12)
+
+    def distance_at(patch):
+        features = to_features(patch.centre[None, :], np.zeros((1, 1)), np.full((1, 6), 0.5), scales)
+        metres = features[:, :3] * scales.l_ref + np.asarray(scales.centre)
+        return float(mask.wall_distance(metres))
+
+    for patch in geo.closed_windows:
+        assert distance_at(patch) < 1e-6, (patch.name, distance_at(patch))
+    for patch in geo.inlets:
+        assert distance_at(patch) > 0.05, (patch.name, distance_at(patch))
 
 
 def test_distance_grid_matches_the_analytic_distance():
