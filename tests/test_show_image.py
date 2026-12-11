@@ -63,14 +63,13 @@ def test_the_256_colour_fallback_emits_cube_indices(tmp_path):
     assert "\x1b[38;2;" not in text
 
 
-def test_the_colour_mode_is_taken_from_the_environment(monkeypatch):
+def test_truecolor_is_the_default_and_256_is_opt_in(monkeypatch):
+    """Measured with scripts/tty_probe.py: a terminal can support 24-bit without advertising it."""
     monkeypatch.delenv("COLORTERM", raising=False)
-    assert colour_mode() == "256"
+    assert colour_mode() == "truecolor"
     monkeypatch.setenv("COLORTERM", "truecolor")
     assert colour_mode() == "truecolor"
-    monkeypatch.setenv("COLORTERM", "24bit")
-    assert colour_mode() == "truecolor"
-    assert colour_mode("256") == "256", "an explicit choice wins over the environment"
+    assert colour_mode("256") == "256", "the fallback is explicit, never inferred"
 
 
 def test_a_figure_wider_than_the_terminal_is_clamped(monkeypatch):

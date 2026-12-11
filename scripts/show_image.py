@@ -26,17 +26,17 @@ SPACE = " "
 
 
 def colour_mode(requested: str | None = None) -> str:
-    """``truecolor`` or ``256``.
+    """``truecolor`` (the default) or ``256``.
 
-    ``\x1b[38;2;r;g;bm`` is 24-bit and not every terminal implements it: Terminal.app does not, and
-    a terminal that ignores the extended form draws the numbers as nothing, so the picture comes out
-    in flat wrong blocks. ``COLORTERM`` is the conventional advertisement; without it, use the 256
-    colour cube, which every terminal since xterm-256color understands.
+    Default is 24-bit, ``\x1b[38;2;r;g;bm``. The fallback used to be chosen whenever ``COLORTERM``
+    was unset, which is most shells -- and measured with scripts/tty_probe.py on a terminal that does
+    support 24-bit but does not advertise it, the 256-cube escapes were the ones that rendered wrong
+    (four clean quadrants in truecolor, something else in 256). So the absence of an advertisement is
+    not evidence of absence: truecolor is the default and ``--mode 256`` is the explicit fallback.
     """
     if requested in {"truecolor", "256"}:
         return str(requested)
-    advertised = os.environ.get("COLORTERM", "").lower()
-    return "truecolor" if ("truecolor" in advertised or "24bit" in advertised) else "256"
+    return "truecolor"
 
 
 def glyph_mode(requested: str | None = None) -> str:
@@ -71,8 +71,9 @@ def render(source: Path | str | Image.Image, width: int = 120,
         rows = max(2, round(source_h * columns / source_w / 2.0) * 2)
     else:
         rows = max(1, round(source_h * columns / source_w))
-    resample = getattr(Image, "Resampling", Image).LANCZOS     # Pillow 10 renamed the constant
-    image = image.resize((columns, rows), resample)
+    # Pillow 12 is what this environment has, and Resampling.LANCZOS is the only spelling it knows:
+    # the getattr shim for Pillow < 10 existed to keep both, and it cost a type-checking diagnostic
+    image = image.resize((columns, rows), Image.Resampling.LANCZOS)
     pixels: Any = image.load()
 
     truecolor = colour_mode(mode) == "truecolor"
