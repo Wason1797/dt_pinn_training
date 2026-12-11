@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import math
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -1161,3 +1162,317 @@ def plot_training_setup(geometry: Geometry, scales: Scales, interior: np.ndarray
     path.parent.mkdir(parents=True, exist_ok=True)
     fig.savefig(path)
     plt.close(fig)
+
+
+# ---------------------------------------------------------------------------
+# The network (Phase 5, spec 5)
+# ---------------------------------------------------------------------------
+
+
+class AdaptiveGELU(nn.Module):
+    """GELU with one learnable slope per unit, initialised to 1 (plain GELU at step 0)."""
+
+    def __init__(self, width: int) -> None:
+        super().__init__()
+        self.slope = nn.Parameter(torch.ones(width))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.gelu(self.slope * x)
+
+
+class ModifiedFourierNet(nn.Module):
+    """Spec 5: a trainable Fourier lift, dual gates, six gated 256-wide layers, split heads.
+
+    The lift is `sin/cos` of `2*pi * features @ frequencies`, with the frequency rows for the three
+    spatial coordinates scaled by ``fourier_spatial`` and the seven parameter rows by
+    ``fourier_parameter``. Two parallel 256-wide streams are computed once from the encoding, and every
+    hidden layer mixes them through a learned gate -- so the network can choose, per layer and per
+    unit, how much Fourier detail to keep.
+    """
+
+    def __init__(self, in_features: int = 10, out_features: int = 4, n_f: int = 64,
+                 width: int = 256, layers: int = 6, fourier_spatial: float = 3.0,
+                 fourier_parameter: float = 0.5, seed: int = 0) -> None:
+        super().__init__()
+        generator = torch.Generator().manual_seed(int(seed))
+        frequencies = torch.empty(in_features, n_f)
+        frequencies[:3] = (torch.rand(3, n_f, generator=generator) * 2 - 1) * fourier_spatial
+        frequencies[3:] = ((torch.rand(in_features - 3, n_f, generator=generator) * 2 - 1)
+                           * fourier_parameter)
+        self.frequencies = nn.Parameter(frequencies)
+        self.gate1 = nn.Linear(2 * n_f, width)
+        self.gate2 = nn.Linear(2 * n_f, width)
+        self.activation1 = AdaptiveGELU(width)
+        self.activation2 = AdaptiveGELU(width)
+        self.first = nn.Linear(2 * n_f, width)
+        self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
+        self.gates = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
+        self.velocity = nn.Linear(width, 3)
+        self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.n_f = int(n_f)
+        self.width = int(width)
+        self.layers = int(layers)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        angle = 2.0 * math.pi * features @ self.frequencies
+        encoded = torch.cat([torch.sin(angle), torch.cos(angle)], dim=-1)
+        stream1 = self.activation1(self.gate1(encoded))
+        stream2 = self.activation2(self.gate2(encoded))
+        projected = self.first(encoded)
+        hidden = (1.0 - self.gates[0](projected)) * stream1 + self.gates[0](projected) * stream2
+        for index, linear in enumerate(self.hidden):
+            score = self.gates[index + 1](linear(hidden))
+            hidden = (1.0 - score) * stream1 + score * stream2
+        return torch.cat([self.velocity(hidden), self.pressure(hidden)], dim=-1)
+
+
+def rans_parameter_count(model: nn.Module) -> int:
+    """Trainable parameters. Printed at startup: a 256x6 network that reports 50 k is the wrong one."""
+    return sum(parameter.numel() for parameter in model.parameters() if parameter.requires_grad)
+
+
+# ---------------------------------------------------------------------------
+# The field and its derivatives (T-22)
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class Field:
+    """Everything the residuals need, all with a live graph, all in **dimensionless** coordinates."""
+
+    coords: torch.Tensor             # (N, 3) x tilde
+    uvw: torch.Tensor                # (N, 3) u tilde, mask applied
+    pressure: torch.Tensor           # (N, 1) p tilde
+    jacobian: torch.Tensor | None    # (N, 3, 3) d u_i~ / d x_j~, None when not requested
+    laplacian: torch.Tensor | None   # (N, 3)   sum_j d2 u_i~ / d x_j~2, None when not requested
+    mask: torch.Tensor               # (N, 1)   ell
+    wall_distance: torch.Tensor      # (N, 1)   METRES, kept in the graph (nu_t depends on it)
+    tau: torch.Tensor | None = None            # (N, 1) the local time, a LEAF when transient
+    du_dtau: torch.Tensor | None = None        # (N, 3) d u_i~ / d tau, None in the steady stage
+
+
+def jacobian(field: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+    """(N,3) -> (N,3,3): d field_i / d coords_j, graph kept. Three backward passes."""
+    rows = [torch.autograd.grad(field[:, i].sum(), coords, create_graph=True, retain_graph=True)[0]
+            for i in range(field.shape[1])]
+    return torch.stack(rows, dim=1)
+
+
+def laplacian_from_jacobian(jac: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+    """(N,3,3) -> (N,3): the second derivatives only, using the Jacobian already in hand. Nine passes."""
+    rows = []
+    for i in range(3):
+        rows.append(sum(torch.autograd.grad(jac[:, i, j].sum(), coords, create_graph=True,
+                                            retain_graph=True)[0][:, j] for j in range(3)))
+    return torch.stack(rows, dim=1)
+
+
+def evaluate(model: nn.Module, mask_module: FluidMask, features: torch.Tensor, scales: Scales,
+             transient: bool, need_jacobian: bool = True,
+             need_laplacian: bool = True) -> Field:
+    """``features`` (N, 10) dimensionless -> ``Field``. Derivatives w.r.t. **x̃**, and w.r.t. **τ**.
+
+    **Pass the flags honestly.** Most of a step's points are boundary or initial-condition samples,
+    and none of them needs a second derivative: the windows and the IC need ``uvw`` alone (zero
+    backward passes), the doors need ``uvw``, ``p`` and the Jacobian (three, first-order), and only
+    the interior momentum/continuity batch needs the Laplacian (nine more) and ``du_dtau`` (three).
+    At stage 2-3 counts that is 19 200 interior against 12 800 boundary points, so calling the full
+    ``evaluate`` everywhere spends nine second-order passes on 40 % of the batch for nothing.
+
+    Two things this signature must also get right, because both are silent until they crash:
+
+    * the residual is dimensionless, so the spatial leaf is ``x̃`` -- differentiating in metres scales
+      advection by ``L_ref = 7.74`` and diffusion by ``L_ref² = 59.8``;
+    * the transient term needs ``du/dtau``, so **tau must be a leaf too** when ``transient`` is true.
+      A plain ``cat`` of the columns leaves tau without a graph and ``autograd.grad(u, tau)`` raises
+      ``One of the differentiated Tensors does not require grad`` on the first step of window 1.
+
+    The centre is built on ``x_tilde.device``: a CPU tensor here makes every later subtraction fail on
+    MPS with ``Expected all tensors to be on the same device``.
+    """
+    if need_laplacian and not need_jacobian:
+        raise ValueError("need_laplacian=True requires need_jacobian=True: the Laplacian is built "
+                         "from the Jacobian, so asking for it alone would quietly compute both")
+    x_tilde = features[:, :3].detach().clone().requires_grad_(True)
+    tau = features[:, 3:4].detach().clone()
+    if transient:
+        tau.requires_grad_(True)
+    linked = torch.cat([x_tilde, tau, features[:, 4:]], dim=-1)      # mu passes through untouched
+    raw = model(linked)
+    centre = torch.as_tensor(scales.centre, dtype=x_tilde.dtype, device=x_tilde.device)
+    coords_m = x_tilde * scales.l_ref + centre
+    distance = mask_module.wall_distance(coords_m)                   # metres, differentiable
+    ell = torch.tanh(distance / mask_module.delta_wall)
+    uvw = ell * raw[:, 0:3]
+    jac = jacobian(uvw, x_tilde) if need_jacobian else None
+    lap = laplacian_from_jacobian(jac, x_tilde) if need_laplacian and jac is not None else None
+    du_dtau = None
+    if transient:
+        du_dtau = torch.stack(
+            [torch.autograd.grad(uvw[:, i].sum(), tau, create_graph=True, retain_graph=True)[0][:, 0]
+             for i in range(3)], dim=1)
+    return Field(coords=x_tilde, uvw=uvw, pressure=raw[:, 3:4], jacobian=jac, laplacian=lap,
+                 mask=ell, wall_distance=distance, tau=tau if transient else None, du_dtau=du_dtau)
+
+
+# ---------------------------------------------------------------------------
+# The residual engine (T-23, T-24)
+# ---------------------------------------------------------------------------
+
+
+def eddy_viscosity(uvw: torch.Tensor, wall_distance: torch.Tensor, h_room: float,
+                   l_ref: float, eps_u: float = 1e-3) -> torch.Tensor:
+    """(N,1): ``nu_t = 0.03874 * sqrt(|u|^2 + eps^2) * l_m / L_ref``, ``l_m = (H/10) tanh(kappa d/(H/10))``.
+
+    Chen & Xu. The tanh saturation replaces ``min(kappa d, 0.1 H)`` so ``d nu_t / dx`` is continuous;
+    ``l_m -> 0`` on the wall, so ``nu_t -> 0`` there and the closed end panels cannot carry an
+    artificial flux. ``eps_u`` keeps the speed gradient finite at exactly zero.
+    """
+    kappa = 0.41
+    h_ten = float(h_room) / 10.0
+    mixing_length = h_ten * torch.tanh(kappa * wall_distance / h_ten)
+    speed = torch.sqrt((uvw ** 2).sum(dim=1, keepdim=True) + eps_u ** 2)
+    return 0.03874 * speed * (mixing_length / float(l_ref))
+
+
+def continuity(field: Field) -> torch.Tensor:
+    """``R_cont`` (N,1) = du/dx + dv/dy + dw/dz, the trace of the Jacobian."""
+    if field.jacobian is None:
+        raise ValueError("continuity needs field.jacobian: call evaluate with need_jacobian=True")
+    return field.jacobian.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
+
+
+def momentum_residual(uvw: torch.Tensor, p: torch.Tensor, coords: torch.Tensor,
+                      nu_eff: torch.Tensor, dt_tau: float | None = None,
+                      du_dtau: torch.Tensor | None = None, keep_divergence: bool = True,
+                      jac: torch.Tensor | None = None, lap: torch.Tensor | None = None) -> torch.Tensor:
+    """``R_mom`` (N,3), the pure function the gates call (no model, no Field).
+
+        alpha/dt_tau * du_i/dtau + u_j du_i/dx_j + dp/dx_i                      <- the graph's terms
+        - 2 * d nu_eff/dx_j * S_ij - nu_eff * (laplacian(u_i) + d R_cont/dx_i)   <- the stress
+
+    ``coords`` is **x̃**, so every derivative here is dimensionless; ``dt_tau`` is *this window's*
+    ``Δτ`` (24.26, 97.03 or 363.87 -- never a single value), and ``du_dtau`` is supplied by
+    ``evaluate`` because only it holds the tau leaf. ``dt_tau=None`` means the steady stage: the term
+    is skipped, and passing a ``dt_tau`` without ``du_dtau`` is an error rather than a silent zero.
+    ``jac``/``lap`` are optional precomputed derivatives: the trainer always passes them, the gates
+    never do. ``keep_divergence=False`` drops ``nu*dR_cont/dx_i``; the gate measures that difference
+    against ``nu*|dR_cont/dx_i|`` so nobody can "simplify" the term away later.
+
+    Three details that are sign errors waiting to happen:
+
+    * the advection is ``u_j du_i/dx_j`` -- a contraction over ``j``, the *derivative* index. An
+      ``einsum("ni,nij->nj")`` computes ``∇(|u|^2/2)`` instead, which is only equal when the field is
+      divergence-free and irrotational; on a trigonometric test field it is wrong by 8.7 against a
+      residual of order 10;
+    * ``S_ij`` is symmetric, and the product-rule term is ``-2 (d nu_eff/dx_j) S_ij``, again a
+      contraction over ``j``;
+    * ``d R_cont/dx_i`` stays **inside** the viscous term. Dropping it assumes divergence-free, which
+      is false until convergence.
+    """
+    if dt_tau is not None and du_dtau is None:
+        raise ValueError("dt_tau without du_dtau: a transient window would silently train as steady")
+    if jac is None:
+        jac = jacobian(uvw, coords)
+    if lap is None:
+        lap = laplacian_from_jacobian(jac, coords)
+
+    advection = (jac * uvw.unsqueeze(1)).sum(dim=-1)                  # u_j du_i/dx_j
+    # (N,3): the x component alone would drop dp/dy and dp/dz from the momentum equation
+    pressure_gradient = torch.autograd.grad(p.sum(), coords, create_graph=True, retain_graph=True)[0]
+    strain = 0.5 * (jac + jac.transpose(1, 2))
+    if nu_eff.requires_grad:
+        nu_gradient = torch.autograd.grad(nu_eff.sum(), coords, create_graph=True,
+                                          retain_graph=True)[0]
+    else:
+        # A constant viscosity is a legitimate configuration -- the laminar comparison uses one -- and
+        # its gradient is exactly zero. autograd would raise "does not require grad" instead, which
+        # says nothing about the physics.
+        nu_gradient = torch.zeros_like(coords)
+    product_rule = -2.0 * (strain * nu_gradient.unsqueeze(1)).sum(dim=-1)
+    divergence = jac.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
+    if keep_divergence:
+        divergence_gradient = torch.autograd.grad(divergence.sum(), coords, create_graph=True,
+                                                  retain_graph=True)[0]
+        viscous = -nu_eff * (lap + divergence_gradient)
+    else:
+        viscous = -nu_eff * lap
+    residual = advection + pressure_gradient + product_rule + viscous
+    if dt_tau is not None and du_dtau is not None:
+        residual = residual + du_dtau / float(dt_tau)
+    return residual
+
+
+def theta0(value: torch.Tensor, width: float) -> torch.Tensor:
+    """Smoothed indicator of ``value < 0``: 1 under backflow, 0 under outflow, tanh across ``width``."""
+    return 0.5 * (1.0 - torch.tanh(value / float(width)))
+
+
+def window_residual(field: Field, patch_index: torch.Tensor, mu: torch.Tensor,
+                    frame: torch.Tensor, inward: torch.Tensor, u_max_over_u_ref: float,
+                    ramp: torch.Tensor) -> torch.Tensor:
+    """``R_win`` (N,3) = u - (U_max/U_ref) * mu_k * w_frame * g(tau) * n_in.
+
+    ``patch_index`` selects each row's inlet (0-5), ``mu`` (N,6) holds the parameter vector, ``frame``
+    the aperture taper, ``ramp`` the start-up ``g(tau)`` and ``inward`` the unit normal per row.
+    """
+    index = patch_index.reshape(-1, 1).long()
+    drive = mu.gather(1, index) if mu.shape[1] > 1 else mu
+    target = float(u_max_over_u_ref) * drive * frame * ramp * inward
+    return field.uvw - target
+
+
+def door_residual(field: Field, nu_eff: torch.Tensor, patch_index: torch.Tensor,
+                  outward: torch.Tensor, delta_backflow: float) -> torch.Tensor:
+    """``R_door`` (N,3) = -p n + 2 nu_eff S_ik n_k - 0.5 * Theta0(u.n) |u|^2 n.
+
+    ``Theta0`` fires on **backflow** (``u.n < 0`` with ``n`` the outward normal, i.e. air entering
+    through an outlet), so the penalty acts only where the door is doing the wrong thing.
+    """
+    if field.jacobian is None:
+        raise ValueError("door_residual needs field.jacobian: call evaluate with need_jacobian=True")
+    normal = outward.reshape(-1, 3)
+    normal_component = (field.uvw * normal).sum(dim=1, keepdim=True)
+    strain = 0.5 * (field.jacobian + field.jacobian.transpose(1, 2))
+    traction = 2.0 * nu_eff * (strain * normal.unsqueeze(1)).sum(dim=-1)
+    backflow = 0.5 * theta0(normal_component, delta_backflow) * (field.uvw ** 2).sum(dim=1,
+                                                                                    keepdim=True)
+    return -field.pressure * normal + traction - backflow * normal
+
+
+def flux_residual(uvw_windows: torch.Tensor, uvw_doors: torch.Tensor,
+                  areas_m2: torch.Tensor, inward: torch.Tensor, outward: torch.Tensor,
+                  l_ref: float) -> torch.Tensor:
+    """``R_flux`` (B,1), computed from the boundary batches -- no separate flux points.
+
+    ``uvw_windows`` is ``(B, 6, M, 3)`` and ``uvw_doors`` ``(B, 2, Q, 3)``, exactly the rows the
+    window and door residuals already evaluate. ``areas_m2`` is ``(8,)`` in **square metres**.
+
+    **Divide the areas by ``L_ref²`` before they meet the velocity.** The residual is dimensionless:
+    its terms are ``Ã_k * mean(u.n)`` with ``Ã_k = A_k / L_ref²``. Passing ``A`` in m² multiplies the
+    residual by ``L_ref² = 59.8`` and the loss by ``L_ref⁴ = 3581``, which the loss balancer hides but
+    the raw total in the log does not.
+    """
+    tilde_areas = areas_m2 / float(l_ref) ** 2
+    inflow = (tilde_areas[:6]
+              * (uvw_windows * inward.view(1, 6, 1, 3)).sum(-1).mean(dim=-1)).sum(-1, keepdim=True)
+    outflow = (tilde_areas[6:]
+               * (uvw_doors * outward.view(1, 2, 1, 3)).sum(-1).mean(dim=-1)).sum(-1, keepdim=True)
+    return inflow - outflow
+
+
+def initial_condition(field: Field, previous: torch.Tensor) -> torch.Tensor:
+    """``R_IC`` (N,3) = u(tau=0) - u_prev.
+
+    ``previous`` must come from a **frozen copy of the model as it was when the window ended**:
+
+        prev_model = copy.deepcopy(model).eval().requires_grad_(False)   # at the end of window m
+        previous = evaluate(prev_model, mask, ic_features, scales, transient=False,
+                            need_jacobian=False, need_laplacian=False).uvw
+
+    Evaluating the live model at ``tau = 1`` gives a target that moves with every step, and the loss
+    then chases it down to zero while the field forgets where it started.
+    """
+    return field.uvw - previous

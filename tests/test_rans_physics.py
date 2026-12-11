@@ -1,0 +1,244 @@
+"""The physics: the masked field, its derivatives, and the residuals checked against hand derivatives."""
+
+import math
+
+import numpy as np
+import pytest
+import torch
+
+from training.rans_train import (
+    Field,
+    ModifiedFourierNet,
+    Scales,
+    continuity,
+    door_residual,
+    eddy_viscosity,
+    evaluate,
+    flux_residual,
+    initial_condition,
+    jacobian,
+    laplacian_from_jacobian,
+    momentum_residual,
+    window_residual,
+)
+
+DTYPE = torch.float64
+
+
+def _scales() -> Scales:
+    return Scales(centre=np.zeros(3), l_ref=1.0, u_ref=1.0, re_0=1.0, u_max=1.0,
+                  window_edges=(0.0, 15.0, 75.0, 300.0), d_tau=(24.26, 97.03, 363.87))
+
+
+def _trig_field(nu: float = 0.3, compressible: bool = False):
+    """u = (sin y cos z, 0, 0): divergence-free, advection-free, laplacian = -2 sin y cos z."""
+    points = torch.rand(40, 3, dtype=DTYPE) * 2.0 - 1.0
+    x = points.detach().clone().requires_grad_(True)
+    uvw = torch.zeros(points.shape[0], 3, dtype=DTYPE)
+    uvw = uvw.clone()
+    sine = torch.sin(x[:, 1]) * torch.cos(x[:, 2])
+    first = sine if not compressible else sine + x[:, 0]
+    uvw = torch.stack([first, torch.zeros_like(first), torch.zeros_like(first)], dim=1)
+    jac = jacobian(uvw, x)
+    lap = laplacian_from_jacobian(jac, x)
+    # a live graph, for two reasons: autograd refuses a constant, and a nonzero gradient is the only
+    # way a wrong dp/dx term shows up at all
+    pressure = 0.5 * x[:, 0:1]
+    nu_eff = nu * torch.ones_like(pressure)
+    return uvw, pressure, x, nu_eff, jac, lap
+
+
+def test_momentum_residual_matches_the_hand_derivative():
+    """Constant nu, zero pressure, div-free: R = -nu * laplacian(u), and the laplacian is analytic."""
+    nu = 0.3
+    uvw, pressure, x, nu_eff, jac, lap = _trig_field(nu)
+    residual = momentum_residual(uvw, pressure, x, nu_eff, jac=jac, lap=lap)
+    sine = torch.sin(x[:, 1]) * torch.cos(x[:, 2])
+    # dp/dx = 0.5, and it belongs in the x component only: dp/dy and dp/dz are zero
+    expected = torch.stack([2.0 * nu * sine + 0.5, torch.zeros_like(sine), torch.zeros_like(sine)],
+                           dim=1)
+    assert torch.allclose(residual, expected, atol=1e-10)
+    # and it is not zero: a test on a field where every term vanishes proves nothing
+    assert float(residual.abs().max()) > 1e-3
+
+
+def test_the_divergence_term_is_present_and_priced():
+    """On a field whose divergence varies, dropping nu*dR_cont/dx changes the residual by exactly nu.
+
+    u = (x**2/2, 0, 0) gives div = x, d(div)/dx = 1 and laplacian(u_x) = 1, so the viscous term is
+    -nu*(1 + 1) with the divergence kept and -nu*1 without it -- a difference of nu in the x component
+    and nothing anywhere else. This is the term an earlier draft dropped as "small"; on a
+    compressible field it was 71 % of the residual.
+    """
+    nu = 0.3
+    points = torch.rand(40, 3, dtype=DTYPE) * 2.0 - 1.0
+    x = points.detach().clone().requires_grad_(True)
+    zeros = torch.zeros(points.shape[0], dtype=DTYPE)
+    uvw = torch.stack([0.5 * x[:, 0] ** 2, zeros, zeros], dim=1)
+    jac = jacobian(uvw, x)
+    lap = laplacian_from_jacobian(jac, x)
+    pressure = 0.5 * x[:, 0:1]
+    nu_eff = nu * torch.ones_like(pressure)
+
+    kept = momentum_residual(uvw, pressure, x, nu_eff, jac=jac, lap=lap, keep_divergence=True)
+    dropped = momentum_residual(uvw, pressure, x, nu_eff, jac=jac, lap=lap, keep_divergence=False)
+    # the advection is u_x du_x/dx = (x**2/2)*x = x**3/2 and does NOT vanish for this field
+    advection = 0.5 * x[:, 0] ** 3
+    assert torch.allclose(kept[:, 0], advection + 0.5 - 2.0 * nu, atol=1e-10)
+    assert torch.allclose(dropped[:, 0], advection + 0.5 - nu, atol=1e-10)
+    difference = (kept - dropped).abs()
+    assert torch.allclose(difference[:, 0], torch.full_like(difference[:, 0], nu), atol=1e-10)
+    assert float(difference[:, 1:].max()) < 1e-10
+
+
+def test_continuity_is_the_trace_of_the_jacobian():
+    uvw, _, x, _, jac, _ = _trig_field()
+    assert torch.allclose(continuity(Field(coords=x, uvw=uvw, pressure=torch.zeros(40, 1, dtype=DTYPE),
+                                           jacobian=jac, laplacian=None, mask=torch.ones(40, 1, dtype=DTYPE),
+                                           wall_distance=torch.ones(40, 1, dtype=DTYPE))).flatten(),
+                          jac.diagonal(dim1=1, dim2=2).sum(dim=1), atol=1e-12)
+
+
+def test_transient_coefficient_needs_both_halves():
+    uvw, pressure, x, nu_eff, jac, lap = _trig_field()
+    with pytest.raises(ValueError):
+        momentum_residual(uvw, pressure, x, nu_eff, dt_tau=24.26, du_dtau=None, jac=jac, lap=lap)
+    tau = x[:, :1].detach().clone().requires_grad_(True)
+    du = torch.ones_like(uvw)
+    steady = momentum_residual(uvw, pressure, x, nu_eff, jac=jac, lap=lap)
+    unsteady = momentum_residual(uvw, pressure, x, nu_eff, dt_tau=24.26, du_dtau=du, jac=jac, lap=lap)
+    assert torch.allclose(unsteady - steady, torch.full_like(steady, 1.0 / 24.26), atol=1e-12)
+
+
+def test_eddy_viscosity_vanishes_on_the_wall_and_is_finite_at_zero_speed():
+    speed = torch.zeros(2, 3, dtype=DTYPE, requires_grad=True)
+    distance = torch.tensor([[0.0], [1.0]], dtype=DTYPE, requires_grad=True)
+    value = eddy_viscosity(speed, distance, h_room=3.1, l_ref=7.74)
+    assert float(value[0].detach()) < 1e-12
+    assert float(value[1].detach()) > 0.0
+    gradient = torch.autograd.grad(value.sum(), speed)[0]
+    assert torch.isfinite(gradient).all()
+
+
+def test_window_residual_is_zero_on_the_target_and_minus_it_at_rest():
+    field = Field(coords=torch.zeros(3, 3, dtype=DTYPE),
+                  uvw=torch.tensor([[0.0, -2.0, 0.0]] * 3, dtype=DTYPE),
+                  pressure=torch.zeros(3, 1, dtype=DTYPE), jacobian=None, laplacian=None,
+                  mask=torch.ones(3, 1, dtype=DTYPE), wall_distance=torch.ones(3, 1, dtype=DTYPE))
+    patch_index = torch.zeros(3, dtype=torch.long)
+    mu = torch.tensor([[0.5, 0.0, 0.0, 0.0, 0.0, 0.0]] * 3, dtype=DTYPE)
+    frame = torch.ones(3, 1, dtype=DTYPE)
+    inward = torch.tensor([[0.0, -1.0, 0.0]] * 3, dtype=DTYPE)
+    ramp = torch.ones(3, 1, dtype=DTYPE)
+    residual = window_residual(field, patch_index, mu, frame, inward,
+                               u_max_over_u_ref=1.5, ramp=ramp)
+    # target = 1.5 * 0.5 * 1 * 1 * (0,-1,0); field = (0,-2,0) -> residual = (0, -1.25, 0)
+    assert torch.allclose(residual, torch.tensor([[0.0, -1.25, 0.0]] * 3, dtype=DTYPE), atol=1e-12)
+
+    at_rest = Field(coords=field.coords, uvw=torch.zeros(3, 3, dtype=DTYPE),
+                    pressure=field.pressure, jacobian=None, laplacian=None, mask=field.mask,
+                    wall_distance=field.wall_distance)
+    rest = window_residual(at_rest, patch_index, mu, frame, inward, u_max_over_u_ref=1.5, ramp=ramp)
+    assert torch.allclose(rest, -torch.tensor([[0.0, -0.75, 0.0]] * 3, dtype=DTYPE), atol=1e-12)
+
+
+def test_door_residual_penalises_backflow_only():
+    jac = torch.zeros(2, 3, 3, dtype=DTYPE)
+    outward = torch.tensor([[0.0, -1.0, 0.0], [0.0, -1.0, 0.0]], dtype=DTYPE)
+    # row 0 flows out (u.n = -u_y > 0), row 1 flows back in (u.n < 0)
+    uvw = torch.tensor([[0.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=DTYPE)
+    pressure = torch.zeros(2, 1, dtype=DTYPE)
+    field = Field(coords=torch.zeros(2, 3, dtype=DTYPE), uvw=uvw, pressure=pressure,
+                  jacobian=jac, laplacian=torch.zeros(2, 3, dtype=DTYPE),
+                  mask=torch.ones(2, 1, dtype=DTYPE), wall_distance=torch.zeros(2, 1, dtype=DTYPE))
+    nu_eff = torch.zeros(2, 1, dtype=DTYPE)
+    residual = door_residual(field, nu_eff, torch.tensor([0, 1]), outward, delta_backflow=0.02)
+    assert torch.allclose(residual[0], torch.zeros(3, dtype=DTYPE), atol=1e-6)
+    # backflow carries -0.5 * |u|^2 * n, and n is (0,-1,0) so the y component is +0.5
+    assert abs(float(residual[1, 1]) - 0.5) < 1e-3
+
+
+def _along(normal_each_patch: torch.Tensor, batch: int, points: int, speed: float) -> torch.Tensor:
+    """(B, n_patches, points, 3) with every row moving along its patch's normal at ``speed``."""
+    direction = normal_each_patch.reshape(1, -1, 1, 3)
+    return torch.full((batch, normal_each_patch.shape[0], points, 3), speed, dtype=DTYPE) * direction
+
+
+def test_flux_residual_is_dimensionless_in_the_areas():
+    # windows' inward normal and doors' outward normal are both -y in this room, and outflow at a
+    # door means u.n > 0 with the OUTWARD normal, i.e. u_y < 0
+    inward = torch.tensor([[0.0, -1.0, 0.0]] * 6, dtype=DTYPE)
+    outward = torch.tensor([[0.0, -1.0, 0.0]] * 2, dtype=DTYPE)
+    windows = _along(inward, 3, 5, 1.0)
+    doors = _along(outward, 3, 4, 1.0)
+    areas = torch.tensor([1.7587] * 6 + [2.1088] * 2, dtype=DTYPE)
+    value = flux_residual(windows, doors, areas, inward, outward, l_ref=7.7355)
+    expected = (6 * 1.7587 - 2 * 2.1088) / 7.7355 ** 2
+    assert value.shape == (3, 1)
+    assert abs(float(value[0]) - expected) < 1e-9
+
+
+def test_initial_condition_is_the_difference_of_velocities():
+    field = Field(coords=torch.zeros(2, 3, dtype=DTYPE),
+                  uvw=torch.tensor([[0.1, 0.2, 0.3], [0.0, 0.0, 0.0]], dtype=DTYPE),
+                  pressure=torch.zeros(2, 1, dtype=DTYPE), jacobian=None, laplacian=None,
+                  mask=torch.ones(2, 1, dtype=DTYPE), wall_distance=torch.ones(2, 1, dtype=DTYPE))
+    residual = initial_condition(field, torch.tensor([[0.1, 0.1, 0.1], [0.0, 0.0, 0.0]], dtype=DTYPE))
+    assert torch.allclose(residual, torch.tensor([[0.0, 0.1, 0.2], [0.0, 0.0, 0.0]], dtype=DTYPE))
+
+
+def test_evaluate_honours_the_flags_and_refuses_the_contradiction():
+    from training.rans_train import DistanceGrid, FluidMask
+
+    grid = DistanceGrid(values=np.full((8, 8, 8), 1.0, dtype=np.float32), origin=(0.0, 0.0, 0.0),
+                        spacing=(1.0, 1.0, 1.0))
+    mask = FluidMask(grid, delta_wall=0.12)
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    features = torch.rand(5, 10, dtype=DTYPE) * 2 - 1
+
+    field = evaluate(net, mask, features, _scales(), transient=False,
+                     need_jacobian=False, need_laplacian=False)
+    assert field.jacobian is None and field.laplacian is None
+    assert field.uvw.shape == (5, 3) and field.mask.shape == (5, 1)
+
+    with pytest.raises(ValueError):
+        evaluate(net, mask, features, _scales(), transient=False,
+                 need_jacobian=False, need_laplacian=True)
+
+    full = evaluate(net, mask, features, _scales(), transient=False)
+    assert full.jacobian is not None and full.laplacian is not None
+    assert full.jacobian.shape == (5, 3, 3) and full.laplacian.shape == (5, 3)
+    assert torch.isfinite(full.laplacian).all()
+
+
+def test_evaluate_zeroes_the_field_on_the_wall():
+    """The mask multiplies the network's output: on the wall the velocity has to be exactly 0."""
+    from training.rans_train import DistanceGrid, FluidMask
+
+    grid = DistanceGrid(values=np.zeros((8, 8, 8), dtype=np.float32), origin=(0.0, 0.0, 0.0),
+                        spacing=(1.0, 1.0, 1.0))
+    mask = FluidMask(grid, delta_wall=0.12)
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    features = torch.zeros(4, 10, dtype=DTYPE)
+    features[:, 3] = 0.5
+    field = evaluate(net, mask, features, _scales(), transient=False,
+                     need_jacobian=False, need_laplacian=False)
+    assert float(field.uvw.abs().max()) < 1e-12
+    assert field.wall_distance.abs().max() < 1e-12
+
+
+def test_transient_time_is_a_leaf():
+    """d u/d tau must exist: without a leaf tau, autograd raises instead of returning zeros."""
+    from training.rans_train import DistanceGrid, FluidMask
+
+    grid = DistanceGrid(values=np.full((8, 8, 8), 2.0, dtype=np.float32), origin=(-3.0, -3.0, -3.0),
+                        spacing=(1.0, 1.0, 1.0))
+    mask = FluidMask(grid, delta_wall=0.12)
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    features = torch.rand(6, 10, dtype=DTYPE) * 0.5
+    field = evaluate(net, mask, features, _scales(), transient=True,
+                     need_jacobian=False, need_laplacian=False)
+    assert field.du_dtau is not None and field.du_dtau.shape == (6, 3)
+    assert torch.isfinite(field.du_dtau).all()
+    assert field.du_dtau.abs().max() > 0.0
+    assert math.isfinite(float(field.du_dtau.sum()))
