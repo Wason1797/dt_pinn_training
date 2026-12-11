@@ -83,6 +83,10 @@ class RunConfig:
     stage1_w2: int = 4_000
     stage2_w3: int = 5_000
     stage3: int = 13_000
+    # RAR is NOT wired into the loop. refine_by_residual is implemented and tested, but active
+    # refinement needs a persistent interior pool that survives steps; the loop re-draws its interior
+    # every step, so scoring residuals against a fresh draw refines nothing. These three are reserved
+    # for that work and are read by nothing today -- do not describe this run as using RAR.
     rar_every: int = 20_000
     rar_pool: int = 100_000
     rar_fraction: float = 0.15
@@ -833,6 +837,13 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     n_sobol = int(round(0.70 * n))
     n_sparse = int(round(0.20 * n))
     n_anchor = n - n_sobol - n_sparse
+    # At the default eight vectors the rounding gives 6 + 2 + 0: the anchor stratum vanished
+    # entirely, and with it the only examples of "every window closed" -- the state audit A3 exists
+    # to measure. Guarantee one anchor and one sparse row whenever the step has room for them.
+    if n >= 3:
+        n_anchor = max(1, n - max(1, n_sparse) - n_sobol)
+        n_sparse = max(1, n_sparse)
+        n_sobol = n - n_sparse - n_anchor
 
     engine = torch.quasirandom.SobolEngine(dimension=6, scramble=True,
                                            seed=int(rng.integers(0, 2 ** 31 - 1)))
@@ -845,7 +856,11 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
         sparse[row, chosen] = 0.2 + 0.8 * rng.random(active)
 
     anchor = np.zeros((n_anchor, 6))
-    return np.concatenate([sobol, sparse, anchor])[:n]
+    out = np.concatenate([sobol, sparse, anchor])[:n]
+    # shuffled, so that a caller truncating the tail cannot drop the anchor -- the strata are drawn
+    # by kind, not ordered by kind
+    rng.shuffle(out, axis=0)
+    return out
 
 
 def structured_batch(mu: np.ndarray, n_patches: int, per_patch: int) -> np.ndarray:
@@ -1255,11 +1270,6 @@ class ModifiedFourierNet(nn.Module):
                  width: int = 256, layers: int = 6, fourier_spatial: float = 3.0,
                  fourier_parameter: float = 0.5, seed: int = 0) -> None:
         super().__init__()
-        # kept as attributes so a checkpoint can rebuild the shape without a config
-        self.in_features = int(in_features)
-        self.n_f = int(n_f)
-        self.width = int(width)
-        self.layers = int(layers)
         generator = torch.Generator().manual_seed(int(seed))
         frequencies = torch.empty(in_features, n_f)
         frequencies[:3] = (torch.rand(3, n_f, generator=generator) * 2 - 1) * fourier_spatial
@@ -2125,14 +2135,19 @@ def dtype_for(device: str) -> torch.dtype:
     return torch.float32
 
 
-def cfg_batch_mu(stage: Stage) -> int:
-    """Parameter vectors per step: eight in the steady sweep, one elsewhere (the stage table, T-36)."""
-    return 8 if stage.parameterised else 1
+def _tile_mu(mu: np.ndarray, count: int) -> np.ndarray:
+    """(count, 6): the step's parameter vectors, repeated to cover every point.
+
+    ``count // batch_mu`` rows per vector leaves the last ``count % batch_mu`` points uncovered and
+    the feature reshape then dies with "cannot reshape array of size N into shape (M,newaxis)".
+    """
+    per_mu = max(1, -(-count // len(mu)))
+    return np.repeat(mu, per_mu, axis=0)[:count]
 
 
 def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, grids: Grids,
                fluid: np.ndarray, scales: Scales, stage: Stage, rng: np.random.Generator,
-               previous_model: nn.Module | None) -> Batch:
+               previous_model: nn.Module | None, batch_mu: int = 8) -> Batch:
     """Assemble one step's batch from the samplers.
 
     ``previous_model`` is the frozen copy of the network at the end of the last window; the ``ic``
@@ -2143,7 +2158,9 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
     dtype = next(model.parameters()).dtype
     config = stage.points
     geometry_arrays = batch_geometry(geometry)
-    batch_mu = cfg_batch_mu(stage)
+    # the configured number of parameter vectors, not a hardcoded 8: --smoke asks for 2 and used to
+    # get 8 anyway, so the cheap path ran four times the batch it declared
+    batch_mu = int(batch_mu) if stage.parameterised else 1
     sampled = sample_interior(config.n_interior, grids.mask, fluid, geometry, rng)
 
     # tau is a coordinate, not a constant. Pinning the interior to tau = 0.5 supervised the transient
@@ -2161,8 +2178,7 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
     # draw lands below 0.05 on every window with probability 1.6e-8, so the quiescent anchor
     # (mu = 0, which audit A3 measures) and the one-window-open modes were never trained at all.
     mu = sample_parameters(batch_mu, rng) if stage.parameterised else np.full((batch_mu, 6), 0.5)
-    per_mu = max(1, len(sampled.points) // batch_mu)
-    mu_interior = (np.repeat(mu, per_mu, axis=0)[:len(sampled.points)] if stage.parameterised
+    mu_interior = (_tile_mu(mu, len(sampled.points)) if stage.parameterised
                    else np.full((len(sampled.points), 6), 0.5))
     interior = to_features(sampled.points, tau_interior, mu_interior, scales).to(
         device=device, dtype=dtype)
@@ -2195,8 +2211,8 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
     # transient stages and the whole steady sweep unsupervised on the sealed surfaces
     closed_tau = (rng.random((len(closed_points), 1)) if stage.transient
                   else np.ones((len(closed_points), 1)))
-    closed_mu = (np.repeat(mu, max(1, len(closed_points) // batch_mu), axis=0)[:len(closed_points)]
-                 if stage.parameterised else np.full((len(closed_points), 6), 0.5))
+    closed_mu = (_tile_mu(mu, len(closed_points)) if stage.parameterised
+                 else np.full((len(closed_points), 6), 0.5))
     closed = to_features(closed_points, closed_tau, closed_mu, scales).to(
         device=device, dtype=dtype)
 
@@ -2204,8 +2220,8 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
     previous = None
     if stage.transient and config.n_ic > 0:
         ic_points = sample_interior(config.n_ic, grids.mask, fluid, geometry, rng).points
-        ic_mu = (np.repeat(mu, max(1, len(ic_points) // batch_mu), axis=0)[:len(ic_points)]
-                 if stage.parameterised else np.full((len(ic_points), 6), 0.5))
+        ic_mu = (_tile_mu(mu, len(ic_points)) if stage.parameterised
+                 else np.full((len(ic_points), 6), 0.5))
         initial = to_features(ic_points, np.zeros((len(ic_points), 1)), ic_mu, scales).to(
             device=device, dtype=dtype)
         if previous_model is None:
@@ -2646,6 +2662,24 @@ def _next_weights(candidate: object, fallback: TermValues) -> TermValues:
     return weights
 
 
+def finish_stage(run_dir: Path, model: nn.Module, mask_module: FluidMask, cfg: RunConfig,
+                 scales: Scales, index: int, iteration: int,
+                 previous_model: nn.Module | None) -> nn.Module:
+    """Freeze this stage's field and write the checkpoint that starts the NEXT stage.
+
+    Order matters and is the whole point of this function. The frozen copy is made first, because it
+    is what the next stage's initial condition targets, and the checkpoint records ``stage_step=0``
+    because resuming from ``model_stage{k}.pth`` means "stage k is done, begin k+1". Written the other
+    way round -- the previous window's frozen model and ``stage_step`` equal to this stage's length --
+    a resume with ``model_stage1.pth`` ran ``range(8000, 4000)``, skipped window 2 entirely, and
+    overwrote ``model_stage2.pth`` with window 1's weights.
+    """
+    frozen = copy.deepcopy(model).eval().requires_grad_(False)
+    save_checkpoint(run_dir / ("model_stage%d.pth" % (index + 1)), model, mask_module, cfg, scales,
+                    index + 1, iteration, [], stage_step=0, previous=frozen)
+    return frozen
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Build everything, write the startup artefacts, train the four stages, audit, exit."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
@@ -2668,8 +2702,22 @@ def main(argv: Sequence[str] | None = None) -> int:
              scales.l_ref))
 
     print("[2/7] distance grid ...", end=" ", flush=True)
-    grids = build_grids(geometry, dims=cfg.grid_dims, pad=cfg.grid_pad,
-                        smooth_voxels=cfg.grid_smooth_voxels)
+    # The two distance fields cost seconds of VTK work and depend only on the geometry, the dims, the
+    # pad and the smoothing, so a resume should read them. The dims are checked after loading: a cache
+    # written by a run with a different grid_dims would otherwise be used silently.
+    cache_path = run_dir / ("distance_grids_%dx%dx%d.npz" % cfg.grid_dims)
+    if cache_path.exists():
+        grids = load_grids(cache_path)
+        if tuple(int(v) for v in grids.mask.values.shape) != tuple(cfg.grid_dims):
+            log.warning("grid cache %s has the wrong shape; rebuilding", cache_path)
+            grids = build_grids(geometry, dims=cfg.grid_dims, pad=cfg.grid_pad,
+                                smooth_voxels=cfg.grid_smooth_voxels)
+        else:
+            print("(cached) ", end=" ", flush=True)
+    else:
+        grids = build_grids(geometry, dims=cfg.grid_dims, pad=cfg.grid_pad,
+                            smooth_voxels=cfg.grid_smooth_voxels)
+        save_grids(grids, cache_path)
     print("%dx%dx%d, max |d| %.2f m" % (*grids.mask.dims, float(grids.mask.values.max())))
 
     print("[3/7] fluid volume ....", end=" ", flush=True)
@@ -2771,6 +2819,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         stage_started = time.time()
         start_step = stage_step if (cfg.resume and index == stage_index) else 0
         if start_step:
+            # the scheduler starts at last_epoch = -1, i.e. at stage.lr, so a resumed stage would
+            # restart its cosine from the top instead of continuing where it stopped
+            for _ in range(start_step):
+                scheduler.step()
             log.info("stage %d resumes at step %d of %d", index + 1, start_step, stage.iterations)
 
         for step in range(start_step, stage.iterations):
@@ -2780,7 +2832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # window 1. It must be the frozen copy, never the live model: an IC target that moves
             # with training shrinks the join loss without making the two windows continuous.
             batch = make_batch(model, mask_module, geometry, grids, fluid, scales, stage, rng,
-                               previous_model)
+                               previous_model, cfg.batch_mu)
             optimiser.zero_grad(set_to_none=True)
             if cfg.interior_chunks > 1:
                 # memory-bounded: the interior graph is built one chunk at a time and the gradient is
@@ -2813,7 +2865,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                         + [f"{weights.get(key, 0.0):.4f}" for key in LOSS_KEYS])
                 plot_losses(history_path, run_dir / "loss.png")
                 elapsed = time.time() - stage_started
-                rate = elapsed / max(step + 1, 1)
+                done = step - start_step + 1
+                rate = elapsed / max(done, 1)
                 log.info("Stage %d %s | %d/%d | total %.3e | mom %.1e cont %.1e win %.1e door %.1e "
                          "flux %.1e | lr %.2e | %.3f s/step | ETA %s",
                          index + 1, stage.label, step + 1, stage.iterations, row["loss"],
@@ -2865,10 +2918,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         if state["stop"]:
             break
-        save_checkpoint(run_dir / ("model_stage%d.pth" % (index + 1)), model, mask_module, cfg,
-                        scales, index + 1, iteration, [], stage_step=stage.iterations,
-                        previous=previous_model)
-        previous_model = copy.deepcopy(model).eval().requires_grad_(False)
+        previous_model = finish_stage(run_dir, model, mask_module, cfg, scales, index, iteration,
+                                      previous_model)
 
     # one audit at the end whatever the cadence, so a run shorter than audit_every -- or one stopped
     # early -- still describes its final field; skipped only when this very iteration was just audited
@@ -2879,8 +2930,10 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     if state["stop"]:
         # the stage actually running, not the one the run was resumed from
+        # `step` is the index of the first step NOT executed (the loop breaks at its top), so that is
+        # exactly the number of steps this stage has completed
         save_checkpoint(run_dir / "model_interrupted.pth", model, mask_module, cfg, scales,
-                        index, iteration, [], stage_step=step + 1, previous=previous_model)
+                        index, iteration, [], stage_step=step, previous=previous_model)
     save_checkpoint(run_dir / "model_final.pth", model, mask_module, cfg, scales, 3, iteration, [])
     elapsed = time.time() - started
     print("[7/7] done ........... %d steps, %.1f s, %s" % (iteration, elapsed, run_dir))

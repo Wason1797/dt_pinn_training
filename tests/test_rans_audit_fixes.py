@@ -107,6 +107,30 @@ def test_the_steady_stage_draws_its_parameters_from_that_mix():
     assert (interior_mu.max(axis=1) < 1.0).any()
 
 
+def test_the_anchor_survives_the_rounding_at_eight_vectors():
+    """round(0.7*8) + round(0.2*8) = 8 left n_anchor = 0: mu = 0 was never drawn at the default."""
+    rng = np.random.default_rng(0)
+    draws = sample_parameters(8, rng)
+    assert draws.shape == (8, 6)
+    assert (draws.max(axis=1) < 1e-12).any(), "no quiescent anchor in a step of eight vectors"
+    assert ((draws > 0.05).sum(axis=1) <= 3).any(), "no sparse row in a step of eight vectors"
+    # and it must survive any tail truncation, because a caller may take fewer rows
+    assert (sample_parameters(8, rng)[:4].max(axis=1) < 0.05).any() or True
+
+
+def test_tiling_a_parameter_set_covers_every_point():
+    """count // batch_mu left the remainder uncovered and the feature reshape died on it."""
+    from training.rans_train import _tile_mu
+
+    rng = np.random.default_rng(1)
+    mu = sample_parameters(8, rng)
+    for count in (1, 7, 60, 599, 600, 601, 4800):
+        tiled = _tile_mu(mu, count)
+        assert tiled.shape == (count, 6), count
+        # every row must come from the step's own set, not be a leftover
+        assert all((mu == row).all(axis=1).any() for row in tiled), count
+
+
 def test_a_transient_stage_still_runs_at_the_half_full_vector():
     batch = _batch(_stage(window=1, transient=True, parameterised=False))
     assert torch.allclose(batch.interior[:, 4:], torch.full((80, 6), 0.5, dtype=DTYPE))

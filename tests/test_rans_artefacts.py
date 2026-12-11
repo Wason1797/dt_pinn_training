@@ -287,6 +287,27 @@ def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
     assert payload["iteration"] == 42 and payload["stage_index"] == 1
 
 
+def test_a_stage_checkpoint_starts_the_next_stage_at_step_zero(tmp_path):
+    """Resuming from model_stage{k}.pth must begin k+1, not skip it.
+
+    Written the wrong way round -- previous window's frozen model, stage_step equal to this stage's
+    length -- resuming ran range(8000, 4000), did nothing, and overwrote the next stage's checkpoint.
+    """
+    from training.rans_train import finish_stage
+
+    geometry, scales, grids, _ = _scene()
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
+    frozen = finish_stage(tmp_path, model, mask, RunConfig(), scales, index=0, iteration=8_000,
+                          previous_model=None)
+
+    _, _, _, payload = load_checkpoint(tmp_path / "model_stage1.pth")
+    assert payload["stage_index"] == 1, "the next stage"
+    assert payload["stage_step"] == 0, "at its first step, not at this stage's length"
+    assert payload["previous_state"] is not None, "the IC target for the next stage"
+    for name, value in frozen.state_dict().items():
+        assert torch.equal(payload["previous_state"][name], value), name
+
+
 def test_a_resumed_model_reproduces_the_field_it_was_saved_with(tmp_path):
     geometry, scales, grids, _ = _scene()
     model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
