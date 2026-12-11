@@ -156,6 +156,19 @@ def test_gate_0_the_partition_is_open_and_the_closed_panels_are_sealed():
     for patch in geo.doors:
         assert means[patch.name] > 0.85, (patch.name, means[patch.name])
 
+    # The mean is grid-sensitive, and this is the honest statement of it: measured on the two sealed
+    # panes, 0.020 at 96x64x32, 0.226 at 128x96x48, 0.066 at 192x128x64. The two grids a run actually
+    # uses are asserted; 128 is recorded because it is where the pane lands between node rows, and it
+    # is why the sealed panels also get an explicit zero-velocity term in the loss (phase 8) rather
+    # than relying on the mask alone.
+    for dims in ((96, 64, 32), (192, 128, 64)):
+        grids_here = build_grids(geo, dims=dims)
+        fine = FluidMask(grids_here.mask, delta_wall=0.12).to(DTYPE)
+        sampled = np.concatenate([sample_patch(patch, 400, np.random.default_rng(1))
+                                  for patch in geo.closed_windows])
+        metres = torch.as_tensor(sampled, dtype=DTYPE)
+        assert float(fine(metres).mean()) < 0.10, (dims, float(fine(metres).mean()))
+
 
 # --------------------------------------------------------------------------- gate 1
 
