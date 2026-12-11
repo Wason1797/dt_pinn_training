@@ -11,7 +11,7 @@ import argparse
 import json
 import logging
 import time
-from dataclasses import dataclass, replace
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import List, Sequence, Tuple
 
@@ -80,6 +80,7 @@ class RunConfig:
     rar_fraction: float = 0.15
     # artefacts
     inference_every: int = 10_000
+    progress_every: int = 5_000     # conditions + prediction plot, so the field can be watched
     inference_dims: Tuple[int, int, int] = (96, 64, 32)
     plot_every: int = 500
     snapshot_every: int = 20_000
@@ -118,7 +119,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             cfg, max_iters=cfg.max_iters or 20, grid_dims=(48, 32, 16),
             inference_dims=(32, 24, 12), points_interior=600, points_per_window=120,
             points_per_door=60, points_ic=60, batch_mu=2,
-            inference_every=20, plot_every=5, snapshot_every=20, rar_every=10,
+            inference_every=20, progress_every=20, plot_every=5, snapshot_every=20, rar_every=10,
             rar_pool=400,
             stage1_w1=20, stage1_w2=20, stage2_w3=20, stage3=20,
         )
@@ -637,86 +638,217 @@ def _axes(point: Sequence[float], kind: str, mode: str):
     return (y, z + 0.1) if mode == "text" else (y, z)
 
 
-def plot_training_setup(geometry: Geometry, scales: Scales, interior: np.ndarray,
-                        grid: DistanceGrid, path: Path) -> None:
-    """What the run is about to learn: the room, the points, and every condition.
+def plan_slice(geometry: Geometry, grid: DistanceGrid, fluid: np.ndarray,
+               z: float | None = None, step: float = 0.1) -> np.ndarray:
+    """A regular x-y lattice at height ``z``, keeping only the nodes inside the fluid.
 
-    Panel 1 is the plan view at breathing height, drawn over the ``d_wall < 0.05 m`` contour of the
-    mask surface: every solid face, every closed end panel and every open inlet gap is visible in one
-    picture, so a wall cut in the wrong place shows up before iteration 1 instead of after a week.
-    Panel 2 is the long elevation (with the window plane marked), panel 3 the same cloud in 3D. The
-    inlets are green with an arrow along ``inward_normal``, the closed end panels red, the doors blue
-    with an arrow along ``outward_normal``; each inlet is labelled with its speed range.
+    ``fluid`` is the boolean voxel set from ``fluid_voxels``; a lattice node is kept when the
+    nearest voxel is fluid. This is the surface the progress plots are drawn on, so it is fixed
+    before the first step and identical at every iteration.
+    """
+    b = geometry.bounds
+    height = 0.5 * (b[4] + b[5]) if z is None else float(z)
+    xs = np.arange(b[0] + step, b[1], step)
+    ys = np.arange(b[2] + step, b[3], step)
+    x_mesh, y_mesh = np.meshgrid(xs, ys, indexing="ij")
+    points = np.stack([x_mesh.ravel(), y_mesh.ravel(),
+                       np.full(x_mesh.size, height)], axis=1)
+    origin = np.array(grid.origin)
+    spacing = np.array(grid.spacing)
+    index = np.round((points - origin) / spacing).astype(int)
+    index = np.clip(index, 0, np.array(grid.dims) - 1)
+    return points[fluid[tuple(index.T)]]
+
+
+def _arrow(panel, kind: str, start: Sequence[float], direction: Sequence[float],
+           colour: str, length: float) -> None:
+    """One flow arrow, drawn from ``start`` along ``direction``, inside the axes of that panel."""
+    if kind == "cloud":
+        panel.quiver(*start, *(length * np.asarray(direction)), color=colour, linewidth=1.2,
+                     arrow_length_ratio=0.5)
+        return
+    target = np.asarray(start, dtype=float) + length * np.asarray(direction, dtype=float)
+    panel.annotate("", xy=_axes(target, kind, "point"), xytext=_axes(start, kind, "point"),
+                   arrowprops={"arrowstyle": "-|>", "color": colour, "lw": 1.6,
+                               "mutation_scale": 11})
+
+
+def write_startup_artifacts(cfg: RunConfig, geometry: Geometry, scales: Scales, grids: Grids,
+                            interior: np.ndarray, run_dir: Path) -> dict:
+    """Everything a run should have on disk *before* its first step.
+
+    ``run_config.json`` (the whole configuration, so the run is reproducible from the directory),
+    ``geometry_manifest.json`` (every patch, its plane, area and normals -- the run's receipt) and
+    ``conditions_initial.png`` (the room, the sampling points and every condition, with the flow
+    direction drawn on it). Returns the paths, so the caller can log them.
+    """
+    run_dir = Path(run_dir)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    config_path = run_dir / "run_config.json"
+    config_path.write_text(json.dumps(
+        {key: (str(value) if isinstance(value, Path) else value) for key, value in asdict(cfg).items()},
+        indent=2) + "\n")
+    manifest_path = run_dir / "geometry_manifest.json"
+    write_manifest(geometry, scales, manifest_path)
+    plot_path = run_dir / "conditions_initial.png"
+    plot_training_setup(geometry, scales, interior, grids.mask, plot_path, step=0,
+                        note="initial conditions, no training yet")
+    log.info("startup artefacts in %s", run_dir)
+    return {"run_config": config_path, "geometry_manifest": manifest_path, "conditions": plot_path}
+
+
+def plot_training_setup(geometry: Geometry, scales: Scales, interior: np.ndarray,
+                        grid: DistanceGrid, path: Path, *,
+                        coords: np.ndarray | None = None, uvw: np.ndarray | None = None,
+                        step: int | None = None, note: str = "") -> None:
+    """What the run is about to learn, and -- once it has learned something -- what it predicts.
+
+    Always drawn: panel 1 the plan view at breathing height over the ``d_wall = 0.05 m`` contour of
+    the mask surface, panel 2 the long elevation, panel 3 the 3-D cloud. Every opening carries a flow
+    arrow drawn *from its centre along the direction the air moves*: green into the room at each inlet
+    along ``inward_normal``, blue out of the room at each door along ``outward_normal``. The room's
+    flow is windows -> doors, i.e. ``-y`` here, and it is stated in the title and drawn once as a
+    long arrow down the middle, so a patch whose normal is backwards cannot hide.
+
+    With ``coords`` and ``uvw`` (metres and m/s, any point set) the same three panels show the
+    prediction instead of the sampling points: speed on the plan slice with a velocity quiver, speed
+    against ``y`` (how much flow reaches the doors), and the cloud coloured by speed. One colour
+    scale for all three panels and every iteration -- ``0 .. 1.2 * u_max`` -- so two plots from two
+    iterations can be put side by side.
     """
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
     b = geometry.bounds
+    y_window = float(np.mean([patch.plane for patch in geometry.inlets]))
+    y_door = float(np.mean([patch.plane for patch in geometry.doors]))
+    flow = -1.0 if y_door < y_window else 1.0          # the room's flow runs windows -> doors
+    window_colour, door_colour = "tab:green", "tab:blue"
+
     fig = plt.figure(figsize=(18, 6), dpi=110)
     plan = fig.add_subplot(1, 3, 1)
     elevation = fig.add_subplot(1, 3, 2)
     cloud = fig.add_subplot(1, 3, 3, projection="3d")
 
     z_mid = 0.5 * (b[4] + b[5])
-    band = np.abs(interior[:, 2] - z_mid) < 0.15
-    plan.scatter(interior[band, 0], interior[band, 1], s=1, c="0.6", label="interior points")
-    plan.set_xlabel("x [m]")
-    plan.set_ylabel("y [m]")
-    plan.set_title("plan view (z = %.2f m)" % z_mid)
-
-    # the mask surface's wall contour at this height: every solid face, every closed panel, every
-    # open inlet gap. If a wall was cut in the wrong place it is visible here, before training.
     xs = grid.origin[0] + np.arange(grid.dims[0]) * grid.spacing[0]
     ys = grid.origin[1] + np.arange(grid.dims[1]) * grid.spacing[1]
     zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
     k = int(np.argmin(np.abs(zs - z_mid)))
+
+    predicted = coords is not None and uvw is not None
+    speed_max = 1.2 * float(scales.u_max)
+    if predicted:
+        speed = np.linalg.norm(uvw, axis=1)
+        plan.scatter(coords[:, 0], coords[:, 1], c=speed, cmap="viridis", s=9,
+                     vmin=0.0, vmax=speed_max)
+        # ~150 arrows, each `speed / (0.8 u_max)` metres long, so a 5 m/s jet is 1.25 m of arrow:
+        # dense enough to read the direction, sparse enough that the arrows are arrows
+        thin = max(1, len(coords) // 150)
+        plan.quiver(coords[::thin, 0], coords[::thin, 1], uvw[::thin, 0], uvw[::thin, 1],
+                    angles="xy", scale_units="xy", scale=0.8 * max(float(scales.u_max), 1e-6),
+                    width=0.0018, color="0.1", alpha=0.9, zorder=4)
+        plan.set_title("plan view z = %.2f m -- speed [m/s] and u, v" % z_mid)
+    else:
+        band = np.abs(interior[:, 2] - z_mid) < 0.15
+        plan.scatter(interior[band, 0], interior[band, 1], s=1, c="0.6", label="interior points")
+        plan.set_title("plan view (z = %.2f m)" % z_mid)
+    plan.set_xlabel("x [m]")
+    plan.set_ylabel("y [m]")
+
+    # the mask surface's wall contour at this height: every solid face, every closed panel, every
+    # open inlet gap. If a wall was cut in the wrong place it is visible here, before training.
     plan.contour(xs, ys, grid.values[:, :, k].T, levels=[0.05], colors="black", linewidths=0.8)
 
-    # arrows: inlets point into the room, doors point out, so a flipped normal is obvious
-    for patch in geometry.inlets + geometry.doors:
-        inward = patch.inward_normal if patch.kind == "inlet" else patch.outward_normal
-        plan.annotate("", xy=(patch.centre[0] + 1.2 * inward[0], patch.centre[1] + 1.2 * inward[1]),
-                      xytext=(patch.centre[0], patch.centre[1]),
-                      arrowprops={"arrowstyle": "->",
-                                  "color": "tab:green" if patch.kind == "inlet" else "tab:blue",
-                                  "lw": 1.4})
+    # room-scale flow arrow: from the window wall towards the door wall, right down the middle
+    x_mid = 0.5 * (b[0] + b[1])
+    plan.annotate("", xy=(x_mid, y_door + 0.6 * flow + 0.9 * flow),
+                  xytext=(x_mid, y_window - 0.6 * flow),
+                  arrowprops={"arrowstyle": "-|>", "color": "0.25", "lw": 2.6,
+                              "mutation_scale": 22})
+    plan.text(x_mid + 0.25, 0.5 * (y_window + y_door), "airflow: windows -> doors",
+              rotation=90 if abs(y_window - y_door) > 0.5 * (b[3] - b[2]) else 0,
+              ha="left", va="center", fontsize=9, color="0.25")
+
+    for patch, colour, direction in (
+            [(patch, window_colour, patch.inward_normal) for patch in geometry.inlets]
+            + [(patch, door_colour, patch.outward_normal) for patch in geometry.doors]):
+        length = 1.1
+        _arrow(plan, "plan", patch.centre, direction, colour, length)
+        _arrow(elevation, "elevation", patch.centre, direction, colour, length)
+        _arrow(cloud, "cloud", patch.centre, direction, colour, 0.8)
 
     # The elevation is a PROJECTION, not a slab: a 0.3 m slice out of a 15.5 m long room holds a
     # couple of hundred of the 19 200 points, and the panel looks broken while the run is fine.
-    elevation.scatter(interior[:, 1], interior[:, 2], s=1, c="0.6", alpha=0.35)
+    if predicted:
+        bins = np.linspace(b[2], b[3], 48)
+        centre = 0.5 * (bins[1:] + bins[:-1])
+        which = np.clip(np.digitize(coords[:, 1], bins) - 1, 0, len(centre) - 1)
+        mean = np.full(len(centre), np.nan)
+        for index in range(len(centre)):
+            picked = which == index
+            if picked.any():
+                mean[index] = float(speed[picked].mean())
+        elevation.plot(centre, mean, color="tab:purple", lw=1.4,
+                       label="mean speed across y")
+        elevation.fill_between(centre, 0.0, mean, color="tab:purple", alpha=0.2)
+        elevation.set_ylim(0.0, speed_max)
+        elevation.set_ylabel("mean speed [m/s]")
+        elevation.set_title("elevation -- speed against y, the window wall is on the right")
+    else:
+        elevation.scatter(interior[:, 1], interior[:, 2], s=1, c="0.6", alpha=0.35)
+        elevation.set_ylabel("z [m]")
+        elevation.set_title("elevation (all %d points projected, y-z)" % len(interior))
     elevation.set_xlabel("y [m]")
-    elevation.set_ylabel("z [m]")
-    elevation.set_title("elevation (all %d points projected, y-z)" % len(interior))
-    elevation.axvline(geometry.inlets[0].plane, color="tab:green", lw=0.8, ls="--")
-    elevation.axvline(geometry.doors[0].plane, color="tab:blue", lw=0.8, ls="--")
+    elevation.axvline(y_window, color=window_colour, lw=0.9, ls="--")
+    elevation.axvline(y_door, color=door_colour, lw=0.9, ls="--")
 
-    cloud.scatter(interior[::20, 0], interior[::20, 1], interior[::20, 2], s=1, c="0.6")
+    if predicted:
+        thin = max(1, len(coords) // 3000)
+        cloud.scatter(coords[::thin, 0], coords[::thin, 1], coords[::thin, 2], s=2,
+                      c=speed[::thin], cmap="viridis", vmin=0.0, vmax=speed_max)
+        cloud.set_title("3-D cloud, coloured by speed")
+    else:
+        cloud.scatter(interior[::20, 0], interior[::20, 1], interior[::20, 2], s=1, c="0.6")
+        cloud.set_title("3-D cloud")
+    cloud.set_xlabel("x [m]")
+    cloud.set_ylabel("y [m]")
+    cloud.set_zlabel("z [m]")
 
     for panel, kind in ((plan, "plan"), (elevation, "elevation"), (cloud, "cloud")):
-        for k, patch in enumerate(geometry.inlets):
-            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:green")
-            panel.text(*_axes(patch.centre, kind, "text"), "inlet %d" % (k + 1),
-                       color="tab:green", fontsize=7)
+        for index, patch in enumerate(geometry.inlets):
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=42, c=window_colour, zorder=5)
+            panel.text(*_axes(patch.centre, kind, "text"), "inlet %d" % (index + 1),
+                       color=window_colour, fontsize=7)
         for patch in geometry.closed_windows:
-            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:red", marker="s")
-        for j, patch in enumerate(geometry.doors):
-            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:blue")
-            panel.text(*_axes(patch.centre, kind, "text"), "door %d" % (j + 1),
-                       color="tab:blue", fontsize=7)
-        panel.scatter([], [], c="tab:green", label="inlet (active)")
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=42, c="tab:red", marker="s",
+                          zorder=5)
+        for index, patch in enumerate(geometry.doors):
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=42, c=door_colour, zorder=5)
+            panel.text(*_axes(patch.centre, kind, "text"), "door %d" % (index + 1),
+                       color=door_colour, fontsize=7)
+        panel.scatter([], [], c=window_colour, label="inlet (air into the room)")
         panel.scatter([], [], c="tab:red", marker="s", label="closed end panel")
-        panel.scatter([], [], c="tab:blue", label="door (outlet)")
-        # lower right: the window wall runs along the top of the plan view, and a legend there hides
-        # the inlet that matters most
+        panel.scatter([], [], c=door_colour, label="door (air out of the room)")
         panel.legend(loc="lower right", fontsize=7)
 
-    fig.suptitle(
-        "RANS-NS PINN: %d interior / %d inlet / %d closed / %d door patches, "
-        "L_ref = %.2f m, U_ref = %.2f m/s, Re_0 = %.2e, t = 0..%.0f s"
-        % (len(interior), len(geometry.inlets), len(geometry.closed_windows), len(geometry.doors),
-           scales.l_ref, scales.u_ref, scales.re_0, scales.window_edges[-1])
-    )
+    # room for the door arrows, which leave the room by design
+    plan.set_ylim(b[2] - 2.0, b[3] + 0.9)
+    elevation.set_xlim(b[2] - 2.0, b[3] + 0.9)
+
+    head = ("RANS-NS PINN: %d interior / %d inlet / %d closed / %d door patches, "
+            "L_ref = %.2f m, U_ref = %.2f m/s, Re_0 = %.2e, t = 0..%.0f s"
+            % (len(interior), len(geometry.inlets), len(geometry.closed_windows),
+               len(geometry.doors), scales.l_ref, scales.u_ref, scales.re_0,
+               scales.window_edges[-1]))
+    flow_line = ("flow: windows (y = %.2f) -> doors (y = %.2f), i.e. %s y"
+                 % (y_window, y_door, "-" if flow < 0 else "+"))
+    if step is not None:
+        head = "step %d -- %s" % (step, head)
+    if note:
+        flow_line = "%s   |   %s" % (flow_line, note)
+    fig.suptitle(head + "\n" + flow_line, fontsize=11)
     fig.tight_layout()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)

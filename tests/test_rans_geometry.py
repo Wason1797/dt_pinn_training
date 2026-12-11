@@ -16,6 +16,7 @@ from training.rans_train import (
     fluid_voxels,
     load_geometry,
     load_grids,
+    plan_slice,
     reference_scales,
     save_grids,
     write_manifest,
@@ -195,5 +196,65 @@ def test_setup_plot_is_written(tmp_path):
                          np.full(500, 4.5), np.full(500, 1.5)], axis=1)
     grid = build_distance_grid(geo.mask_surface, dims=(96, 64, 32))
     out = tmp_path / "setup.png"
-    plot_training_setup(geo, scales, interior, grid, out)
+    plot_training_setup(geo, scales, interior, grid, out, step=0)
     assert out.exists() and out.stat().st_size > 60_000
+
+
+def test_startup_artifacts_exist_before_the_first_step(tmp_path):
+    """A run's directory explains itself: config, geometry manifest, and the conditions picture."""
+    import json
+    from pathlib import Path
+
+    from training.rans_train import parse_args, write_startup_artifacts
+
+    geo = _geometry()
+    scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=WINDOW_EDGES)
+    grids = build_grids(geo, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    interior = plan_slice(geo, grids.mask, fluid, step=0.3)
+    paths = write_startup_artifacts(parse_args([]), geo, scales, grids, interior, tmp_path / "run")
+    assert all(Path(path).exists() for path in paths.values())
+    config = json.loads(Path(paths["run_config"]).read_text())
+    assert config["progress_every"] == 5_000
+    assert config["window_edges"] == [0.0, 15.0, 75.0, 300.0]
+    assert config["data_free"] is True
+    manifest = json.loads(Path(paths["geometry_manifest"]).read_text())
+    assert len(manifest["inlets"]) == 6 and len(manifest["doors"]) == 2
+
+
+def test_progress_plot_carries_a_prediction_on_one_colour_scale(tmp_path):
+    """The progress plot is the startup plot plus the field: same panels, same 0..1.2*u_max scale."""
+    from training.rans_train import plan_slice, plot_training_setup
+
+    geo = _geometry()
+    scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=WINDOW_EDGES)
+    grids = build_grids(geo, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    coords = plan_slice(geo, grids.mask, fluid)
+    assert coords.shape[1] == 3 and len(coords) > 500
+    assert np.allclose(coords[:, 2], 0.5 * (geo.bounds[4] + geo.bounds[5]))
+    # a synthetic field: 5 m/s towards -y, tapering to zero at the walls
+    uvw = np.zeros_like(coords)
+    uvw[:, 1] = -5.0 * np.clip(coords[:, 1] / geo.bounds[3], 0.0, 1.0)
+    out = tmp_path / "progress.png"
+    plot_training_setup(geo, scales, coords, grids.mask, out, coords=coords, uvw=uvw,
+                        step=5000, note="loss 1.0e-03")
+    assert out.exists() and out.stat().st_size > 100_000
+
+
+def test_plan_slice_lies_inside_the_room():
+    from training.rans_train import plan_slice
+
+    geo = _geometry()
+    grids = build_grids(geo, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    coords = plan_slice(geo, grids.mask, fluid, step=0.4)
+    assert coords.shape[1] == 3
+    assert coords[:, 0].min() > geo.bounds[0] and coords[:, 0].max() < geo.bounds[1]
+    assert coords[:, 1].min() > geo.bounds[2] and coords[:, 1].max() < geo.bounds[3]
+    # nothing in the slice sits inside a wall: the mask is > 0.5 everywhere on it
+    from training.rans_train import FluidMask
+    import torch
+    mask = FluidMask(grids.mask, delta_wall=0.12)
+    values = mask(torch.as_tensor(coords, dtype=torch.float64)).detach().numpy()
+    assert float(values.min()) > 0.5
