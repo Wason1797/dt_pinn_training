@@ -844,9 +844,15 @@ class Scales:
     l_ref: float                      # 7.7355 m, half the long dimension
     u_ref: float                      # 12.510 m/s
     re_0: float                       # 6.4085e6
-    u_max: float
+    u_max: float                      # m/s, one window's largest speed
     window_edges: Tuple[float, ...]   # (0.0, 15.0, 75.0, 300.0) s
     d_tau: Tuple[float, ...]          # (24.26, 97.03, 363.87) -- one per window
+    h_room: float = 3.136             # m, the mixing-length scale; set from the geometry
+    # the three layers, copied from RunConfig by the run -- the defaults are pinned by a test that
+    # compares them to RunConfig so the two cannot drift
+    delta_wall: float = 0.12
+    delta_frame: float = 0.05
+    delta_backflow: float = 0.02
 
     def tau(self, window: int, t_seconds: float) -> float:
         """Physical time -> this window's local tau in [0, 1]; ``window`` is 0-based."""
@@ -884,8 +890,9 @@ def reference_scales(geometry: Geometry, u_max: float, nu: float,
     centre = np.array([0.5 * (bounds[0] + bounds[1]),
                        0.5 * (bounds[2] + bounds[3]),
                        0.5 * (bounds[4] + bounds[5])], dtype=np.float64)
+    h_room = float(bounds[5] - bounds[4])
     return Scales(centre=centre, l_ref=l_ref, u_ref=u_ref, re_0=re_0, u_max=float(u_max),
-                  window_edges=edges, d_tau=d_tau)
+                  window_edges=edges, d_tau=d_tau, h_room=h_room)
 
 
 def _patch_record(patch: Patch) -> dict:
@@ -1476,3 +1483,255 @@ def initial_condition(field: Field, previous: torch.Tensor) -> torch.Tensor:
     then chases it down to zero while the field forgets where it started.
     """
     return field.uvw - previous
+
+
+# ---------------------------------------------------------------------------
+# Losses, balancing and one step (Phase 6)
+# ---------------------------------------------------------------------------
+
+
+def to_features(points_m: np.ndarray, tau: np.ndarray, mu: np.ndarray,
+                scales: Scales) -> torch.Tensor:
+    """Metres + local time + parameter vector -> the network's (N, 10) input.
+
+    Column order is the one the network was built for: ``x̃, ỹ, z̃, τ, μ_1 .. μ_6``. The spatial part is
+    non-dimensionalised here, once, so no residual ever sees metres.
+    """
+    points = np.asarray(points_m, dtype=np.float64).reshape(-1, 3)
+    if points.shape[0] == 0:
+        return torch.zeros((0, 10), dtype=torch.float64)
+    x_tilde = (points - np.asarray(scales.centre, dtype=np.float64)) / float(scales.l_ref)
+    tau_column = np.asarray(tau, dtype=np.float64).reshape(-1, 1)
+    mu_columns = np.asarray(mu, dtype=np.float64).reshape(points.shape[0], -1)
+    stacked = np.concatenate([x_tilde, tau_column, mu_columns], axis=1)
+    if stacked.shape[1] != 10:
+        raise ValueError(f"expected 10 features (3 space + tau + 6 parameters), got {stacked.shape[1]}")
+    return torch.as_tensor(stacked, dtype=torch.float64)
+
+
+def batch_geometry(geometry: Geometry) -> Dict[str, torch.Tensor]:
+    """The opening arrays a training step needs, in the layout ``flux_residual`` expects.
+
+    Windows first, then doors, so ``areas_m2[:6]`` and ``inward`` line up and ``areas_m2[6:]`` and
+    ``outward`` do too -- the same convention as the residual's slicing.
+    """
+    patches = list(geometry.inlets) + list(geometry.doors)
+    return {
+        "inward": torch.as_tensor(np.stack([patch.inward_normal for patch in geometry.inlets]),
+                                  dtype=torch.float64),
+        "outward": torch.as_tensor(np.stack([patch.outward_normal for patch in geometry.doors]),
+                                   dtype=torch.float64),
+        "areas_m2": torch.as_tensor([patch.area for patch in patches], dtype=torch.float64),
+        "aperture_low": torch.as_tensor(np.stack([patch.aperture_low for patch in patches]),
+                                        dtype=torch.float64),
+        "aperture_high": torch.as_tensor(np.stack([patch.aperture_high for patch in patches]),
+                                         dtype=torch.float64),
+        "in_plane": torch.as_tensor([[axis != patch.axis for axis in range(3)] for patch in patches]),
+    }
+
+
+@dataclass(frozen=True)
+class Batch:
+    """One step's points, already in feature space, plus the opening arrays they refer to."""
+
+    interior: torch.Tensor            # (N, 10)
+    windows: torch.Tensor             # (B, 6, M, 10)
+    doors: torch.Tensor               # (B, 2, Q, 10)
+    initial: torch.Tensor | None      # (Nic, 10), tau = 0
+    previous: torch.Tensor | None     # (Nic, 3), the frozen field at the end of the last window
+    mu: torch.Tensor                  # (B, 6)
+    point_counts: Tuple[int, int]     # (M, Q)
+    inward: torch.Tensor              # (6, 3)
+    outward: torch.Tensor             # (2, 3)
+    areas_m2: torch.Tensor            # (8,)
+    aperture_low: torch.Tensor        # (8, 3)
+    aperture_high: torch.Tensor       # (8, 3)
+    in_plane: torch.Tensor            # (8, 3) bool
+
+
+@dataclass
+class Stage:
+    """One booked stretch: which time window, which parameters, how long, which terms."""
+
+    label: str
+    window: int          # 1..3 (``scales.dt_tau(window - 1)``), or 0 for the steady stage
+    iterations: int
+    lr: float
+    transient: bool
+    parameterised: bool
+    points: SampleConfig
+
+
+LOSS_KEYS = ("momentum_x", "momentum_y", "momentum_z", "continuity", "windows", "doors", "flux", "ic")
+
+
+def scalar_losses(residuals: Dict[str, torch.Tensor], stage: Stage) -> Dict[str, torch.Tensor]:
+    """The eight (or seven) numbers the optimiser sees, with stable keys.
+
+    Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
+    L1 norm over the three components (a boundary that is 0.1 m/s wrong everywhere must not be worth
+    less than one that is 1 m/s wrong in one place); flux is a mean square over the batch.
+    """
+    momentum = residuals["momentum"]
+    losses: Dict[str, torch.Tensor] = {
+        "momentum_x": momentum[:, 0].pow(2).mean(),
+        "momentum_y": momentum[:, 1].pow(2).mean(),
+        "momentum_z": momentum[:, 2].pow(2).mean(),
+        "continuity": residuals["continuity"].pow(2).mean(),
+        "windows": residuals["windows"].abs().sum(dim=1).mean(),
+        "doors": residuals["doors"].abs().sum(dim=1).mean(),
+        "flux": residuals["flux"].pow(2).mean(),
+    }
+    if stage.transient and "ic" in residuals:
+        losses["ic"] = residuals["ic"].abs().sum(dim=1).mean()
+    return losses
+
+
+class LossBalancer:
+    """ReLoBraLo (Bischof & Kraus): weights follow the relative progress of each term.
+
+    r_prev = L_s / (T * L_prev_s + eps)         progress since the previous step
+    r_init = L_s / (T * L_init_s + eps)         progress since the term's first value
+    lam_prev = K * softmax(r_prev), lam_init = K * softmax(r_init)
+    rho      = 1 with probability beta, else 0  (the random lookback)
+    w       <- alpha * (rho*w + (1-rho)*lam_init) + (1-alpha) * lam_prev
+
+    Ratios cancel every scale, so the scheme is scale-invariant by construction and the weights sum to
+    the number of terms. A term sitting flat at its initial value keeps ``r ≈ 1`` while a term that
+    dropped tenfold gets ``r ≈ 0.1``, so the flat term is the one that gets pushed. Weighting by
+    ``1/L`` instead -- the obvious thing -- does the opposite: it starves the unsolved term.
+    """
+
+    def __init__(self, keys: Sequence[str], alpha: float = 0.95, beta: float = 0.99,
+                 temperature: float = 1.0, eps: float = 1e-12, enabled: bool = True,
+                 generator: torch.Generator | None = None) -> None:
+        self.keys = list(keys)
+        self.alpha = float(alpha)
+        self.beta = float(beta)
+        self.temperature = float(temperature)
+        self.eps = float(eps)
+        self.enabled = bool(enabled)
+        self.generator = generator
+        self.weights: Dict[str, float] = {key: 1.0 for key in self.keys}
+        self.initial: Dict[str, float] | None = None
+        self.previous: Dict[str, float] = {}
+
+    def initial_weights(self) -> Dict[str, float]:
+        """The weights to start with: all ones, on the first step of a stage."""
+        return dict(self.weights)
+
+    def update(self, terms: Dict[str, torch.Tensor]) -> Dict[str, float]:
+        """Called once per step with the detached scalar terms; returns the next step's weights."""
+        if not self.enabled:
+            return {key: 1.0 for key in self.keys}
+        values = {key: max(float(value), 0.0) for key, value in terms.items() if key in self.weights}
+        if not values:
+            return dict(self.weights)
+        if self.initial is None:
+            self.initial = dict(values)
+            self.previous = dict(values)
+            return dict(self.weights)
+
+        ratios_previous = {key: value / (self.temperature * self.previous.get(key, value)
+                                          + self.eps) for key, value in values.items()}
+        ratios_initial = {key: value / (self.temperature * self.initial.get(key, value)
+                                        + self.eps) for key, value in values.items()}
+        lam_previous = self._softmax_times_k(ratios_previous)
+        lam_initial = self._softmax_times_k(ratios_initial)
+        draw = torch.rand(1, generator=self.generator).item()
+        rho = 1.0 if draw < self.beta else 0.0
+        for key, value in values.items():
+            self.weights[key] = (self.alpha * (rho * self.weights[key] + (1.0 - rho) * lam_initial[key])
+                                 + (1.0 - self.alpha) * lam_previous[key])
+        self.previous = values
+        return dict(self.weights)
+
+    def _softmax_times_k(self, ratios: Dict[str, float]) -> Dict[str, float]:
+        values = torch.tensor([ratios[key] for key in ratios], dtype=torch.float64)
+        scaled = torch.exp((values - values.max()) / self.temperature)
+        probabilities = scaled / scaled.sum()
+        return {key: float(probabilities[index]) * len(ratios)
+                for index, key in enumerate(ratios)}
+
+
+def frame_weight_rows(points_m: torch.Tensor, low: torch.Tensor, high: torch.Tensor,
+                      in_plane: torch.Tensor, delta_frame: float) -> torch.Tensor:
+    """(N,1) taper from each row's own aperture: in-plane distance to the nearest edge, tanh-scaled."""
+    distances = torch.minimum(points_m - low, high - points_m)
+    far = torch.full_like(distances, 1e9)
+    edge = torch.where(in_plane, distances, far).min(dim=1).values.clamp(min=0.0)
+    return torch.tanh(edge / float(delta_frame)).unsqueeze(1)
+
+
+def _effective_viscosity(field: Field, scales: Scales) -> torch.Tensor:
+    """(N,1) dimensionless: laminar ``1/Re_0`` plus Chen & Xu's ``nu_t``."""
+    turbulence = eddy_viscosity(field.uvw, field.wall_distance, scales.h_room, scales.l_ref)
+    return 1.0 / scales.re_0 + turbulence
+
+
+def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales,
+                  stage: Stage, balancer: LossBalancer,
+                  weights: Dict[str, float]) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """One forward + residual + weighted loss. Returns ``(loss, log row)``.
+
+    The transient coefficient is ``1/scales.dt_tau(stage.window - 1)``, so window 1 sees
+    ``1/24.26 = 0.041`` and window 3 ``1/363.87 = 0.0027``. Reading a single value here is the
+    mistake this signature exists to prevent.
+
+    The balancer is updated at the end of the step with this step's detached terms; the weights it
+    returns are next step's, in ``row["weights_after"]``.
+    """
+    dtype = batch.interior.dtype
+    centre = torch.as_tensor(scales.centre, dtype=dtype)
+    dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else None
+
+    interior = evaluate(model, mask_module, batch.interior, scales, stage.transient)
+    residuals: Dict[str, torch.Tensor] = {
+        "momentum": momentum_residual(interior.uvw, interior.pressure, interior.coords,
+                                      _effective_viscosity(interior, scales), dt_tau=dt_tau,
+                                      du_dtau=interior.du_dtau, jac=interior.jacobian,
+                                      lap=interior.laplacian),
+        "continuity": continuity(interior),
+    }
+
+    batch_mu, n_windows, per_window = batch.windows.shape[:3]
+    window_field = evaluate(model, mask_module, batch.windows.reshape(-1, 10), scales,
+                            stage.transient, need_jacobian=False, need_laplacian=False)
+    window_index = torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu)
+    mu_rows = batch.mu.repeat_interleave(n_windows * per_window, dim=0)
+    points_m = window_field.coords * scales.l_ref + centre
+    frame = frame_weight_rows(points_m, batch.aperture_low[window_index],
+                              batch.aperture_high[window_index], batch.in_plane[window_index],
+                              scales.delta_frame)
+    if stage.transient and window_field.tau is not None:
+        ramp = torch.tanh(5.0 * window_field.tau)
+    else:
+        ramp = torch.ones_like(frame)
+    residuals["windows"] = window_residual(window_field, window_index, mu_rows, frame,
+                                           batch.inward[window_index],
+                                           scales.u_max / scales.u_ref, ramp)
+
+    n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
+    door_field = evaluate(model, mask_module, batch.doors.reshape(-1, 10), scales, stage.transient,
+                          need_jacobian=True, need_laplacian=False)
+    door_index = torch.arange(n_doors).repeat_interleave(per_door).repeat(batch_mu)
+    residuals["doors"] = door_residual(door_field, _effective_viscosity(door_field, scales),
+                                       door_index, batch.outward[door_index],
+                                       scales.delta_backflow)
+
+    residuals["flux"] = flux_residual(
+        window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
+        door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
+        batch.areas_m2, batch.inward, batch.outward, scales.l_ref)
+
+    if stage.transient and batch.initial is not None and batch.previous is not None:
+        ic_field = evaluate(model, mask_module, batch.initial, scales, transient=False,
+                            need_jacobian=False, need_laplacian=False)
+        residuals["ic"] = initial_condition(ic_field, batch.previous)
+
+    terms = scalar_losses(residuals, stage)
+    total = sum(weights.get(key, 0.0) * value for key, value in terms.items())
+    row: Dict[str, float] = {"loss": float(total.detach()), "dt_tau": dt_tau or 0.0}
+    row.update({key: float(value.detach()) for key, value in terms.items()})
+    row["weights_after"] = balancer.update({key: value.detach() for key, value in terms.items()})
+    return total, row
