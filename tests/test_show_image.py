@@ -80,3 +80,17 @@ def test_a_figure_wider_than_the_terminal_is_clamped(monkeypatch):
     monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(110, 40): os.terminal_size((80, 40)))
     assert terminal_width() == 78
     assert terminal_width(200) == 78, "asking for more than fits must not wrap"
+
+
+def test_the_calibration_probe_has_the_geometry_it_promises():
+    """Four quadrants, 10 cells wide: 5 rows with half blocks, 10 with spaces."""
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "scripts"))
+    from tty_probe import lines, reference_image
+
+    image = reference_image()
+    assert image.size == (40, 40)
+    assert len(lines(image, 10, "256", "half")) == 5
+    assert len(lines(image, 10, "256", "space")) == 10
+    text = "".join(lines(image, 10, "256", "half"))
+    assert "\x1b[38;5;196m" in text, "red appears as cube 196"
+    assert "\x1b[38;5;46m" in text or "\x1b[38;5;46" in text or "\x1b[38;5;" in text

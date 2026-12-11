@@ -104,6 +104,7 @@ class RunConfig:
     seed: int = 0
     device: str = "auto"            # auto | cpu | mps | cuda
     terminal_images: bool = True    # draw the conditions and progress figures in the terminal
+    terminal_panels: int = 1        # 1 = the whole figure (an overview); 3 = one panel at a time
     tag: str = "rans_ns"
     run_date: str = ""
     max_iters: int = 0              # >0 overrides every stage's length (smoke/ETA runs)
@@ -127,12 +128,15 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument("--dry-run", action="store_true", help="geometry, plots, mask, then exit")
     parser.add_argument("--no-terminal-images", action="store_true",
                         help="keep the figures on disk instead of drawing them in the terminal")
+    parser.add_argument("--terminal-panels", type=int, default=1, choices=(1, 2, 3),
+                        help="draw the whole figure (1, default) or one panel at a time (3)")
     args = parser.parse_args(list(argv))
 
     cfg = RunConfig(tag=args.tag, device=args.device, max_iters=args.max_iters,
                     resume=args.resume, seed=args.seed, dry_run=args.dry_run,
                     balance_enabled=not args.static_weights,
-                    terminal_images=not args.no_terminal_images)
+                    terminal_images=not args.no_terminal_images,
+                    terminal_panels=int(args.terminal_panels))
     if args.lr is not None:
         cfg = replace(cfg, lr=args.lr)
     if args.smoke:
@@ -2792,7 +2796,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[5/7] setup figure ....", end=" ", flush=True)
     paths = write_startup_artifacts(cfg, geometry, scales, grids, sampled.points, run_dir)
     print(paths["conditions"])
-    show_image(paths["conditions"], panels=3, enabled=cfg.terminal_images)
+    show_image(paths["conditions"], panels=cfg.terminal_panels, enabled=cfg.terminal_images)
 
     if cfg.dry_run:
         print("[dry run] geometry, mask and figures only; no training")
@@ -2950,7 +2954,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plot_training_setup(geometry, scales, sampled.points, grids.mask, progress_path,
                                     coords=slice_points, uvw=predicted, step=iteration,
                                     note="total %.2e" % row["loss"])
-                show_image(progress_path, panels=3, enabled=cfg.terminal_images)
+                show_image(progress_path, panels=cfg.terminal_panels,
+                           enabled=cfg.terminal_images)
 
             if iteration % cfg.inference_every == 0:
                 # the physical time this stage stands at: a window-1 snapshot at 15 s, not 300 s

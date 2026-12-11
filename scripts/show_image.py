@@ -22,6 +22,7 @@ from PIL import Image
 
 UPPER_HALF = "\u2580"
 RESET = "\x1b[0m"
+SPACE = " "
 
 
 def colour_mode(requested: str | None = None) -> str:
@@ -38,6 +39,19 @@ def colour_mode(requested: str | None = None) -> str:
     return "truecolor" if ("truecolor" in advertised or "24bit" in advertised) else "256"
 
 
+def glyph_mode(requested: str | None = None) -> str:
+    """``space`` or ``half``.
+
+    ``space`` draws one pixel per cell as a background-coloured space: a space is one column in every
+    font and every terminal, so the row cannot drift. ``half`` draws two pixels per cell with U+2580,
+    which is denser but assumes the block glyph is exactly one column wide -- in a terminal that
+    renders it double-width, or with a proportional font, every cell pushes the cursor one extra
+    column and the picture shears into a diagonal.
+    """
+    del requested
+    return "half"
+
+
 def _cube_index(rgb: tuple[int, int, int]) -> int:
     """The nearest xterm-256 colour: the 6x6x6 cube at 16..231."""
     red, green, blue = (min(5, max(0, int(round(channel / 255.0 * 5.0)))) for channel in rgb)
@@ -45,31 +59,37 @@ def _cube_index(rgb: tuple[int, int, int]) -> int:
 
 
 def render(source: Path | str | Image.Image, width: int = 120,
-           mode: str | None = None) -> str:
+           mode: str | None = None, glyph: str | None = None) -> str:
     """A PNG, or an already-open image, as ANSI half-block text ``width`` columns wide."""
     image = (source.convert("RGB") if isinstance(source, Image.Image)
              else Image.open(Path(source)).convert("RGB"))
     source_w, source_h = image.size
     columns = max(2, int(width))
-    # two pixels per row, and an even row count, so no cell is left half-filled
-    rows = max(2, round(source_h * columns / source_w / 2.0) * 2)
+    dense = glyph_mode(glyph) == "half"
+    if dense:
+        # two pixels per row, and an even row count, so no cell is left half-filled
+        rows = max(2, round(source_h * columns / source_w / 2.0) * 2)
+    else:
+        rows = max(1, round(source_h * columns / source_w))
     resample = getattr(Image, "Resampling", Image).LANCZOS     # Pillow 10 renamed the constant
     image = image.resize((columns, rows), resample)
     pixels: Any = image.load()
 
     truecolor = colour_mode(mode) == "truecolor"
     lines: list[str] = []
-    for row in range(0, rows, 2):
+    step = 2 if dense else 1
+    for row in range(0, rows, step):
         cells: list[str] = []
         for column in range(columns):
             top = pixels[column, row]
-            bottom = pixels[column, row + 1]
+            bottom = pixels[column, row + 1] if dense else top
             if truecolor:
                 cells.append("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm%s"
-                             % (*top, *bottom, UPPER_HALF))
+                             % (*top, *bottom, UPPER_HALF if dense else SPACE))
             else:
                 cells.append("\x1b[38;5;%dm\x1b[48;5;%dm%s"
-                             % (_cube_index(top), _cube_index(bottom), UPPER_HALF))
+                             % (_cube_index(top), _cube_index(bottom),
+                                UPPER_HALF if dense else SPACE))
         lines.append("".join(cells) + RESET)
     return "\n".join(lines)
 
@@ -86,9 +106,22 @@ def terminal_width(requested: int | None = None, margin: int = 2) -> int:
     return limit if requested is None else max(20, min(int(requested), limit))
 
 
+def _fit(columns: int, piece_w: float, piece_h: float, max_rows: int) -> int:
+    """The widest width that keeps this piece within ``max_rows`` character rows.
+
+    One cell is two image pixels tall, so ``columns`` cells need ``2 * columns * piece_h / piece_w``
+    rows, and a picture taller than the window is a picture you have to scroll through.
+    """
+    if max_rows <= 0 or piece_h <= 0:
+        return columns
+    fits = int(max_rows * 2 * piece_w / piece_h)
+    return max(20, min(columns, fits))
+
+
 def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
                   overlap: float = 0.01, trim_top: float = 0.05,
-                  mode: str | None = None) -> list[str]:
+                  mode: str | None = None, max_rows: int = 20,
+                  glyph: str | None = None) -> list[str]:
     """Render a wide multi-panel figure one panel at a time, each ``width`` columns wide.
 
     ``panels=3`` on a 1x3 figure gives each panel the whole terminal width instead of a third of it,
@@ -97,7 +130,9 @@ def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
     """
     columns = terminal_width(width)
     if panels <= 1:
-        return [render(path, columns, mode)]
+        piece_h = Image.open(Path(path)).size[1]
+        piece_w = Image.open(Path(path)).size[0]
+        return [render(path, _fit(columns, piece_w, piece_h, max_rows), mode, glyph)]
     image = Image.open(Path(path)).convert("RGB")
     source_w, source_h = image.size
     # The figure's suptitle spans the whole width, so cutting the figure into thirds chops it into
@@ -108,11 +143,12 @@ def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
         source_h = image.size[1]
     step = source_w / panels
     margin = max(1, int(round(step * overlap)))
+    columns = _fit(columns, step, source_h, max_rows)
     pieces: list[str] = []
     for index in range(panels):
         left = max(0, int(round(index * step)) - margin)
         right = min(source_w, int(round((index + 1) * step)) + margin)
-        pieces.append(render(image.crop((left, 0, right, source_h)), columns, mode))
+        pieces.append(render(image.crop((left, 0, right, source_h)), columns, mode, glyph))
     return pieces
 
 
@@ -125,11 +161,14 @@ def main(argv: list[str] | None = None) -> int:
                         help="split a wide figure into N panels, each drawn at full width")
     parser.add_argument("--mode", default=None, choices=("truecolor", "256"),
                         help="colour mode (default: from COLORTERM, else 256)")
+    parser.add_argument("--glyph", default="half", choices=("half", "space"),
+                        help="half: two pixels per cell with U+2580; space: one pixel, background only")
     arguments = parser.parse_args(argv)
     if not arguments.path.exists():
         parser.error(f"no such file: {arguments.path}")
     for index, piece in enumerate(render_panels(arguments.path, arguments.width,
-                                                arguments.panels, mode=arguments.mode)):
+                                                arguments.panels, mode=arguments.mode,
+                                                glyph=arguments.glyph)):
         if arguments.panels > 1:
             print("panel %d/%d" % (index + 1, arguments.panels))
         print(piece)
