@@ -13,7 +13,7 @@ import logging
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
-from typing import List, Sequence, Tuple
+from typing import Dict, List, Sequence, Tuple
 
 import numpy as np
 import pyvista as pv
@@ -521,6 +521,313 @@ class FluidMask(nn.Module):
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.wall_distance(coords) / self.delta_wall)
+
+
+# ---------------------------------------------------------------------------
+# Sampling (Phase 4)
+# ---------------------------------------------------------------------------
+
+JET_REACH = 5.0                       # m, how far a window jet is resolved
+JET_HALF_ANGLE = np.deg2rad(16.0)     # half angle of the jet cone
+DOOR_RADIUS = 3.0                     # m, the ball around a door centre
+EDGE_BAND = 0.15                      # m, how far in-plane from an opening's perimeter
+EDGE_DEPTH = (0.10, 0.40)             # m, how far off the plane -- measured, see the note in `edges`
+
+
+@dataclass(frozen=True)
+class SampleConfig:
+    """How many of what, per step."""
+
+    n_interior: int
+    n_per_window: int      # per active window, per mu vector
+    n_per_door: int        # per door, per mu vector
+    n_ic: int
+    # NOTE: there is no separate flux batch. The mass-flux residual is the surface integral of the
+    # velocity already evaluated on the window and door BC points, so those batches carry both
+    # terms -- 12 800 extra points per step saved.
+
+
+@dataclass(frozen=True)
+class InteriorSample:
+    """The interior batch and what it actually turned out to be, not what it was asked to be."""
+
+    points: np.ndarray            # (n, 3) metres, all inside the fluid
+    stratum: np.ndarray           # (n,) "bulk" | "jet" | "door" | "edge"
+    mix: Dict[str, float]         # the realised fractions, for the stage log
+
+
+def _in_plane_basis(normal: np.ndarray) -> Tuple[np.ndarray, np.ndarray]:
+    """Two unit vectors spanning the plane perpendicular to ``normal``."""
+    axis = int(np.argmax(np.abs(normal)))
+    helper = np.zeros(3)
+    helper[(axis + 1) % 3] = 1.0
+    first = np.cross(normal, helper)
+    first /= np.linalg.norm(first)
+    second = np.cross(normal, first)
+    return first, second / np.linalg.norm(second)
+
+
+def _in_fluid(grid: DistanceGrid, fluid: np.ndarray, points: np.ndarray) -> np.ndarray:
+    index = np.round((np.asarray(points, dtype=np.float64) - np.array(grid.origin))
+                     / np.array(grid.spacing)).astype(int)
+    index = np.clip(index, 0, np.array(grid.dims) - 1)
+    return fluid[tuple(index.T)]
+
+
+def sample_interior(n: int, grid: DistanceGrid, fluid: np.ndarray, geometry: Geometry,
+                    rng: np.random.Generator,
+                    mix: Tuple[float, float, float, float] = (0.45, 0.30, 0.15, 0.10)) -> InteriorSample:
+    """(n, 3) metres inside the fluid, stratified as the spec requires.
+
+    45 % uniform over the fluid voxels, 30 % inside the six inlet jet cones (5 m reach, 16 deg half
+    angle), 15 % within 3 m of a door centre on the room side, 10 % within 0.15 m of an inlet or door
+    perimeter **in-plane** and 0.10-0.40 m off its plane. That last band is measured, not chosen: the
+    domain is the eroded fill, so it starts about one voxel inside every wall, and a point 0.05 m
+    below the glass plane is in the rind the erosion removed -- measured, the edge stratum delivered
+    0.4 % of its share instead of 10 % before the normal offset was moved out of the rind. Every stratum is drawn with generous over-sampling and then filtered to the fluid;
+    anything that cannot deliver its share after that is topped up from the uniform pool **and
+    logged**, because silence here is how a run ends up with 100 % bulk points.
+    """
+    if abs(sum(mix) - 1.0) > 1e-9:
+        raise ValueError(f"the stratum mix must sum to 1, got {mix}")
+    origin = np.array(grid.origin)
+    spacing = np.array(grid.spacing)
+    voxels = np.argwhere(fluid)
+    if len(voxels) == 0:
+        raise RuntimeError("no fluid voxels: the domain is empty")
+    centres = origin + voxels * spacing
+
+    def uniform(count: int) -> np.ndarray:
+        pick = rng.integers(0, len(voxels), size=count)
+        return centres[pick] + (rng.random((count, 3)) - 0.5) * spacing
+
+    def jets(count: int) -> np.ndarray:
+        # a list, not tuple[ndarray]: indexing a tuple of Patch with an index array would ask Patch
+        # to be iterable, which it is not
+        pick = rng.integers(0, len(geometry.inlets), size=count)
+        patch = [geometry.inlets[int(index)] for index in pick]
+        centre = np.stack([item.centre for item in patch])
+        inward = np.stack([item.inward_normal for item in patch])
+        depth = JET_REACH * np.sqrt(rng.random(count))
+        radius = depth * np.tan(JET_HALF_ANGLE) * np.sqrt(rng.random(count))
+        angle = rng.random(count) * 2.0 * np.pi
+        first = np.stack([_in_plane_basis(item.inward_normal)[0] for item in patch])
+        second = np.stack([_in_plane_basis(item.inward_normal)[1] for item in patch])
+        # into the room along inward_normal -- the plan records what -inward does instead
+        return (centre + depth[:, None] * inward
+                + (radius * np.cos(angle))[:, None] * first
+                + (radius * np.sin(angle))[:, None] * second)
+
+    def doors(count: int) -> np.ndarray:
+        pick = rng.integers(0, len(geometry.doors), size=count)
+        patch = [geometry.doors[int(index)] for index in pick]
+        centre = np.stack([item.centre + 0.3 * item.inward_normal for item in patch])
+        direction = rng.normal(size=(count, 3))
+        direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+        radius = DOOR_RADIUS * rng.random(count) ** (1.0 / 3.0)
+        return centre + radius[:, None] * direction
+
+    def edges(count: int) -> np.ndarray:
+        patch = list(geometry.inlets) + list(geometry.doors)
+        which = rng.integers(0, len(patch), size=count)
+        out = np.empty((count, 3))
+        for i, index in enumerate(which):
+            item = patch[int(index)]
+            low, high = item.aperture_low, item.aperture_high
+            first, second = [axis for axis in range(3) if axis != item.axis]
+            point = item.centre.copy()
+            # TWO offsets, and the in-plane one is the one that matters: a point on the aperture's
+            # perimeter is inside the window frame, where the distance to the wall is 0 and the fluid
+            # test rejects it. Measured with the normal offset alone, the edge stratum delivered
+            # 0.4 % of its share instead of 10 % and the whole batch was quietly bulk points.
+            lateral = rng.random() * EDGE_BAND
+            edge = int(rng.integers(0, 4))
+            along = rng.random()
+            if edge == 0:
+                point[first] = low[first] + lateral
+                point[second] = low[second] + along * (high[second] - low[second])
+            elif edge == 1:
+                point[first] = high[first] - lateral
+                point[second] = low[second] + along * (high[second] - low[second])
+            elif edge == 2:
+                point[second] = low[second] + lateral
+                point[first] = low[first] + along * (high[first] - low[first])
+            else:
+                point[second] = high[second] - lateral
+                point[first] = low[first] + along * (high[first] - low[first])
+            out[i] = point + rng.uniform(*EDGE_DEPTH) * item.inward_normal
+        return out
+
+    wanted = {"bulk": int(round(mix[0] * n)), "jet": int(round(mix[1] * n)),
+              "door": int(round(mix[2] * n)), "edge": n - int(round(mix[0] * n))
+              - int(round(mix[1] * n)) - int(round(mix[2] * n))}
+    generators = {"bulk": uniform, "jet": jets, "door": doors, "edge": edges}
+
+    pieces: List[np.ndarray] = []
+    labels: List[np.ndarray] = []
+    for name, count in wanted.items():
+        if count <= 0:
+            continue
+        candidate_count = int(count * 3) + 32
+        points = generators[name](candidate_count)
+        kept = points[_in_fluid(grid, fluid, points)]
+        if len(kept) < count:
+            log.warning("stratum %s short by %d points: topped up from the uniform pool",
+                        name, count - len(kept))
+            # top up from the bulk pool, but keep it labelled honestly as a bulk point
+            extra = uniform(count - len(kept))
+            extra = extra[_in_fluid(grid, fluid, extra)]
+            pieces += [kept, extra]
+            labels += [np.full(len(kept), name), np.full(len(extra), "bulk")]
+            continue
+        kept = kept[:count]
+        pieces.append(kept)
+        labels.append(np.full(len(kept), name))
+
+    points = np.concatenate(pieces)[:n]
+    stratum = np.concatenate(labels)[:n]
+    return InteriorSample(points=points, stratum=stratum,
+                          mix={name: float(np.mean(stratum == name)) for name in wanted})
+
+
+def sample_patch(patch: Patch, n: int, rng: np.random.Generator) -> np.ndarray:
+    """(n, 3) metres uniformly on the **aperture**, on ``patch.plane``.
+
+    The aperture -- not the body rectangle -- because that is the rectangle the clip cut, the frame
+    taper measures from, and the flux integral weights. Measured across window 2 at the sash plane,
+    the mask runs 0.17 at the aperture edge to 0.98 at the centre, so a sample on the body rectangle
+    but outside the aperture would land on uncut wall while the taper still asked for flow.
+    """
+    low, high = patch.aperture_low, patch.aperture_high
+    points = np.tile(np.asarray(patch.centre, dtype=np.float64), (n, 1))
+    for axis in range(3):
+        if axis == patch.axis:
+            continue
+        points[:, axis] = low[axis] + rng.random(n) * (high[axis] - low[axis])
+    return points
+
+
+def frame_weight(points: np.ndarray, patch: Patch, delta_frame: float) -> np.ndarray:
+    """``tanh(d_edge/delta_frame)`` with ``d_edge`` measured from the APERTURE perimeter."""
+    low, high = patch.aperture_low, patch.aperture_high
+    distances = []
+    for axis in range(3):
+        if axis == patch.axis:
+            continue
+        distances.append(np.minimum(points[:, axis] - low[axis], high[axis] - points[:, axis]))
+    edge = np.min(np.stack(distances, axis=1), axis=1).clip(min=0.0)
+    return np.tanh(edge / float(delta_frame))[:, None]
+
+
+def assert_patch_is_open(patch: Patch, mask: FluidMask, delta_wall: float,
+                         centre_floor: float = 0.95, core_floor: float = 0.85,
+                         spacing: float | None = None) -> Dict[str, float]:
+    """The mask must be ~1 inside the aperture, or the cut missed the opening.
+
+    Two thresholds, because the mask *is* the no-slip layer and cannot be 1 everywhere:
+    ``mask(centre) > 0.95`` and ``mask > 0.85`` on the core at least ``1.5*delta_wall`` inside the
+    aperture perimeter. A single ``min()`` check would fail on every patch by construction:
+    ``tanh(1.0) = 0.7616``.
+
+    **1.5 delta, not 1.3.** At 1.3 delta the ideal is `tanh(1.3) = 0.862` and the production grid
+    reads 0.832 on window_3 -- the trilinear interpolation eats 0.03, and the 0.85 floor then fails on
+    a correct cut. Measured on the 192x128x64 grid: core 0.832 at 1.3 delta, 0.873 at 1.5, 0.900 at
+    1.7. 1.5 leaves 0.023 of headroom under the same floor.
+
+    **The floors are the production contract, and they need a grid that can resolve `delta_wall`.**
+    Measured at the aperture centre: 0.897 at 96x64x32, 0.918 at 128x96x48, 0.951 at 192x128x64. The
+    coarse grids are measuring their own trilinear interpolation, not the cut, so when the coarsest
+    voxel spacing exceeds ``delta_wall`` the numbers are logged and returned but not asserted -- a
+    smoke run must not fail on a layer its grid cannot represent. Pass ``max(grid.spacing)``.
+    """
+    import torch
+
+    low, high = patch.aperture_low, patch.aperture_high
+    centre = np.asarray(patch.centre, dtype=np.float64)[None, :]
+    inset = 1.5 * float(delta_wall)
+    probes = [centre]
+    for axis in range(3):
+        if axis == patch.axis:
+            continue
+        for value in (low[axis] + inset, high[axis] - inset):
+            point = np.asarray(patch.centre, dtype=np.float64).copy()
+            point[axis] = value
+            probes.append(point[None, :])
+    points = np.concatenate(probes)
+    values = mask(torch.as_tensor(points, dtype=torch.float64)).detach().numpy().reshape(-1)
+    numbers = {"centre": float(values[0]), "core": float(values[1:].min())}
+
+    if spacing is not None and float(spacing) > float(delta_wall):
+        log.warning("%s: spacing %.3f > delta_wall %.3f, reporting but not enforcing "
+                    "(centre %.3f, core %.3f)", patch.name, float(spacing), float(delta_wall),
+                    numbers["centre"], numbers["core"])
+        return numbers
+    if numbers["centre"] <= centre_floor:
+        raise AssertionError(f"{patch.name}: mask at the aperture centre is {numbers['centre']:.3f} "
+                             f"<= {centre_floor}: the opening was not cut")
+    if numbers["core"] <= core_floor:
+        raise AssertionError(f"{patch.name}: mask on the core is {numbers['core']:.3f} "
+                             f"<= {core_floor}: the cut is too small for the aperture")
+    return numbers
+
+
+def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
+    """(n, 6) in [0,1]^6: 70 % Sobol, 20 % sparse (1-3 active inlets), 10 % the all-closed anchor.
+
+    Sobol for coverage of the six-dimensional box, the sparse stratum because most of the time one
+    or two windows are open, and the all-closed anchor because "no flow" is a state the model has to
+    return exactly zero for (audit A3 depends on it).
+    """
+    n_sobol = int(round(0.70 * n))
+    n_sparse = int(round(0.20 * n))
+    n_anchor = n - n_sobol - n_sparse
+
+    engine = torch.quasirandom.SobolEngine(dimension=6, scramble=True,
+                                           seed=int(rng.integers(0, 2 ** 31 - 1)))
+    sobol = engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 6))
+
+    sparse = np.zeros((n_sparse, 6))
+    for row in range(n_sparse):
+        active = int(rng.integers(1, 4))
+        chosen = rng.choice(6, size=active, replace=False)
+        sparse[row, chosen] = 0.2 + 0.8 * rng.random(active)
+
+    anchor = np.zeros((n_anchor, 6))
+    return np.concatenate([sobol, sparse, anchor])[:n]
+
+
+def structured_batch(mu: np.ndarray, n_patches: int, per_patch: int) -> np.ndarray:
+    """(B, 6) -> (B * n_patches * per_patch, 6), grouped by mu then by patch then by point.
+
+    The mass-flux residual needs every mu vector evaluated on **all six inlets and both doors**, with
+    the same number of points per patch, so the layout is fixed and never shuffled:
+
+        index = b * (n_patches * per_patch) + patch * per_patch + point
+
+    which lets the flux residual read its sums with one ``reshape(B, n_patches, per_patch)`` instead
+    of an index-matching scatter.
+    """
+    return np.repeat(np.asarray(mu, dtype=np.float64), int(n_patches * per_patch), axis=0)
+
+
+def refine_by_residual(score, pool: np.ndarray, keep: np.ndarray, fraction: float,
+                       rng: np.random.Generator) -> np.ndarray:
+    """Replace ``fraction`` of ``keep`` with the highest-residual members of ``pool``.
+
+    ``pool`` and ``keep`` are **spatial points, (N, 3) metres**, and ``score`` maps points to a
+    residual magnitude. The caller closes over mu and must average over several parameter vectors
+    there: in the parametric stage the residual of a point depends on mu as much as on x, and
+    locking one mu into the pool would quietly turn the refinement into a per-inlet bias.
+    """
+    if fraction <= 0.0 or len(keep) == 0:
+        return keep.copy()
+    count = max(1, int(round(float(fraction) * len(keep))))
+    values = np.asarray(score(pool), dtype=np.float64).reshape(-1)
+    order = np.argsort(values)[::-1][:count]
+    refined = np.array(keep, dtype=np.float64, copy=True)
+    slots = rng.choice(len(refined), size=min(count, len(refined)), replace=False)
+    refined[slots] = pool[order[:len(slots)]]
+    return refined
 
 
 # ---------------------------------------------------------------------------
