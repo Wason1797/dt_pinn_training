@@ -4,6 +4,7 @@ from functools import lru_cache
 
 import numpy as np
 import pyvista as pv
+import pytest
 
 from training.rans_train import (
     GEOMETRY_DIR,
@@ -11,6 +12,8 @@ from training.rans_train import (
     Grids,
     build_distance_grid,
     build_grids,
+    fluid_seeds,
+    fluid_voxels,
     load_geometry,
     load_grids,
     reference_scales,
@@ -89,6 +92,62 @@ def test_distance_grid_matches_the_analytic_distance():
     x, y, z = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
     analytic = np.minimum.reduce([x, 10.0 - x, y, 10.0 - y, z, 4.0 - z])
     assert np.abs(grid.values - analytic).max() < 1e-6
+
+
+def test_fluid_volume_is_the_room_and_nothing_else():
+    geo = _geometry()
+    grids = build_grids(geo, dims=(96, 64, 32))
+    inside = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
+    fraction = float(inside.mean())
+    assert 0.60 < fraction < 0.67, fraction          # measured 0.634 after the sealing erosion
+    # the fill is the room, so it never reaches the bounding box (the pad is 5 % on every side)
+    assert not (inside[0].any() or inside[-1].any() or inside[:, 0].any()
+                or inside[:, -1].any() or inside[:, :, 0].any() or inside[:, :, -1].any())
+    # a point 2 m above the ceiling is not in the fluid, at either resolution
+    above = np.array([7.7, 4.5, 5.0])
+    index = np.round((above - np.array(grids.domain.origin))
+                     / np.array(grids.domain.spacing)).astype(int)
+    index = np.clip(index, 0, np.array(grids.domain.dims) - 1)
+    assert not inside[tuple(index)]
+
+
+def test_the_fill_never_joins_the_air_outside_the_room():
+    """The property that makes the domain trustworthy, at both the smoke and the production grid.
+
+    Seeded *outside* the envelope -- 0.45 m beyond either long wall -- the fill must raise: there is
+    no free region there that is not the outside air, and the outside air reaches the bounding box.
+    That is a resolution-independent statement, unlike probing the thin layer above the ceiling (at
+    96x64x32 it is thinner than a voxel; at 192x128x64 the seed sits one node from the room).
+    """
+    geo = _geometry()
+    for dims, low, high in (((96, 64, 32), 0.60, 0.67), ((192, 128, 64), 0.78, 0.84)):
+        grid = build_grids(geo, dims=dims).domain
+        room = fluid_voxels(grid, seeds=fluid_seeds(geo))
+        assert low < float(room.mean()) < high, (dims, float(room.mean()))
+        assert not (room[0].any() or room[-1].any() or room[:, 0].any()
+                    or room[:, -1].any() or room[:, :, 0].any() or room[:, :, -1].any()), dims
+        outside = [[7.7, 9.6, 1.5], [7.7, -0.6, 1.5]]
+        for seed in outside:
+            with pytest.raises(RuntimeError):
+                fluid_voxels(grid, seeds=[seed])
+
+
+def test_fluid_volume_reaches_every_inlet():
+    """Every opening has fluid within one voxel of its seed, and the seeds do not change the region.
+
+    ``fluid_seeds`` steps each opening 0.3 m along ``inward_normal``, so the seed lands in fluid by
+    construction -- which is what lets the search stay at one voxel and reject a point outside.
+    """
+    geo = _geometry()
+    grid = build_grids(geo, dims=(96, 64, 32)).domain
+    seeds = fluid_seeds(geo)
+    assert len(seeds) == 1 + len(geo.inlets) + len(geo.doors)
+    inside = fluid_voxels(grid, seeds=seeds)
+    assert np.array_equal(inside, fluid_voxels(grid, seeds=seeds[:1]))
+    for seed in seeds[1:]:
+        index = np.round((seed - np.array(grid.origin)) / np.array(grid.spacing)).astype(int)
+        index = np.clip(index, 0, np.array(grid.dims) - 1)
+        assert inside[tuple(index)]
 
 
 def test_distance_grid_round_trips(tmp_path):

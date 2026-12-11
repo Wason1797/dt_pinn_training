@@ -17,7 +17,10 @@ from typing import List, Sequence, Tuple
 
 import numpy as np
 import pyvista as pv
+import torch
 from scipy import ndimage
+from torch import nn
+from torch.nn import functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GEOMETRY_DIR = REPO_ROOT / "geometries"
@@ -407,6 +410,116 @@ def load_grids(path: Path) -> Grids:
         domain = DistanceGrid(values=data["domain_values"], origin=origin, spacing=spacing)
         mask = DistanceGrid(values=data["mask_values"], origin=origin, spacing=spacing)
     return Grids(domain=domain, mask=mask)
+
+
+def fluid_seeds(geometry: Geometry, inset: float = 0.3) -> List[np.ndarray]:
+    """Where to start the flood fill: the room centre, and each opening stepped into the room.
+
+    A patch centre sits *on* the wall plane, where the distance is zero and the node is impassable.
+    Stepping 0.3 m along ``inward_normal`` lands in fluid by construction, which is what lets
+    ``fluid_voxels`` demand a passable node with no search radius at all: a point outside the room
+    then fails loudly instead of quietly adopting the room from a neighbouring voxel.
+    """
+    seeds = [np.asarray(geometry.room.center, dtype=np.float64)]
+    for patch in geometry.inlets + geometry.doors:
+        seeds.append(patch.centre + inset * patch.inward_normal)
+    return seeds
+
+
+def fluid_voxels(grid: DistanceGrid,
+                 seeds: Sequence[Sequence[float] | np.ndarray]) -> np.ndarray:
+    """Boolean (nx, ny, nz): the free region a seed can reach without crossing the surface.
+
+    Nodes closer than half a voxel to the wall are impassable, so a fill started inside the room
+    cannot enter a column (it would have to cross the column's own wall, where the distance is zero).
+    Seeded from the room centre AND from every opening's centre, so a second enclosed space that an
+    opening touches is included too.
+
+    This replaces any inside/outside test: the export's winding is inconsistent, so an
+    orientation-based test answers *outside* for a mid-room point (§2.3).
+
+    **The impassable set is eroded by one voxel before labelling, and that is not cosmetic.** Where a
+    triangle sheet falls between two nodes, both nodes sample a distance of just over half a spacing
+    and the sheet is not sampled at all — a one-node-thick channel through the envelope. Measured on
+    this export, without the erosion the fill escapes and returns the whole box:
+
+        dims          components  passable  room   touches the bbox boundary
+        96, 64, 32    1           0.881     0.881  yes  <- leaked
+        192, 128, 64  1           0.958     0.958  yes  <- leaked
+        eroded, 96, 64, 32    1   0.881     0.634  no
+        eroded, 192, 128, 64  4   0.958     0.811  no
+
+    The eroded component is then **kept as it is, not dilated back**. Dilating by one voxel re-crosses
+    the very gap the erosion closed: measured, it merges the room with the 1–2 node air layer inside
+    the envelope, and the "domain" jumps from 0.634 to 0.826 of the box. The 1-voxel rind the erosion
+    costs is a layer the wall mask covers anyway, so the domain is the eroded room and nothing else.
+    A domain that still touches the bounding box means the fill escaped, and that raises instead of
+    being trained on.
+    """
+    structure = np.ones((3, 3, 3), dtype=np.int32)
+    passable = grid.values > 0.5 * float(np.min(grid.spacing))
+    sealed = ndimage.binary_erosion(passable, structure=structure)
+    labels, count = ndimage.label(sealed, structure=structure)
+    wanted: set[int] = set()
+    dims = np.array(grid.dims)
+    for seed in seeds:
+        index = np.round((np.asarray(seed, dtype=np.float64) - np.array(grid.origin))
+                         / np.array(grid.spacing)).astype(int)
+        index = np.clip(index, 0, dims - 1)
+        label = int(labels[tuple(int(v) for v in index)])
+        if label == 0:
+            raise RuntimeError(
+                f"seed {tuple(float(v) for v in seed)} is not inside any free region")
+        wanted.add(label)
+
+    room = np.isin(labels, sorted(wanted))
+    if count and not room.any():
+        raise RuntimeError("flood fill produced an empty domain")
+    touches = (room[0].any() or room[-1].any()
+               or room[:, 0].any() or room[:, -1].any()
+               or room[:, :, 0].any() or room[:, :, -1].any())
+    if touches:
+        raise RuntimeError(
+            "the flood fill reached the bounding box: the envelope leaked. The fill cannot be "
+            "trusted as the fluid domain -- build a finer grid or raise the impassable threshold.")
+    return room
+
+
+class FluidMask(nn.Module):
+    """``ell(x) = tanh(d_wall(x) / delta_wall)``, with ``d_wall`` trilinearly interpolated.
+
+    The interpolation is differentiable, so the mask contributes to ``d(mask)/dx`` and therefore to
+    the residual (the gate set measures exactly that). ``grid_sample`` needs coordinates in [-1, 1]
+    with ``align_corners=True``; the transform is a buffer so a checkpoint rebuilds it exactly.
+
+    **The volume is stored transposed, and that is not cosmetic.** A 5-D volume is
+    ``(N, C, D, H, W)`` while the last axis of the sampling grid is ``(x, y, z)`` = ``(W, H, D)``, so
+    storing ``values`` as ``(nx, ny, nz)`` would map the query's ``x`` onto the ``nz`` axis. Measured
+    on a synthetic ``(4, 5, 6)`` volume holding ``100*i + 10*j + k``: the direct layout returns
+    **201.67** at node (1, 2, 3) where the value is **123.0**, and the transposed layout returns
+    123.0 exactly. A symmetric test volume hides this; a room 15.5 x 9.2 x 3.1 m does not.
+    """
+
+    def __init__(self, grid: DistanceGrid, delta_wall: float) -> None:
+        super().__init__()
+        volume = torch.as_tensor(grid.values, dtype=torch.float32).permute(2, 1, 0)  # (nz, ny, nx)
+        self.register_buffer("values", volume[None, None])       # (1, 1, nz, ny, nx): W=nx, H=ny
+        self.register_buffer("origin", torch.tensor(grid.origin, dtype=torch.float32))
+        self.register_buffer("spacing", torch.tensor(grid.spacing, dtype=torch.float32))
+        self.register_buffer("dims", torch.tensor(grid.dims, dtype=torch.float32))   # (nx, ny, nz)
+        self.delta_wall = float(delta_wall)
+
+    def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
+        """(N, 3) metres in (x, y, z) -> (N, 1) metres. Same axis order as ``dims``/``spacing``."""
+        unit = (coords - self.origin.to(coords.dtype)) / (
+            (self.dims.to(coords.dtype) - 1.0) * self.spacing.to(coords.dtype))
+        sample = (2.0 * unit - 1.0).reshape(1, 1, 1, -1, 3)
+        values = F.grid_sample(self.values.to(coords.dtype), sample, mode="bilinear",
+                               align_corners=True, padding_mode="border")
+        return values.reshape(-1, 1).clamp_min(0.0)
+
+    def forward(self, coords: torch.Tensor) -> torch.Tensor:
+        return torch.tanh(self.wall_distance(coords) / self.delta_wall)
 
 
 # ---------------------------------------------------------------------------
