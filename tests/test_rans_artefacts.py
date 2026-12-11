@@ -1,0 +1,282 @@
+"""Phase 8: the stage plan, the artefacts it writes, checkpoints and the audit."""
+
+from __future__ import annotations
+
+import csv
+from functools import lru_cache
+
+import numpy as np
+import pyvista as pv
+import torch
+from torch import nn
+
+from training.rans_train import (
+    GEOMETRY_DIR,
+    LOSS_KEYS,
+    FluidMask,
+    ModifiedFourierNet,
+    RunConfig,
+    Stage,
+    SampleConfig,
+    audit_field,
+    build_grids,
+    evaluate,
+    export_snapshot,
+    fluid_seeds,
+    fluid_voxels,
+    load_checkpoint,
+    load_geometry,
+    parse_args,
+    plan_stages,
+    plot_losses,
+    reference_scales,
+    save_checkpoint,
+    scalar_losses,
+    stage_keys,
+    stage_points,
+    to_features,
+    write_pvd,
+)
+
+DTYPE = torch.float64
+
+
+@lru_cache(maxsize=1)
+def _scene():
+    geometry = load_geometry(GEOMETRY_DIR)
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    grids = build_grids(geometry, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    return geometry, scales, grids, fluid
+
+
+def _stage(label: str = "window 1", window: int = 1, iterations: int = 10, lr: float = 1e-3,
+           transient: bool = True, parameterised: bool = False,
+           points: SampleConfig | None = None) -> Stage:
+    return Stage(label=label, window=window, iterations=iterations, lr=lr, transient=transient,
+                 parameterised=parameterised,
+                 points=points if points is not None else stage_points(RunConfig())[0])
+
+
+def _network(n_f: int = 8, width: int = 16, layers: int = 2) -> ModifiedFourierNet:
+    torch.manual_seed(0)
+    return ModifiedFourierNet(n_f=n_f, width=width, layers=layers).to(DTYPE)
+
+
+# --------------------------------------------------------------------------- the stage plan
+
+
+def test_the_plan_is_three_windows_then_one_steady_stage():
+    stages = plan_stages(RunConfig())
+    assert len(stages) == 4
+    assert [stage.window for stage in stages] == [1, 2, 3, 0]
+    assert [stage.transient for stage in stages] == [True, True, True, False]
+    assert [stage.parameterised for stage in stages] == [False, False, False, True]
+    assert [stage.iterations for stage in stages] == [80_000, 40_000, 50_000, 120_000]
+    assert [stage.lr for stage in stages] == [1e-3, 5e-4, 5e-4, 5e-4]
+    assert sum(stage.iterations for stage in stages) == 290_000
+
+
+def test_only_the_first_stage_runs_at_the_coarse_budget():
+    config = RunConfig()
+    coarse, fine, steady = stage_points(config)
+    assert coarse.n_interior == round(config.points_interior * config.coarse_factor)
+    assert coarse.n_per_window == round(config.points_per_window * config.coarse_factor)
+    assert fine.n_interior == config.points_interior
+    assert steady.n_interior == config.points_interior
+    assert coarse.n_ic > 0 and steady.n_ic == 0
+
+
+def test_every_stage_of_the_plan_carries_the_sealed_term():
+    for stage in plan_stages(RunConfig()):
+        assert "sealed" in stage_keys(stage)
+    assert len(stage_keys(plan_stages(RunConfig())[0])) == len(LOSS_KEYS) == 9
+    assert len(stage_keys(plan_stages(RunConfig())[3])) == 8
+
+
+def test_smoke_overrides_every_length_and_keeps_a_grid_that_can_hold_the_wall():
+    config = parse_args(["--smoke"])
+    assert [stage.iterations for stage in plan_stages(config)] == [20, 20, 20, 20]
+    # 48x32x16 gives a 0.39 m voxel, the eroded fill comes back empty and fluid_voxels raises
+    assert config.grid_dims == (96, 64, 32)
+
+
+def test_a_max_iters_override_applies_to_all_four_stages():
+    config = parse_args(["--max-iters", "200"])
+    assert [stage.iterations for stage in plan_stages(config)] == [200] * 4
+
+
+# --------------------------------------------------------------------------- the sealed term
+
+
+def _residuals(**overrides) -> dict:
+    residuals = {
+        "momentum": torch.zeros(4, 3, dtype=DTYPE),
+        "continuity": torch.zeros(4, dtype=DTYPE),
+        "windows": torch.zeros(4, 3, dtype=DTYPE),
+        "doors": torch.zeros(4, 3, dtype=DTYPE),
+        "flux": torch.zeros(4, dtype=DTYPE),
+    }
+    residuals.update(overrides)
+    return residuals
+
+
+def test_the_sealed_term_is_the_mean_velocity_over_the_panes():
+    sealed = torch.tensor([[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+                          dtype=DTYPE)
+    assert float(scalar_losses(_residuals(sealed=sealed), _stage())["sealed"]) == (0.3 + 0.4) / 4
+
+
+def test_air_through_a_sealed_pane_costs_more_than_still_air():
+    still = scalar_losses(_residuals(sealed=torch.zeros(4, 3, dtype=DTYPE)), _stage())
+    moving = scalar_losses(
+        _residuals(sealed=torch.full((4, 3), 0.1, dtype=DTYPE)), _stage())
+    assert float(sum(moving.values())) > float(sum(still.values()))
+
+
+def test_a_batch_without_closed_points_has_no_sealed_term():
+    assert "sealed" not in scalar_losses(_residuals(), _stage())
+
+
+# --------------------------------------------------------------------------- artefacts
+
+
+def test_the_loss_plot_is_written_and_a_missing_term_becomes_a_gap(tmp_path):
+    history = tmp_path / "loss_history.csv"
+    header = ["iteration", "stage", "window", "seconds", "lr", "total", "stage_start"] + \
+             [f"L_{key}" for key in LOSS_KEYS] + [f"w_{key}" for key in LOSS_KEYS]
+    with history.open("w", newline="") as handle:
+        writer = csv.writer(handle)
+        writer.writerow(header)
+        for iteration in (5, 10, 15):
+            row = [iteration, 1 if iteration < 15 else 4, 1, 1.0, 5e-4, 10.0 / iteration,
+                   int(iteration == 5)]
+            row += [1.0 / iteration] * len(LOSS_KEYS)
+            if iteration == 15:
+                row[6 + LOSS_KEYS.index("ic")] = 0.0      # the steady stage has no ic
+            row += [1.0] * len(LOSS_KEYS)
+            writer.writerow(row)
+
+    target = tmp_path / "loss.png"
+    plot_losses(history, target)
+    assert target.exists() and target.stat().st_size > 5_000
+
+
+def test_an_empty_history_draws_nothing_instead_of_crashing(tmp_path):
+    history = tmp_path / "loss_history.csv"
+    history.write_text("iteration,total\n")
+    plot_losses(history, tmp_path / "loss.png")
+    assert not (tmp_path / "loss.png").exists()
+
+
+def test_a_snapshot_carries_the_seven_physical_arrays(tmp_path):
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    target = export_snapshot(_network(), mask, scales, grids.mask, fluid, (48, 32, 16),
+                             np.full((1, 6), 0.5), 300.0, tmp_path / "snap.vtu")
+    cloud = pv.read(target)
+    assert isinstance(cloud, pv.UnstructuredGrid)
+    assert cloud.n_points > 1_000
+    for name in ("velocity_u", "velocity_v", "velocity_w", "velocity_magnitude", "pressure",
+                 "pressure_pa", "eddy_viscosity", "time_s"):
+        assert name in cloud.point_data, name
+    speed: np.ndarray = np.asarray(cloud["velocity_magnitude"], dtype=np.float64)
+    pressure_pa: np.ndarray = np.asarray(cloud["pressure_pa"], dtype=np.float64)
+    assert float(speed.min()) >= 0.0
+    assert float(np.abs(pressure_pa).max()) < 1_000.0, "Pa, not the dimensionless pressure"
+
+
+def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
+    target = tmp_path / "flow.pvd"
+    write_pvd(target, [(20.0, "inference/iter_000020.vtu"), (40.0, "inference/iter_000040.vtu")])
+    text = target.read_text()
+    assert text.index("iter_000020.vtu") < text.index("iter_000040.vtu")
+    assert text.count("<DataSet") == 2
+
+
+# --------------------------------------------------------------------------- checkpoints
+
+
+def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
+    geometry, scales, grids, _ = _scene()
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)
+    config = RunConfig(tag="roundtrip", max_iters=20)
+    target = save_checkpoint(tmp_path / "model.pth", model, mask, config, scales, 1, 42, [])
+
+    loaded_model, loaded_mask, loaded_config, payload = load_checkpoint(target)
+    for name, left in model.state_dict().items():
+        assert torch.equal(left, loaded_model.state_dict()[name]), name
+    saved_values, loaded_values = mask.values, loaded_mask.values
+    assert isinstance(saved_values, torch.Tensor) and isinstance(loaded_values, torch.Tensor)
+    assert torch.allclose(saved_values, loaded_values)
+    assert tuple(loaded_mask.origin) == tuple(mask.origin)
+    assert loaded_config.tag == "roundtrip"
+    assert loaded_config.grid_dims == config.grid_dims
+    assert loaded_config.window_edges == config.window_edges
+    assert payload["iteration"] == 42 and payload["stage_index"] == 1
+
+
+def test_a_resumed_model_reproduces_the_field_it_was_saved_with(tmp_path):
+    geometry, scales, grids, _ = _scene()
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)
+    points = np.array([[7.7, 4.5, 1.5], [3.0, 6.0, 2.0]])
+    features = to_features(points, np.full((2, 1), 1.0), np.full((2, 6), 0.5), scales).to(DTYPE)
+
+    with torch.no_grad():
+        before = evaluate(model, mask, features, scales, transient=False, need_jacobian=False,
+                          need_laplacian=False).uvw
+    target = save_checkpoint(tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, [])
+    loaded, loaded_mask, _, _ = load_checkpoint(target)
+    with torch.no_grad():
+        after = evaluate(loaded, loaded_mask, features, scales, transient=False,
+                         need_jacobian=False, need_laplacian=False).uvw
+    assert torch.allclose(before, after, atol=1e-12)
+
+
+# --------------------------------------------------------------------------- the audit
+
+
+class _Blind(nn.Module):
+    """Ignores the window speeds: the failure A6 exists to catch."""
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        x = features[:, 0:1]
+        return torch.cat([torch.full_like(x, 2.0), torch.full_like(x, 0.5),
+                          torch.full_like(x, 0.1), torch.zeros_like(x)], dim=1)
+
+
+class _Listen(nn.Module):
+    """Velocity proportional to the mean window speed: a field that does listen."""
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        speed = features[:, 4:].mean(dim=1, keepdim=True) + 0.1
+        return torch.cat([speed, speed * 0.5, speed * 0.1, torch.zeros_like(speed)], dim=1)
+
+
+def _audit(behaviour: nn.Module) -> dict:
+    geometry, scales, grids, fluid = _scene()
+    model = _network()
+    model.forward = behaviour.forward
+    return audit_field(model, FluidMask(grids.mask, 0.12).to(DTYPE), scales, geometry,
+                       grids.mask, fluid, RunConfig(), samples=200)
+
+
+def test_the_audit_catches_a_parameter_blind_field():
+    blind, listening = _audit(_Blind()), _audit(_Listen())
+    assert blind["A6_sensitivity_mean"] < 1e-9
+    assert listening["A6_sensitivity_mean"] > 0.05
+
+
+def test_the_audit_reports_every_number_it_promises():
+    numbers = _audit(_Listen())
+    for key in ("A1_flux_ratio", "A2_sealed_mask_mean", "A2_sealed_normal_speed",
+                "A3_quiescent_max_speed", "A4_divergence_ratio", "A5_wall_slope",
+                "A6_sensitivity_mean", "A6_sensitivity_min", "A7_jet_ratio_mean",
+                "A7_jet_ratio_min", "A8_door0_share", "A8_door1_share", "A8_door_share_spread"):
+        assert key in numbers, key
+
+
+def test_the_audit_finds_a_wall_layer_to_fit():
+    """A5 samples the distance grid, not the eroded fill: the band must contain points."""
+    numbers = _audit(_Listen())
+    assert numbers["A5_wall_slope"] == numbers["A5_wall_slope"], "A5 came back nan"

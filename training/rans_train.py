@@ -8,9 +8,13 @@ Run:
 from __future__ import annotations
 
 import argparse
+import copy
+import csv
 import json
 import logging
 import math
+import signal
+import sys
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -117,8 +121,11 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         cfg = replace(cfg, lr=args.lr)
     if args.smoke:
         cfg = replace(
-            cfg, max_iters=cfg.max_iters or 20, grid_dims=(48, 32, 16),
-            inference_dims=(32, 24, 12), points_interior=600, points_per_window=120,
+            # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
+            # eroded fill comes back empty at that size (fluid_voxels raises rather than silently
+            # returning nothing). 96x64x32 is the coarsest grid measured to hold the room.
+            cfg, max_iters=cfg.max_iters or 20, grid_dims=(96, 64, 32),
+            inference_dims=(48, 32, 16), points_interior=600, points_per_window=120,
             points_per_door=60, points_ic=60, batch_mu=2,
             inference_every=20, progress_every=20, plot_every=5, snapshot_every=20, rar_every=10,
             rar_pool=400,
@@ -1155,10 +1162,12 @@ def plot_training_setup(geometry: Geometry, scales: Scales, interior: np.ndarray
         thin = max(1, len(coords) // 3000)
         cloud.scatter(coords[::thin, 0], coords[::thin, 1], coords[::thin, 2], s=2,
                       c=speed[::thin], cmap="viridis", vmin=0.0, vmax=speed_max)
-        cloud.set_title("3-D cloud, coloured by speed")
+        # the same lattice the plan view draws, seen in perspective: calling it a "cloud" implied a
+        # volume sample, and a reader would take the gaps for slow air rather than missing points
+        cloud.set_title("3-D view of the prediction plane (same data as the plan view)")
     else:
         cloud.scatter(interior[::20, 0], interior[::20, 1], interior[::20, 2], s=1, c="0.6")
-        cloud.set_title("3-D cloud")
+        cloud.set_title("3-D cloud (%d sample points)" % len(interior))
     cloud.set_xlabel("x [m]")
     cloud.set_ylabel("y [m]")
     cloud.set_zlabel("z [m]")
@@ -1233,6 +1242,11 @@ class ModifiedFourierNet(nn.Module):
                  width: int = 256, layers: int = 6, fourier_spatial: float = 3.0,
                  fourier_parameter: float = 0.5, seed: int = 0) -> None:
         super().__init__()
+        # kept as attributes so a checkpoint can rebuild the shape without a config
+        self.in_features = int(in_features)
+        self.n_f = int(n_f)
+        self.width = int(width)
+        self.layers = int(layers)
         generator = torch.Generator().manual_seed(int(seed))
         frequencies = torch.empty(in_features, n_f)
         frequencies[:3] = (torch.rand(3, n_f, generator=generator) * 2 - 1) * fourier_spatial
@@ -1334,6 +1348,12 @@ def evaluate(model: nn.Module, mask_module: FluidMask, features: torch.Tensor, s
     if need_laplacian and not need_jacobian:
         raise ValueError("need_laplacian=True requires need_jacobian=True: the Laplacian is built "
                          "from the Jacobian, so asking for it alone would quietly compute both")
+    if need_jacobian and not torch.is_grad_enabled():
+        # the cryptic failure this replaces is "element 0 of tensors does not require grad", raised
+        # from inside autograd three frames away from the caller that wrapped the call in no_grad
+        raise RuntimeError("evaluate(need_jacobian=True) inside torch.no_grad(): a derivative needs a "
+                           "graph. Wrap the call in torch.enable_grad() or pass "
+                           "need_jacobian=False, need_laplacian=False")
     x_tilde = features[:, :3].detach().clone().requires_grad_(True)
     tau = features[:, 3:4].detach().clone()
     if transient:
@@ -1585,6 +1605,7 @@ class Batch:
     aperture_low: torch.Tensor        # (8, 3)
     aperture_high: torch.Tensor       # (8, 3)
     in_plane: torch.Tensor            # (8, 3) bool
+    closed: torch.Tensor | None = None  # (Nc, 10) the two sealed panes, target velocity zero
 
 
 @dataclass
@@ -1600,7 +1621,8 @@ class Stage:
     points: SampleConfig
 
 
-LOSS_KEYS = ("momentum_x", "momentum_y", "momentum_z", "continuity", "windows", "doors", "flux", "ic")
+LOSS_KEYS = ("momentum_x", "momentum_y", "momentum_z", "continuity", "windows", "doors", "flux",
+             "sealed", "ic")
 
 
 def scalar_losses(residuals: Dict[str, torch.Tensor], stage: Stage) -> Dict[str, torch.Tensor]:
@@ -1609,6 +1631,10 @@ def scalar_losses(residuals: Dict[str, torch.Tensor], stage: Stage) -> Dict[str,
     Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
     L1 norm over the three components (a boundary that is 0.1 m/s wrong everywhere must not be worth
     less than one that is 1 m/s wrong in one place); flux is a mean square over the batch.
+
+    ``sealed`` is the two closed end panels, whose target is zero velocity. It is a term of its own
+    because the mask cannot be relied on to hold them: its mean over a sealed pane is 0.02 at
+    96x64x32 but 0.23 at 128x96x48, so the panes are told to be still rather than assumed still.
     """
     momentum = residuals["momentum"]
     losses: Dict[str, torch.Tensor] = {
@@ -1620,6 +1646,8 @@ def scalar_losses(residuals: Dict[str, torch.Tensor], stage: Stage) -> Dict[str,
         "doors": residuals["doors"].abs().sum(dim=1).mean(),
         "flux": residuals["flux"].pow(2).mean(),
     }
+    if "sealed" in residuals:
+        losses["sealed"] = residuals["sealed"].abs().sum(dim=1).mean()
     if stage.transient and "ic" in residuals:
         losses["ic"] = residuals["ic"].abs().sum(dim=1).mean()
     return losses
@@ -1762,6 +1790,13 @@ def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales
         door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
         batch.areas_m2, batch.inward, batch.outward, scales.l_ref)
 
+    if batch.closed is not None and len(batch.closed) > 0:
+        # the two sealed end panels: zero velocity, no derivatives. transient=False is deliberate:
+        # the target is zero at every instant, so du/dtau on these points would be three wasted passes.
+        sealed_field = evaluate(model, mask_module, batch.closed, scales, False,
+                                need_jacobian=False, need_laplacian=False)
+        residuals["sealed"] = sealed_field.uvw
+
     if stage.transient and batch.initial is not None and batch.previous is not None:
         ic_field = evaluate(model, mask_module, batch.initial, scales, transient=False,
                             need_jacobian=False, need_laplacian=False)
@@ -1773,3 +1808,652 @@ def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales
     row.update({key: float(value.detach()) for key, value in terms.items()})
     row["weights_after"] = balancer.update({key: value.detach() for key, value in terms.items()})
     return total, row
+
+
+# ---------------------------------------------------------------------------
+# The training loop and its artefacts (Phase 8)
+# ---------------------------------------------------------------------------
+
+
+def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig, SampleConfig]:
+    """(COARSE, FINE, STEADY), all derived from the config so ``--smoke`` reaches them.
+
+    ``coarse_factor = 0.25`` reproduces the spec's 8 000-point stage 1 from a 32 000-point stage 2-3.
+    Module-level constants would silently run 19 200 points under ``--smoke``, and the smoke run would
+    then take hours.
+    """
+    def scaled(factor: float, with_ic: bool) -> SampleConfig:
+        return SampleConfig(
+            n_interior=max(4, round(cfg.points_interior * factor)),
+            n_per_window=max(4, round(cfg.points_per_window * factor)),
+            n_per_door=max(4, round(cfg.points_per_door * factor)),
+            n_ic=max(4, round(cfg.points_ic * factor)) if with_ic else 0,
+        )
+    return scaled(cfg.coarse_factor, True), scaled(1.0, True), scaled(1.0, False)
+
+
+def plan_stages(cfg: RunConfig) -> List[Stage]:
+    """The four stages: three transient windows over the horizon, then the steady sweep.
+
+    window 1  [0, 15] s   ``stage1_w1`` steps, mu = 0.5*1, ramp tanh(5 tau), lr 1e-3, COARSE
+    window 2  [15, 75] s  ``stage1_w2`` steps, IC from window 1,                       lr 5e-4, COARSE
+    window 3  [75, 300] s ``stage2_w3`` steps, IC from window 2,                       lr 5e-4, FINE
+    steady    t = 300 s   ``stage3`` steps, no transient term, mu over [0,1]^6,        lr 5e-4, FINE
+
+    Windows 1-3 are all transient: each has its own initial condition and ``alpha = 1`` with its own
+    ``d_tau``. Only the fourth stage drops the transient term and the ``ic`` loss. There is no fifth
+    stage: this run is data-free, so nothing external exists to compare against -- T-42's audit is
+    what replaces the spec's OpenFOAM comparison.
+    """
+    coarse, fine, steady = stage_points(cfg)
+    lengths = [cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3]
+    if cfg.max_iters > 0:
+        lengths = [cfg.max_iters] * 4
+    lrs = [1e-3, 5e-4, 5e-4, 5e-4]
+    points = [coarse, coarse, fine, steady]
+    labels = ["window 1 [0, 15] s", "window 2 [15, 75] s", "window 3 [75, 300] s", "steady t = 300 s"]
+    stages: List[Stage] = []
+    for index, (label, length, lr, budget) in enumerate(zip(labels, lengths, lrs, points)):
+        window = index + 1 if index < 3 else 0
+        stages.append(Stage(label=label, window=window, iterations=int(length), lr=float(lr),
+                            transient=index < 3, parameterised=index == 3, points=budget))
+    return stages
+
+
+def stage_keys(stage: Stage) -> List[str]:
+    """The loss terms this stage weights. Steady drops ``ic``, so K falls from 9 to 8."""
+    return [key for key in LOSS_KEYS if key != "ic" or stage.transient]
+
+
+def resolve_device(requested: str) -> str:
+    """``auto`` -> mps, then cuda, then cpu. Recorded in the config and the manifest."""
+    if requested != "auto":
+        return requested
+    if torch.backends.mps.is_available():
+        return "mps"
+    if torch.cuda.is_available():
+        return "cuda"
+    return "cpu"
+
+
+def dtype_for(device: str) -> torch.dtype:
+    """float64 on CPU (the physics), float32 on the accelerators -- MPS refuses float64 outright."""
+    return torch.float64 if device == "cpu" else torch.float32
+
+
+def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, grids: Grids,
+               fluid: np.ndarray, scales: Scales, stage: Stage, rng: np.random.Generator,
+               previous_model: nn.Module | None) -> Batch:
+    """Assemble one step's batch from the samplers.
+
+    ``previous_model`` is the frozen copy of the network at the end of the last window; the ``ic``
+    rows are the same interior points at tau = 0, and their target is that frozen copy evaluated at
+    tau = 1 on a fresh draw. Window 1 passes ``None``, which means the zero field.
+    """
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    config = stage.points
+    geometry_arrays = batch_geometry(geometry)
+    batch_mu = 8 if stage.parameterised else 1
+    sampled = sample_interior(config.n_interior, grids.mask, fluid, geometry, rng)
+    tau_interior = np.full((len(sampled.points), 1), 0.5)
+    mu_interior = (rng.random((len(sampled.points), 6)) if stage.parameterised
+                   else np.full((len(sampled.points), 6), 0.5))
+    interior = to_features(sampled.points, tau_interior, mu_interior, scales).to(
+        device=device, dtype=dtype)
+
+    mu = rng.random((batch_mu, 6)) if stage.parameterised else np.full((batch_mu, 6), 0.5)
+    tau_window = rng.random((batch_mu, 1))
+    window_columns = []
+    for patch in geometry.inlets:
+        points = sample_patch(patch, batch_mu * config.n_per_window, rng)
+        rows = np.repeat(mu, config.n_per_window, axis=0)
+        taus = np.repeat(tau_window, config.n_per_window, axis=0)
+        window_columns.append(to_features(points, taus, rows, scales)
+                              .reshape(batch_mu, config.n_per_window, 10))
+    doors_columns = []
+    for patch in geometry.doors:
+        points = sample_patch(patch, batch_mu * config.n_per_door, rng)
+        rows = np.repeat(mu, config.n_per_door, axis=0)
+        taus = np.repeat(tau_window, config.n_per_door, axis=0)
+        doors_columns.append(to_features(points, taus, rows, scales)
+                             .reshape(batch_mu, config.n_per_door, 10))
+
+    closed_points = np.concatenate([sample_patch(patch, 200, rng)
+                                    for patch in geometry.closed_windows])
+    closed = to_features(closed_points, np.full((len(closed_points), 1), 0.5),
+                         np.full((len(closed_points), 6), 0.5), scales).to(
+        device=device, dtype=dtype)
+
+    initial = None
+    previous = None
+    if stage.transient and config.n_ic > 0:
+        ic_points = sample_interior(config.n_ic, grids.mask, fluid, geometry, rng).points
+        ic_mu = (rng.random((len(ic_points), 6)) if stage.parameterised
+                 else np.full((len(ic_points), 6), 0.5))
+        initial = to_features(ic_points, np.zeros((len(ic_points), 1)), ic_mu, scales).to(
+            device=device, dtype=dtype)
+        if previous_model is None:
+            previous = torch.zeros(len(ic_points), 3, device=device, dtype=dtype)
+        else:
+            with torch.no_grad():
+                at_end = to_features(ic_points, np.ones((len(ic_points), 1)), ic_mu, scales)
+                previous = evaluate(previous_model, mask_module, at_end.to(device=device,
+                                                                          dtype=dtype),
+                                    scales, transient=False, need_jacobian=False,
+                                    need_laplacian=False).uvw.detach()
+
+    return Batch(
+        interior=interior,
+        windows=torch.stack(window_columns, dim=1).to(device=device, dtype=dtype),
+        doors=torch.stack(doors_columns, dim=1).to(device=device, dtype=dtype),
+        initial=initial, previous=previous,
+        mu=torch.as_tensor(mu, device=device, dtype=dtype),
+        point_counts=(config.n_per_window, config.n_per_door),
+        closed=closed,
+        **{key: value.to(device=device) for key, value in geometry_arrays.items()})
+
+
+def plot_losses(history_path: Path, path: Path) -> None:
+    """Semilog plot of every term and the total, with the stage boundaries drawn.
+
+    Rewritten in place every ``plot_every`` steps, so it is always the current picture and never a
+    growing file on disk.
+    """
+    import csv as _csv
+
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    with Path(history_path).open() as handle:
+        rows = list(_csv.DictReader(handle))
+    if not rows:
+        return
+    iterations = [int(row["iteration"]) for row in rows]
+    keys = [key for key in rows[0] if key.startswith("L_")]
+
+    fig, axis = plt.subplots(figsize=(11, 6), dpi=110)
+    axis.semilogy(iterations, [float(row["total"]) for row in rows], color="0.15", lw=2.2,
+                  label="total")
+    for key in keys:
+        # a term the stage does not have is written as 0: plot it as a gap, not as 1e-16, or the
+        # steady stage looks as though the initial-condition loss were being driven to nothing
+        values = [float(row[key]) if float(row[key]) > 0.0 else float("nan") for row in rows]
+        if all(np.isnan(values)):
+            continue
+        axis.semilogy(iterations, values, lw=1.1, label=key[2:])
+    for row in rows:
+        if row.get("stage_start") == "1":
+            axis.axvline(int(row["iteration"]), color="0.6", ls=":", lw=1.0)
+    axis.set_xlabel("iteration")
+    axis.set_ylabel("loss (mean square / mean L1, weighted sum for total)")
+    axis.set_title("training: every term, every stage boundary")
+    axis.grid(alpha=0.25)
+    axis.legend(fontsize=7, ncol=2, loc="lower left")
+    fig.tight_layout()
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
+
+
+def export_snapshot(model: nn.Module, mask_module: FluidMask, scales: Scales, grid: DistanceGrid,
+                    fluid: np.ndarray, dims: Tuple[int, int, int], mu: np.ndarray | torch.Tensor,
+                    t_seconds: float, path: Path) -> Path:
+    """Interior points of a coarse grid -> ``.vtu`` with seven point arrays.
+
+    ``velocity_u/v/w`` and ``velocity_magnitude`` in m/s, ``pressure`` dimensionless,
+    ``pressure_pa`` = p~ * rho * U_ref^2 (rho = 1.204 kg/m^3, so one atmosphere of room pressure is
+    about 188 Pa at U_ref = 12.51 m/s) and ``eddy_viscosity`` in m^2/s. The two physical arrays are
+    what make a snapshot readable without knowing the non-dimensionalisation.
+    """
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    nodes = np.argwhere(fluid)
+    # a coarse lattice over the fluid, not the training batch
+    stride = max(1, int(round(len(nodes) / 40_000)))
+    nodes = nodes[::stride]
+    points = np.array(grid.origin) + nodes * np.array(grid.spacing)
+    tau = np.full((len(points), 1), 1.0)
+    mu_rows = np.repeat(np.asarray(mu).reshape(1, 6), len(points), axis=0)
+    features = to_features(points, tau, mu_rows, scales).to(device=device, dtype=dtype)
+
+    model.eval()
+    with torch.no_grad():
+        field = evaluate(model, mask_module, features, scales, transient=False,
+                         need_jacobian=False, need_laplacian=False)
+        velocity = field.uvw.detach().cpu().numpy() * scales.u_ref
+        pressure = field.pressure.detach().cpu().numpy().ravel()
+        turbulence = eddy_viscosity(field.uvw, field.wall_distance, scales.h_room,
+                                    scales.l_ref).detach().cpu().numpy().ravel()
+    model.train()
+
+    rho = 1.204
+    # a point cloud is a PolyData, which refuses a .vtu name: cast it to an UnstructuredGrid with one
+    # vertex cell per point so the file is the .vtu the run directory promises (and ParaView reads)
+    cloud = pv.PolyData(points).cast_to_unstructured_grid()
+    cloud["velocity_u"] = velocity[:, 0]
+    cloud["velocity_v"] = velocity[:, 1]
+    cloud["velocity_w"] = velocity[:, 2]
+    cloud["velocity_magnitude"] = np.linalg.norm(velocity, axis=1)
+    cloud["pressure"] = pressure
+    cloud["pressure_pa"] = pressure * rho * scales.u_ref ** 2
+    cloud["eddy_viscosity"] = turbulence * scales.u_ref * scales.l_ref
+    cloud["time_s"] = np.full(len(points), float(t_seconds))
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    cloud.save(path)
+    return path
+
+
+def write_pvd(path: Path, entries: Sequence[Tuple[float, str]]) -> None:
+    """A ParaView collection: one ``DataSet`` per snapshot, in time order."""
+    import xml.sax.saxutils as saxutils
+
+    parts = ['<?xml version="1.0"?>', '<VTKFile type="Collection" version="0.1">', "  <Collection>"]
+    for moment, dataset in entries:
+        parts.append('    <DataSet timestep="%f" group="" part="0" file="%s"/>'
+                     % (float(moment), saxutils.escape(str(dataset))))
+    parts += ["  </Collection>", "</VTKFile>"]
+    Path(path).write_text("\n".join(parts) + "\n")
+
+
+def save_checkpoint(path: Path, model: nn.Module, mask_module: FluidMask, cfg: RunConfig,
+                    scales: Scales, stage_index: int, iteration: int,
+                    history: Sequence[Dict[str, float]]) -> Path:
+    """Everything needed to resume: weights, the mask's buffers, the config, the position.
+
+    The mask's volume is stored in its **physical** ``(nx, ny, nz)`` layout, not as the transposed
+    5-D buffer the module samples from: ``FluidMask`` transposes on construction, so saving the buffer
+    and feeding it back through ``DistanceGrid`` permutes it a second time and the rebuild dies with
+    "number of dimensions in the tensor input does not match the length of the desired ordering".
+    """
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    volume = mask_module.values
+    if not isinstance(volume, torch.Tensor):
+        raise TypeError("FluidMask.values must be a tensor buffer")
+    torch.save({
+        "model": model.state_dict(),
+        "model_shape": {"n_f": getattr(model, "n_f", cfg.n_f), "width": getattr(model, "width",
+                                                                               cfg.width),
+                        "layers": getattr(model, "layers", cfg.layers),
+                        "in_features": getattr(model, "in_features", 10)},
+        "mask": {"values": volume.detach().cpu()[0, 0].permute(2, 1, 0),
+                 "origin": mask_module.origin.detach().cpu(),
+                 "spacing": mask_module.spacing.detach().cpu(),
+                 "dims": mask_module.dims.detach().cpu(),
+                 "delta_wall": float(mask_module.delta_wall)},
+        "config": {key: (str(value) if isinstance(value, Path) else value)
+                   for key, value in asdict(cfg).items()},
+        "scales": {"centre": np.asarray(scales.centre), "l_ref": scales.l_ref,
+                   "u_ref": scales.u_ref, "re_0": scales.re_0, "u_max": scales.u_max,
+                   "window_edges": list(scales.window_edges), "d_tau": list(scales.d_tau),
+                   "h_room": scales.h_room, "delta_wall": scales.delta_wall,
+                   "delta_frame": scales.delta_frame, "delta_backflow": scales.delta_backflow},
+        "stage_index": int(stage_index),
+        "iteration": int(iteration),
+        "history": list(history)[-50:],
+    }, path)
+    return path
+
+
+def load_checkpoint(path: Path, device: str = "cpu") -> Tuple[ModifiedFourierNet, FluidMask,
+                                                             RunConfig, Dict]:
+    """Rebuild model and mask from the checkpoint alone; verify in/out features."""
+    payload = torch.load(Path(path), map_location=device, weights_only=False)
+    shape = payload["model_shape"]
+    # cast to the dtype that was saved, not to a default: a float64 mask compared against a float32
+    # rebuild fails with "Double did not match Float", and training a float32 model on a float64
+    # residual silently promotes every batch
+    model_dtype = next(iter(payload["model"].values())).dtype
+    model = ModifiedFourierNet(n_f=shape["n_f"], width=shape["width"], layers=shape["layers"],
+                               in_features=shape["in_features"]).to(device=device,
+                                                                    dtype=model_dtype)
+    model.load_state_dict(payload["model"])
+    mask_data = payload["mask"]
+    grid = DistanceGrid(values=mask_data["values"].numpy(),
+                        origin=tuple(float(v) for v in mask_data["origin"]),
+                        spacing=tuple(float(v) for v in mask_data["spacing"]))
+    mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
+        device=device, dtype=mask_data["values"].dtype)
+    config_values = dict(payload["config"])
+    config_values["geometry_dir"] = Path(config_values["geometry_dir"])
+    config_values["window_edges"] = tuple(config_values["window_edges"])
+    config_values["grid_dims"] = tuple(config_values["grid_dims"])
+    config_values["inference_dims"] = tuple(config_values["inference_dims"])
+    config = RunConfig(**config_values)
+    return model, mask_module, config, payload
+
+
+def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geometry: Geometry,
+                grid: DistanceGrid, fluid: np.ndarray, cfg: RunConfig,
+                samples: int = 3000) -> Dict[str, float]:
+    """Integral and asymptotic checks on the trained field. Every number goes to ``audit.json``.
+
+    A1 mass balance   Q_out/Q_in over the eight patches at mu = 0.5*1, t = 300 s
+    A2 leakage        mean mask and mean |u.n| on the two closed end panels
+    A3 quiescence     max |u| at mu = 0, t = 300 s
+    A4 divergence     volume integral of |div u|, normalised by U_ref/L_ref
+    A5 wall slope     slope of log(|u| + 1e-8) against log d over d in [0.05, 0.12] m
+    A6 sensitivity    field change between mu_k = 0.2 and mu_k = 1 on inlet k alone
+    A7 jet momentum   flux-weighted mean speed at each inlet, divided by c_k
+    A8 door split     share of Q_out through each door, and its spread over 20 random mu
+
+    No reference data is involved: this bounds what the field *is*, and makes no claim about what
+    the room *does*.
+    """
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    rng = np.random.default_rng(cfg.seed)
+
+    def field_at(points: np.ndarray, mu_rows: np.ndarray, tau_value: float,
+                 need_jacobian: bool = False):
+        features = to_features(points, np.full((len(points), 1), tau_value), mu_rows, scales)
+        # a Jacobian needs a graph, and no_grad would leave uvw without one: the audit's A4 is the only
+        # caller that asks, and it must build the graph it differentiates.
+        context = torch.enable_grad() if need_jacobian else torch.no_grad()
+        with context:
+            return evaluate(model, mask_module, features.to(device=device, dtype=dtype), scales,
+                            transient=False, need_jacobian=need_jacobian,
+                            need_laplacian=False)
+
+    numbers: Dict[str, float] = {}
+    half = np.full((1, 6), 0.5)
+
+    # ---- A1 mass balance, and A7 the per-inlet momentum
+    inflow = 0.0
+    outflow = 0.0
+    jet_ratios = []
+    for patch in list(geometry.inlets) + list(geometry.doors):
+        points = sample_patch(patch, samples, rng)
+        field = field_at(points, np.repeat(half, samples, axis=0), 1.0)
+        normal = patch.outward_normal if patch.kind == "outlet" else patch.inward_normal
+        mean_normal = float((field.uvw.detach().cpu().numpy() @ normal).mean())
+        flux = mean_normal * patch.area
+        if patch.kind == "outlet":
+            outflow += flux
+        else:
+            inflow += flux
+            frame = frame_weight(points, patch, scales.delta_frame).ravel()
+            weighted = float(((field.uvw.detach().cpu().numpy() @ normal) * frame).mean())
+            c_k = float(frame.mean())
+            target = scales.u_max / scales.u_ref
+            jet_ratios.append(weighted / max(c_k * target, 1e-12))
+    numbers["A1_flux_ratio"] = float(outflow / inflow) if inflow else float("nan")
+    numbers["A7_jet_ratio_mean"] = float(np.mean(jet_ratios)) if jet_ratios else float("nan")
+    numbers["A7_jet_ratio_min"] = float(np.min(jet_ratios)) if jet_ratios else float("nan")
+
+    # ---- A2 leakage on the sealed panes
+    closed_points = np.concatenate([sample_patch(patch, samples, rng)
+                                    for patch in geometry.closed_windows])
+    closed_field = field_at(closed_points, np.repeat(half, len(closed_points), axis=0), 1.0)
+    numbers["A2_sealed_mask_mean"] = float(closed_field.mask.mean().detach().cpu())
+    numbers["A2_sealed_normal_speed"] = float(
+        np.abs(closed_field.uvw.detach().cpu().numpy()[:, 1]).mean())
+
+    # ---- A3 quiescence: every inlet closed
+    nodes = np.argwhere(fluid)
+    interior_points = np.array(grid.origin) + nodes[rng.integers(0, len(nodes), samples)] * np.array(
+        grid.spacing)
+    quiet = field_at(interior_points, np.zeros((samples, 6)), 1.0)
+    numbers["A3_quiescent_max_speed"] = float(quiet.uvw.abs().max().detach().cpu()) * scales.u_ref
+
+    # ---- A4 divergence, normalised by U_ref/L_ref
+    busy = field_at(interior_points, np.full((samples, 6), 0.7), 1.0, need_jacobian=True)
+    divergence = busy.jacobian.diagonal(dim1=1, dim2=2).sum(dim=1).abs().mean()
+    speed = busy.uvw.norm(dim=1).mean()
+    numbers["A4_divergence_ratio"] = float((scales.l_ref * divergence / speed.clamp(min=1e-12))
+                                           .detach().cpu())
+
+    # ---- A5 wall slope. The band is sampled from the DISTANCE GRID, not from the fluid voxels: the
+    # eroded fill starts about one voxel inside the wall, so at coarse resolutions it contains no
+    # points at all with d < 0.12 m and the fit had nothing to fit (the smoke run reported nan).
+    band_index = np.argwhere((np.abs(grid.values) > 0.05) & (np.abs(grid.values) < 0.12))
+    if len(band_index) == 0:
+        slope = float("nan")
+    else:
+        pick = band_index[rng.integers(0, len(band_index), min(len(band_index), samples))]
+        band_points = np.array(grid.origin) + pick * np.array(grid.spacing)
+        band_field = field_at(band_points, np.full((len(band_points), 6), 0.7), 1.0)
+        band_distance = band_field.wall_distance.detach().cpu().numpy().ravel()
+        band_speed = band_field.uvw.norm(dim=1).detach().cpu().numpy()
+        usable = (band_distance > 0.05) & (band_distance < 0.12) & (band_speed > 1e-6)
+        slope = (float(np.polyfit(np.log(band_distance[usable]), np.log(band_speed[usable] + 1e-8), 1)[0])
+                 if usable.sum() > 20 else float("nan"))
+    numbers["A5_wall_slope"] = float(slope)
+
+    # ---- A6 parameter sensitivity, one inlet at a time
+    changes = []
+    for index in range(6):
+        low = np.full((samples, 6), 0.2)
+        high = np.full((samples, 6), 0.2)
+        low[:, index] = 0.2
+        high[:, index] = 1.0
+        one = field_at(interior_points, low, 1.0).uvw.detach().cpu().numpy()
+        other = field_at(interior_points, high, 1.0).uvw.detach().cpu().numpy()
+        denominator = max(float(np.sqrt((other ** 2).sum(axis=1).mean())), 1e-12)
+        changes.append(float(np.sqrt(((other - one) ** 2).sum(axis=1).mean()) / denominator))
+    numbers["A6_sensitivity_mean"] = float(np.mean(changes))
+    numbers["A6_sensitivity_min"] = float(np.min(changes))
+
+    # ---- A8 door split and its stability
+    shares = []
+    for _ in range(20):
+        draw = rng.random(6)
+        per_door = []
+        for patch in geometry.doors:
+            points = sample_patch(patch, 400, rng)
+            field = field_at(points, np.repeat(draw[None, :], 400, axis=0), 1.0)
+            per_door.append(float((field.uvw.detach().cpu().numpy() @ patch.outward_normal).mean()
+                                  * patch.area))
+        total = sum(per_door)
+        shares.append([value / total if abs(total) > 1e-12 else float("nan") for value in per_door])
+    shares_array = np.array(shares)
+    numbers["A8_door0_share"] = float(np.nanmean(shares_array[:, 0]))
+    numbers["A8_door1_share"] = float(np.nanmean(shares_array[:, 1]))
+    numbers["A8_door_share_spread"] = float(np.nanstd(shares_array[:, 0]))
+    return numbers
+
+
+def _write_audit(numbers: Dict[str, float], path: Path, tag: str) -> None:
+    path.write_text(json.dumps({"run": tag, "data_free": True,
+                                "note": "consistency only: no measurement or CFD reference exists "
+                                        "for this room in this repository",
+                                "numbers": numbers}, indent=2) + "\n")
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """Build everything, write the startup artefacts, train the four stages, audit, exit."""
+    cfg = parse_args(sys.argv[1:] if argv is None else argv)
+    device = resolve_device(cfg.device)
+    dtype = dtype_for(device)
+    run_dir = OUTPUT_ROOT / cfg.run_date / cfg.tag
+    run_dir.mkdir(parents=True, exist_ok=True)
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s %(message)s",
+                        handlers=[logging.StreamHandler(sys.stdout),
+                                  logging.FileHandler(run_dir / "launch.log")])
+    log.info("run %s on %s (%s), data_free=%s", run_dir, device, dtype, cfg.data_free)
+
+    print("[1/7] geometry ........", end=" ", flush=True)
+    geometry = load_geometry(cfg.geometry_dir)
+    scales = replace(reference_scales(geometry, cfg.u_max, cfg.nu, cfg.window_edges),
+                     delta_wall=cfg.delta_wall, delta_frame=cfg.delta_frame,
+                     delta_backflow=cfg.delta_backflow)
+    print("%d inlets, %d closed, %d doors, L_ref %.4f m"
+          % (len(geometry.inlets), len(geometry.closed_windows), len(geometry.doors),
+             scales.l_ref))
+
+    print("[2/7] distance grid ...", end=" ", flush=True)
+    grids = build_grids(geometry, dims=cfg.grid_dims, pad=cfg.grid_pad,
+                        smooth_voxels=cfg.grid_smooth_voxels)
+    print("%dx%dx%d, max |d| %.2f m" % (*grids.mask.dims, float(grids.mask.values.max())))
+
+    print("[3/7] fluid volume ....", end=" ", flush=True)
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    print("%.1f %% of the bbox" % (100.0 * float(fluid.mean())))
+
+    for patch in list(geometry.inlets) + list(geometry.doors):
+        assert_patch_is_open(patch, FluidMask(grids.mask, cfg.delta_wall), cfg.delta_wall,
+                             spacing=max(grids.mask.spacing))
+
+    rng = np.random.default_rng(cfg.seed)
+    stages = plan_stages(cfg)
+    sampled = sample_interior(cfg.points_interior, grids.mask, fluid, geometry, rng)
+    print("[4/7] samples ......... %d interior, mix %s"
+          % (len(sampled.points), {k: round(v, 2) for k, v in sampled.mix.items()}))
+
+    print("[5/7] setup figure ....", end=" ", flush=True)
+    paths = write_startup_artifacts(cfg, geometry, scales, grids, sampled.points, run_dir)
+    print(paths["conditions"])
+
+    if cfg.dry_run:
+        print("[dry run] geometry, mask and figures only; no training")
+        return 0
+
+    torch.manual_seed(cfg.seed)
+    model = ModifiedFourierNet(in_features=10, n_f=cfg.n_f, width=cfg.width, layers=cfg.layers,
+                               fourier_spatial=cfg.fourier_spatial,
+                               fourier_parameter=cfg.fourier_parameter, seed=cfg.seed)
+    model = model.to(device=device, dtype=dtype)
+    mask_module = FluidMask(grids.mask, cfg.delta_wall).to(device=device, dtype=dtype)
+    log.info("network: %d parameters (%d layers x %d wide, n_f %d)",
+             rans_parameter_count(model), cfg.layers, cfg.width, cfg.n_f)
+
+    history_path = run_dir / "loss_history.csv"
+    header = ["iteration", "stage", "window", "seconds", "lr", "total", "stage_start"] + \
+             [f"L_{key}" for key in LOSS_KEYS] + [f"w_{key}" for key in LOSS_KEYS]
+    with history_path.open("w", newline="") as handle:
+        csv.writer(handle).writerow(header)
+
+    progress = run_dir / "progress"
+    state = {"stop": False}
+
+    def _request_stop(signum, frame):
+        log.warning("SIGINT: finishing the current step and saving")
+        state["stop"] = True
+
+    signal.signal(signal.SIGINT, _request_stop)
+
+    progress = run_dir / "progress"
+    inference = run_dir / "inference"
+    slice_points = plan_slice(geometry, grids.mask, fluid)
+    iteration = 0
+    stage_index = 0
+    previous_model = None
+    started = time.time()
+    snapshots: List[Tuple[float, str]] = []
+
+    if cfg.resume:
+        model, mask_module, _, payload = load_checkpoint(Path(cfg.resume), device=device)
+        iteration = int(payload["iteration"])
+        stage_index = int(payload["stage_index"])
+        log.info("resumed from %s at stage %d, iteration %d", cfg.resume, stage_index, iteration)
+        if stage_index > 0:
+            previous_model = copy.deepcopy(model).eval().requires_grad_(False)
+
+    for index, stage in enumerate(stages):
+        if index < stage_index:
+            continue
+        keys = stage_keys(stage)
+        optimiser = torch.optim.Adam(model.parameters(), lr=stage.lr, betas=(cfg.beta1, cfg.beta2))
+        scheduler = torch.optim.lr_scheduler.ExponentialLR(optimiser, gamma=cfg.lr_decay)
+        balancer = LossBalancer(keys, alpha=cfg.balance_alpha, beta=cfg.balance_beta,
+                                temperature=cfg.balance_temperature, enabled=cfg.balance_enabled,
+                                generator=torch.Generator().manual_seed(cfg.seed + index))
+        weights = balancer.initial_weights()
+        log.info("stage %d %s: fresh Adam/scheduler/balancer, lr %.1e, %d keys",
+                 index + 1, stage.label, stage.lr, len(keys))
+        stage_started = time.time()
+
+        for step in range(stage.iterations):
+            if state["stop"]:
+                break
+            # previous_model is the frozen field at the end of the PREVIOUS window, or None for
+            # window 1. It must be the frozen copy, never the live model: an IC target that moves
+            # with training shrinks the join loss without making the two windows continuous.
+            batch = make_batch(model, mask_module, geometry, grids, fluid, scales, stage, rng,
+                               previous_model)
+            optimiser.zero_grad(set_to_none=True)
+            loss, row = training_step(model, mask_module, batch, scales, stage, balancer, weights)
+            if not torch.isfinite(loss):
+                log.error("non-finite loss at iteration %d; stopping", iteration)
+                state["stop"] = True
+                break
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
+            optimiser.step()
+            if balancer.enabled:
+                weights = row["weights_after"]
+            iteration += 1
+
+            if iteration % cfg.plot_every == 0 or step == 0:
+                with history_path.open("a", newline="") as handle:
+                    csv.writer(handle).writerow(
+                        [iteration, index + 1, stage.window, round(time.time() - started, 1),
+                         f"{scheduler.get_last_lr()[0]:.3e}", f"{row['loss']:.6e}",
+                         int(step == 0)]
+                        + [f"{row.get(key, 0.0):.6e}" for key in LOSS_KEYS]
+                        + [f"{weights.get(key, 0.0):.4f}" for key in LOSS_KEYS])
+                plot_losses(history_path, run_dir / "loss.png")
+                elapsed = time.time() - stage_started
+                rate = elapsed / max(step + 1, 1)
+                log.info("Stage %d %s | %d/%d | total %.3e | mom %.1e cont %.1e win %.1e door %.1e "
+                         "flux %.1e | lr %.2e | %.3f s/step | ETA %s",
+                         index + 1, stage.label, step + 1, stage.iterations, row["loss"],
+                         row.get("momentum_x", 0.0), row.get("continuity", 0.0),
+                         row.get("windows", 0.0), row.get("doors", 0.0), row.get("flux", 0.0),
+                         scheduler.get_last_lr()[0], rate,
+                         time.strftime("%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))))
+
+            if iteration % cfg.progress_every == 0:
+                half = np.full((1, 6), 0.5)
+                sliced = to_features(slice_points, np.full((len(slice_points), 1), 1.0),
+                                     np.repeat(half, len(slice_points), axis=0), scales)
+                model.eval()
+                with torch.no_grad():
+                    field = evaluate(model, mask_module, sliced.to(device=device, dtype=dtype),
+                                     scales, transient=False, need_jacobian=False,
+                                     need_laplacian=False)
+                model.train()
+                predicted = field.uvw.detach().cpu().numpy() * scales.u_ref
+                plot_training_setup(geometry, scales, sampled.points, grids.mask,
+                                    progress / ("iter_%06d.png" % iteration), coords=slice_points,
+                                    uvw=predicted, step=iteration,
+                                    note="total %.2e" % row["loss"])
+
+            if iteration % cfg.inference_every == 0:
+                moment = 300.0
+                target = export_snapshot(model, mask_module, scales, grids.mask, fluid,
+                                         cfg.inference_dims, np.full((1, 6), 0.5), moment,
+                                         inference / ("iter_%06d_t300_mu0.50.vtu" % iteration))
+                snapshots.append((float(iteration), str(target.relative_to(run_dir))))
+                write_pvd(inference / "flow.pvd", snapshots)
+
+            if iteration % cfg.snapshot_every == 0:
+                save_checkpoint(run_dir / "model_latest.pth", model, mask_module, cfg, scales,
+                                index, iteration, [row])
+
+            scheduler.step()
+
+        numbers = audit_field(model, mask_module, scales, geometry, grids.mask, fluid, cfg)
+        log.info("stage %d audit: %s", index + 1,
+                 {key: round(value, 4) for key, value in numbers.items()})
+        _write_audit(numbers, run_dir / "audit.json", cfg.tag)
+        save_checkpoint(run_dir / ("model_stage%d.pth" % (index + 1)), model, mask_module, cfg,
+                        scales, index + 1, iteration, [])
+        if state["stop"]:
+            break
+        previous_model = copy.deepcopy(model).eval().requires_grad_(False)
+
+    if state["stop"]:
+        save_checkpoint(run_dir / "model_interrupted.pth", model, mask_module, cfg, scales,
+                        stage_index, iteration, [])
+    save_checkpoint(run_dir / "model_final.pth", model, mask_module, cfg, scales, 3, iteration, [])
+    elapsed = time.time() - started
+    print("[7/7] done ........... %d steps, %.1f s, %s" % (iteration, elapsed, run_dir))
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
