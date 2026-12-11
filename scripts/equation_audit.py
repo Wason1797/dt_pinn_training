@@ -29,16 +29,16 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from training.openings_inputs import probe_names  # noqa: E402
-from training.openings_physics import compute_mass_balance_residuals  # noqa: E402
-from training.openings_sources import people_sources  # noqa: E402
+from training.old_protocols.openings_inputs import probe_names  # noqa: E402
+from training.old_protocols.openings_physics import compute_mass_balance_residuals  # noqa: E402
+from training.old_protocols.openings_sources import people_sources  # noqa: E402
 
 AIR_DENSITY = 1.2
 
 
 #: The exporter each family is served by - shared with compare_to_measurements and eval_checkpoint, so
 #: the script that grades a checkpoint and the script that serves it cannot disagree either.
-from training.family_exporters import (  # noqa: E402
+from training.old_protocols.family_exporters import (  # noqa: E402
     family_of,
     load_inference_module,
 )

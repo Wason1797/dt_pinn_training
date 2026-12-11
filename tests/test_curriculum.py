@@ -3,7 +3,7 @@
 import pytest
 import torch
 
-from training.curriculum import (
+from training.old_protocols.curriculum import (
     DEFAULT_STAGES,
     case_at,
     lerp,

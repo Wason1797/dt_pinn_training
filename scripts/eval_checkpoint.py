@@ -28,7 +28,7 @@ import importlib.util
 import numpy as np
 import torch
 
-from training import family_exporters  # noqa: E402
+from training.old_protocols import family_exporters  # noqa: E402
 
 
 def _load_inference_module():

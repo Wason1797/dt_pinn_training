@@ -53,9 +53,9 @@ if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
-from training.hard_bc import envelope_conditions  # needs REPO_ROOT on sys.path, hence the import position
-from training.openings_inputs import probe_names
-from training.openings_physics import HUMIDITY_CHANNEL
+from training.old_protocols.hard_bc import envelope_conditions  # needs REPO_ROOT on sys.path, hence the import position
+from training.old_protocols.openings_inputs import probe_names
+from training.old_protocols.openings_physics import HUMIDITY_CHANNEL
 
 
 def select_device(requested_device: str = "auto") -> torch.device:
@@ -103,7 +103,7 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
     weight_norm = bool(model_config.get("weight_norm", False))
 
     if isinstance(model_config.get("time_induced"), dict):
-        from training.time_induced import time_induced_from_config
+        from training.old_protocols.time_induced import time_induced_from_config
 
         print(
             f"Rebuilding TimeInducedMLP({in_features} -> {num_layers} x {layer_size} -> {out_features}), "
@@ -111,7 +111,7 @@ def load_model(checkpoint_path: str, device: torch.device) -> Tuple[FullyConnect
         )
         model: torch.nn.Module = time_induced_from_config(model_config)
     else:
-        from training.rff import build_network
+        from training.old_protocols.rff import build_network
 
         model = build_network(model_config)
         print(

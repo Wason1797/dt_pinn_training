@@ -1,6 +1,6 @@
 """Per-curriculum-stage weights: one table per ``base/<case>`` label."""
 
-from training.openings_sampling import WindowHistogram
+from training.old_protocols.openings_sampling import WindowHistogram
 
 HEADER = "stage,iteration,people_bucket,open_windows,count,proportion\n"
 

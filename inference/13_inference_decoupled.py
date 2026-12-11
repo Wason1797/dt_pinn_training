@@ -51,10 +51,10 @@ if REPO_ROOT not in sys.path:
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 
 # Needs REPO_ROOT on sys.path, hence the import position.
-from training.decoupled_bundle import OUTPUT_LAYOUT, STAGES, DecoupledBundle  # noqa: E402
-from training.hard_bc import WallOpeningProjection, project_from_features
-from training.openings_inputs import probe_names  # noqa: E402
-from training.openings_physics import relative_humidity_to_ratio  # noqa: E402
+from training.old_protocols.decoupled_bundle import OUTPUT_LAYOUT, STAGES, DecoupledBundle  # noqa: E402
+from training.old_protocols.hard_bc import WallOpeningProjection, project_from_features
+from training.old_protocols.openings_inputs import probe_names  # noqa: E402
+from training.old_protocols.openings_physics import relative_humidity_to_ratio  # noqa: E402
 
 #: How many channels each stage's own `output_layout` must declare.
 STAGE_OUTPUTS = {"flow": 5, "co2": 1, "humidity": 1}

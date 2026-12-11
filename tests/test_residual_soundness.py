@@ -4,7 +4,7 @@ import math
 
 import torch
 
-from training.openings_physics import (
+from training.old_protocols.openings_physics import (
     G_PER_M3_PER_PPM,
     compute_mass_balance_residuals,
     ratio_to_relative_humidity,

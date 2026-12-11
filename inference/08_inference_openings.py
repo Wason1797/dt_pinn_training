@@ -41,7 +41,7 @@ if REPO_ROOT not in sys.path:
 GEOM_DIR = os.path.join(REPO_ROOT, "geometries")
 OUTPUT_DIR = os.path.join(REPO_ROOT, "outputs")
 
-from training.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
+from training.old_protocols.openings_inputs import probe_names  # needs REPO_ROOT on sys.path, hence the import position
 
 
 def select_device(requested_device: str = "auto") -> torch.device:

@@ -2,7 +2,7 @@
 
 import torch
 
-from training.rff import (
+from training.old_protocols.rff import (
     BACKBONES,
     AdaptiveGELU,
     RandomFourierEncoding,

@@ -1,6 +1,6 @@
 import torch
 
-from training.hard_bc import WallOpeningProjection, project_from_features
+from training.old_protocols.hard_bc import WallOpeningProjection, project_from_features
 
 BOUNDS = (0.0, 10.0, -0.013, 9.1552, 0.0, 3.131)
 # The real exports: Windows.stl spans y 8.836-9.0071 (recessed), Doors.stl -0.0033-0.0946.

@@ -52,8 +52,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 if REPO_ROOT not in sys.path:
     sys.path.insert(0, REPO_ROOT)
 
-from training import family_exporters  # noqa: E402
-from training.openings_inputs import probe_names  # noqa: E402
+from training.old_protocols import family_exporters  # noqa: E402
+from training.old_protocols.openings_inputs import probe_names  # noqa: E402
 
 SLICE_SECONDS = 300.0
 BIN_SECONDS = 60.0
