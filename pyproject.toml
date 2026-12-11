@@ -9,6 +9,7 @@ dependencies = [
     "nvidia-physicsnemo[sym]>=2.2.1",
     "pytest>=9.2.0",
     "pyvista>=0.48.4",
+    "scipy>=1.17.1",
 ]
 
 [tool.pytest.ini_options]
