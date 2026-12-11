@@ -2940,11 +2940,17 @@ def main(argv: Sequence[str] | None = None) -> int:
             if iteration % cfg.log_every == 0:
                 done = step - start_step + 1
                 rate = (time.time() - stage_started) / max(done, 1)
-                log.info("Stage %d %s | %d/%d | total %.3e | mom %.1e cont %.1e win %.1e door %.1e "
-                         "flux %.1e | lr %.2e | %.3f s/step | ETA %s",
+                # All nine terms, not five: the line used to print momentum_x alone and hide
+                # momentum_y, momentum_z, sealed and ic, so four of the nine numbers that make up
+                # the total were invisible while it was being read.
+                log.info("Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
+                         "cont %.1e | win %.1e door %.1e seal %.1e flux %.1e ic %.1e | "
+                         "lr %.2e | %.2f s/step | ETA %s",
                          index + 1, stage.label, step + 1, stage.iterations, row["loss"],
-                         row.get("momentum_x", 0.0), row.get("continuity", 0.0),
-                         row.get("windows", 0.0), row.get("doors", 0.0), row.get("flux", 0.0),
+                         row.get("momentum_x", 0.0), row.get("momentum_y", 0.0),
+                         row.get("momentum_z", 0.0), row.get("continuity", 0.0),
+                         row.get("windows", 0.0), row.get("doors", 0.0),
+                         row.get("sealed", 0.0), row.get("flux", 0.0), row.get("ic", 0.0),
                          scheduler.get_last_lr()[0], rate,
                          time.strftime("%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))))
 
