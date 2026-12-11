@@ -76,9 +76,12 @@ def test_the_plan_is_three_windows_then_one_steady_stage():
     assert [stage.window for stage in stages] == [1, 2, 3, 0]
     assert [stage.transient for stage in stages] == [True, True, True, False]
     assert [stage.parameterised for stage in stages] == [False, False, False, True]
-    assert [stage.iterations for stage in stages] == [80_000, 40_000, 50_000, 120_000]
+    assert [stage.iterations for stage in stages] == [8_000, 4_000, 5_000, 13_000]
     assert [stage.lr for stage in stages] == [1e-3, 5e-4, 5e-4, 5e-4]
-    assert sum(stage.iterations for stage in stages) == 290_000
+    assert sum(stage.iterations for stage in stages) == 30_000
+    # the plan's 80/40/50/120 ratio, scaled to a schedule that fits: 30 000 steps at the measured
+    # 4.08 s/step on mps is ~34 h, against 13.7 days for 290 000
+    assert [round(stage.iterations / 30_000, 2) for stage in stages] == [0.27, 0.13, 0.17, 0.43]
 
 
 def test_only_the_first_stage_runs_at_the_coarse_budget():

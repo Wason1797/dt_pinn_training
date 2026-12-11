@@ -76,16 +76,20 @@ class RunConfig:
     balance_beta: float = 0.99
     balance_temperature: float = 1.0
     balance_enabled: bool = True
-    # stage schedule (iterations)
-    stage1_w1: int = 80_000
-    stage1_w2: int = 40_000
-    stage2_w3: int = 50_000
-    stage3: int = 120_000
+    # stage schedule (iterations) -- 30 000 in total, the plan's 80/40/50/120 ratio scaled down.
+    # Measured at 4.08 s/step on mps at the default batch: 30 000 steps is ~34 h, against 13.7 days
+    # for the plan's 290 000. Check the field in ParaView at 10k and 20k before committing to more.
+    stage1_w1: int = 8_000
+    stage1_w2: int = 4_000
+    stage2_w3: int = 5_000
+    stage3: int = 13_000
     rar_every: int = 20_000
     rar_pool: int = 100_000
     rar_fraction: float = 0.15
     # artefacts
     inference_every: int = 10_000
+    audit_every: int = 10_000      # A1-A8 cost seconds; at every 10k they are noise, at every stage
+                                   # end on a 30k schedule they are a fifth of the run's wall clock
     progress_every: int = 5_000     # conditions + prediction plot, so the field can be watched
     inference_dims: Tuple[int, int, int] = (96, 64, 32)
     plot_every: int = 500
@@ -129,6 +133,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             inference_dims=(48, 32, 16), points_interior=600, points_per_window=120,
             points_per_door=60, points_ic=60, batch_mu=2,
             inference_every=20, progress_every=20, plot_every=5, snapshot_every=20, rar_every=10,
+            audit_every=40,
             rar_pool=400,
             stage1_w1=20, stage1_w2=20, stage2_w3=20, stage3=20,
         )
@@ -2395,8 +2400,9 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
     return numbers
 
 
-def _write_audit(numbers: Dict[str, float], path: Path, tag: str) -> None:
-    path.write_text(json.dumps({"run": tag, "data_free": True,
+def _write_audit(numbers: Dict[str, float], path: Path, tag: str, iteration: int) -> None:
+    """Overwritten on every audit, so the file always describes the newest field."""
+    path.write_text(json.dumps({"run": tag, "iteration": int(iteration), "data_free": True,
                                 "note": "consistency only: no measurement or CFD reference exists "
                                         "for this room in this repository",
                                 "numbers": numbers}, indent=2) + "\n")
@@ -2586,21 +2592,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 snapshots.append((float(iteration), str(target.relative_to(run_dir))))
                 write_pvd(inference / "flow.pvd", snapshots)
 
-            if iteration % cfg.snapshot_every == 0:
+            if cfg.snapshot_every > 0 and iteration % cfg.snapshot_every == 0:
                 save_checkpoint(run_dir / "model_latest.pth", model, mask_module, cfg, scales,
                                 index, iteration, [row])
 
+            if cfg.audit_every > 0 and iteration % cfg.audit_every == 0:
+                numbers = audit_field(model, mask_module, scales, geometry, grids.mask, fluid, cfg)
+                log.info("audit at %d (stage %d): %s", iteration, index + 1,
+                         {key: round(value, 4) for key, value in numbers.items()})
+                _write_audit(numbers, run_dir / "audit.json", cfg.tag, iteration)
+
             scheduler.step()
 
-        numbers = audit_field(model, mask_module, scales, geometry, grids.mask, fluid, cfg)
-        log.info("stage %d audit: %s", index + 1,
-                 {key: round(value, 4) for key, value in numbers.items()})
-        _write_audit(numbers, run_dir / "audit.json", cfg.tag)
         save_checkpoint(run_dir / ("model_stage%d.pth" % (index + 1)), model, mask_module, cfg,
                         scales, index + 1, iteration, [])
         if state["stop"]:
             break
         previous_model = copy.deepcopy(model).eval().requires_grad_(False)
+
+    # one audit at the end whatever the cadence, so a run shorter than audit_every still has one
+    numbers = audit_field(model, mask_module, scales, geometry, grids.mask, fluid, cfg)
+    log.info("final audit at %d: %s", iteration,
+             {key: round(value, 4) for key, value in numbers.items()})
+    _write_audit(numbers, run_dir / "audit.json", cfg.tag, iteration)
 
     if state["stop"]:
         save_checkpoint(run_dir / "model_interrupted.pth", model, mask_module, cfg, scales,

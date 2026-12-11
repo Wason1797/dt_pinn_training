@@ -175,7 +175,7 @@ exist so a snapshot can be read without knowing the non-dimensionalisation.
 ```bash
 .venv/bin/python training/rans_train.py --smoke          # 4 x 20 steps, 96x64x32, ~3 min
 .venv/bin/python training/rans_train.py --dry-run        # geometry, mask and the setup figure only
-.venv/bin/python training/rans_train.py --tag baseline   # the real schedule: 290 000 steps
+.venv/bin/python training/rans_train.py --tag baseline   # the real schedule: 30 000 steps
 .venv/bin/python training/rans_train.py --resume outputs/<date>/<tag>/model_latest.pth
 ```
 
