@@ -148,6 +148,42 @@ room is.
 Judge a run by the field and by the bucket means, not by the last loss line. The commands are
 read-only.
 
+## What a run writes
+
+```
+outputs/<date>/<tag>/
+  run_config.json          every setting the run used
+  geometry_manifest.json   every patch: plane, area, normals, aperture
+  conditions_initial.png   the room, the sample points, the six conditions
+  launch.log                 the console log, with the stage lines
+  loss_history.csv         one row every plot_every steps: total, every term, every weight
+  loss.png                 the same history, rewritten in place
+  progress/iter_*.png      the prediction on the plan slice, every progress_every
+  inference/iter_*.vtu     seven point arrays for ParaView, every inference_every
+  inference/flow.pvd       the collection; the timestep is the ITERATION, not seconds
+  model_stage<N>.pth       the end of each stage
+  model_latest.pth         the newest checkpoint, every snapshot_every
+  model_interrupted.pth    written when SIGINT arrives
+  model_final.pth          the end of the run
+  audit.json               A1-A8, also printed at the end of every stage
+```
+
+Open `inference/flow.pvd` in ParaView and press play to watch training, or load one `.vtu`:
+`velocity_magnitude` is m/s, `pressure_pa` is Pa, `eddy_viscosity` is m^2/s. The two physical arrays
+exist so a snapshot can be read without knowing the non-dimensionalisation.
+
+```bash
+.venv/bin/python training/rans_train.py --smoke          # 4 x 20 steps, 96x64x32, ~3 min
+.venv/bin/python training/rans_train.py --dry-run        # geometry, mask and the setup figure only
+.venv/bin/python training/rans_train.py --tag baseline   # the real schedule: 290 000 steps
+.venv/bin/python training/rans_train.py --resume outputs/<date>/<tag>/model_latest.pth
+```
+
+Four stages, each with a **fresh** optimiser, scheduler and balancer: three transient windows over
+`t = 0..15..75..300 s` (650, 1 350 and 3 600 steps of convective time at `U_ref = 12.51 m/s`) and then
+the steady sweep over the six inlet speeds. The initial condition of window `m+1` is the **frozen**
+field at the end of window `m` — never the live model, or the join loss shrinks by moving its target.
+
 ## Tests
 
 ```bash

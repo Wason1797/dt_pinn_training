@@ -1904,20 +1904,27 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
 
     mu = rng.random((batch_mu, 6)) if stage.parameterised else np.full((batch_mu, 6), 0.5)
     tau_window = rng.random((batch_mu, 1))
+    # The budgets in RunConfig are per STEP, not per parameter vector: 6 400 points over the six
+    # inlets and 3 200 over the two doors, however many mu vectors the step carries. Multiplying by
+    # batch_mu instead -- the first version of this function did -- puts 307 200 boundary points in a
+    # stage-4 step, twenty times the plan's cost, and the inner loop never finishes.
+    n_inlets, n_doors = len(geometry.inlets), len(geometry.doors)
+    per_window = max(4, round(config.n_per_window / (n_inlets * batch_mu)))
+    per_door = max(4, round(config.n_per_door / (n_doors * batch_mu)))
     window_columns = []
     for patch in geometry.inlets:
-        points = sample_patch(patch, batch_mu * config.n_per_window, rng)
-        rows = np.repeat(mu, config.n_per_window, axis=0)
-        taus = np.repeat(tau_window, config.n_per_window, axis=0)
+        points = sample_patch(patch, batch_mu * per_window, rng)
+        rows = np.repeat(mu, per_window, axis=0)
+        taus = np.repeat(tau_window, per_window, axis=0)
         window_columns.append(to_features(points, taus, rows, scales)
-                              .reshape(batch_mu, config.n_per_window, 10))
+                              .reshape(batch_mu, per_window, 10))
     doors_columns = []
     for patch in geometry.doors:
-        points = sample_patch(patch, batch_mu * config.n_per_door, rng)
-        rows = np.repeat(mu, config.n_per_door, axis=0)
-        taus = np.repeat(tau_window, config.n_per_door, axis=0)
+        points = sample_patch(patch, batch_mu * per_door, rng)
+        rows = np.repeat(mu, per_door, axis=0)
+        taus = np.repeat(tau_window, per_door, axis=0)
         doors_columns.append(to_features(points, taus, rows, scales)
-                             .reshape(batch_mu, config.n_per_door, 10))
+                             .reshape(batch_mu, per_door, 10))
 
     closed_points = np.concatenate([sample_patch(patch, 200, rng)
                                     for patch in geometry.closed_windows])
@@ -1949,9 +1956,14 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
         doors=torch.stack(doors_columns, dim=1).to(device=device, dtype=dtype),
         initial=initial, previous=previous,
         mu=torch.as_tensor(mu, device=device, dtype=dtype),
-        point_counts=(config.n_per_window, config.n_per_door),
+        point_counts=(per_window, per_door),
         closed=closed,
-        **{key: value.to(device=device) for key, value in geometry_arrays.items()})
+        inward=geometry_arrays["inward"].to(device=device),
+        outward=geometry_arrays["outward"].to(device=device),
+        areas_m2=geometry_arrays["areas_m2"].to(device=device),
+        aperture_low=geometry_arrays["aperture_low"].to(device=device),
+        aperture_high=geometry_arrays["aperture_high"].to(device=device),
+        in_plane=geometry_arrays["in_plane"].to(device=device))
 
 
 def plot_losses(history_path: Path, path: Path) -> None:
@@ -2058,6 +2070,20 @@ def write_pvd(path: Path, entries: Sequence[Tuple[float, str]]) -> None:
     Path(path).write_text("\n".join(parts) + "\n")
 
 
+def _buffer(module: nn.Module, name: str) -> torch.Tensor:
+    """A typed read of a registered buffer: ``nn.Module`` types these as ``Tensor | Module``."""
+    value = getattr(module, name)
+    if not isinstance(value, torch.Tensor):
+        raise TypeError(f"{name} is not a tensor buffer")
+    return value
+
+
+def _triple(value: torch.Tensor) -> Tuple[float, float, float]:
+    """First three components, as the tuple ``DistanceGrid`` declares."""
+    flat = [float(v) for v in value.detach().cpu().reshape(-1)]
+    return (flat[0], flat[1], flat[2])
+
+
 def save_checkpoint(path: Path, model: nn.Module, mask_module: FluidMask, cfg: RunConfig,
                     scales: Scales, stage_index: int, iteration: int,
                     history: Sequence[Dict[str, float]]) -> Path:
@@ -2070,9 +2096,7 @@ def save_checkpoint(path: Path, model: nn.Module, mask_module: FluidMask, cfg: R
     """
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
-    volume = mask_module.values
-    if not isinstance(volume, torch.Tensor):
-        raise TypeError("FluidMask.values must be a tensor buffer")
+    volume = _buffer(mask_module, "values")
     torch.save({
         "model": model.state_dict(),
         "model_shape": {"n_f": getattr(model, "n_f", cfg.n_f), "width": getattr(model, "width",
@@ -2080,9 +2104,9 @@ def save_checkpoint(path: Path, model: nn.Module, mask_module: FluidMask, cfg: R
                         "layers": getattr(model, "layers", cfg.layers),
                         "in_features": getattr(model, "in_features", 10)},
         "mask": {"values": volume.detach().cpu()[0, 0].permute(2, 1, 0),
-                 "origin": mask_module.origin.detach().cpu(),
-                 "spacing": mask_module.spacing.detach().cpu(),
-                 "dims": mask_module.dims.detach().cpu(),
+                 "origin": _buffer(mask_module, "origin").detach().cpu(),
+                 "spacing": _buffer(mask_module, "spacing").detach().cpu(),
+                 "dims": _buffer(mask_module, "dims").detach().cpu(),
                  "delta_wall": float(mask_module.delta_wall)},
         "config": {key: (str(value) if isinstance(value, Path) else value)
                    for key, value in asdict(cfg).items()},
@@ -2113,8 +2137,8 @@ def load_checkpoint(path: Path, device: str = "cpu") -> Tuple[ModifiedFourierNet
     model.load_state_dict(payload["model"])
     mask_data = payload["mask"]
     grid = DistanceGrid(values=mask_data["values"].numpy(),
-                        origin=tuple(float(v) for v in mask_data["origin"]),
-                        spacing=tuple(float(v) for v in mask_data["spacing"]))
+                        origin=_triple(mask_data["origin"]),
+                        spacing=_triple(mask_data["spacing"]))
     mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
         device=device, dtype=mask_data["values"].dtype)
     config_values = dict(payload["config"])
@@ -2263,6 +2287,14 @@ def _write_audit(numbers: Dict[str, float], path: Path, tag: str) -> None:
                                 "numbers": numbers}, indent=2) + "\n")
 
 
+def _next_weights(candidate: object, fallback: Dict[str, float]) -> Dict[str, float]:
+    """The balancer's next weights, read out of the step's log row without trusting its type."""
+    if isinstance(candidate, dict):
+        return {str(key): float(value) for key, value in candidate.items()
+                if isinstance(value, (int, float))}
+    return fallback
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Build everything, write the startup artefacts, train the four stages, audit, exit."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
@@ -2384,7 +2416,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimiser.step()
             if balancer.enabled:
-                weights = row["weights_after"]
+                weights = _next_weights(row.get("weights_after"), weights)
             iteration += 1
 
             if iteration % cfg.plot_every == 0 or step == 0:

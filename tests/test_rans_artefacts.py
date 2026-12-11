@@ -7,6 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 import pyvista as pv
+import pytest
 import torch
 from torch import nn
 
@@ -26,6 +27,7 @@ from training.rans_train import (
     fluid_voxels,
     load_checkpoint,
     load_geometry,
+    make_batch,
     parse_args,
     plan_stages,
     plot_losses,
@@ -184,6 +186,23 @@ def test_a_snapshot_carries_the_seven_physical_arrays(tmp_path):
     pressure_pa: np.ndarray = np.asarray(cloud["pressure_pa"], dtype=np.float64)
     assert float(speed.min()) >= 0.0
     assert float(np.abs(pressure_pa).max()) < 1_000.0, "Pa, not the dimensionless pressure"
+
+
+def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
+    """A stage-4 step carries 8 mu vectors and must still send 6 400 + 3 200 boundary points."""
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    network = _network()
+    config = RunConfig(batch_mu=8)
+    stage = plan_stages(config)[3]        # the steady, parameterised stage
+    batch = make_batch(network, mask, geometry, grids, fluid, scales, stage,
+                       np.random.default_rng(0), None)
+    assert batch.windows.shape[0] == 8
+    assert batch.windows.shape[1] == 6
+    assert batch.windows.shape[0] * batch.windows.shape[1] * batch.windows.shape[2] == \
+        pytest.approx(6400, rel=0.02)
+    assert batch.doors.shape[0] * batch.doors.shape[1] * batch.doors.shape[2] == \
+        pytest.approx(3200, rel=0.02)
 
 
 def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
