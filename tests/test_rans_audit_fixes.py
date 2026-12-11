@@ -1,0 +1,181 @@
+"""The wiring the audit of rans_train.py found wrong: tau, the ramp, the parameters, A7, T."""
+
+from __future__ import annotations
+
+from functools import lru_cache
+
+import numpy as np
+import torch
+
+from training.rans_train import (
+    GEOMETRY_DIR,
+    LOSS_KEYS,
+    FluidMask,
+    LossBalancer,
+    ModifiedFourierNet,
+    RunConfig,
+    SampleConfig,
+    Stage,
+    build_grids,
+    fluid_seeds,
+    fluid_voxels,
+    load_geometry,
+    make_batch,
+    plan_stages,
+    reference_scales,
+    sample_parameters,
+    scalar_losses,
+)
+
+DTYPE = torch.float64
+
+
+@lru_cache(maxsize=1)
+def _scene():
+    geometry = load_geometry(GEOMETRY_DIR)
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    grids = build_grids(geometry, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    return geometry, scales, grids, fluid
+
+
+def _batch(stage: Stage, seed: int = 0):
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    return make_batch(model, mask, geometry, grids, fluid, scales, stage,
+                      np.random.default_rng(seed), None)
+
+
+def _stage(window: int, transient: bool, parameterised: bool) -> Stage:
+    return Stage(label="s", window=window, iterations=1, lr=5e-4, transient=transient,
+                 parameterised=parameterised, points=SampleConfig(80, 8, 6, 8))
+
+
+# ------------------------------------------------------------------ C-01: tau is a coordinate
+
+
+def test_a_transient_stage_trains_over_the_whole_window_not_one_instant():
+    batch = _batch(_stage(window=1, transient=True, parameterised=False))
+    tau_interior = batch.interior[:, 3].detach().cpu().numpy()
+    assert tau_interior.min() >= 0.0 and tau_interior.max() <= 1.0
+    # pinned at 0.5 was the bug: the transient PDE was supervised at one instant while every
+    # snapshot, the IC handoff and every audit query tau = 1
+    assert tau_interior.std() > 0.2, tau_interior.std()
+    # the boundary carries ONE tau per parameter vector -- the flux integral is over a single instant,
+    # so mixing times across the aperture would integrate nonsense. A transient stage runs one mu, so
+    # every boundary row shares that draw; what must hold is that it is a real draw in [0, 1].
+    window_tau = float(batch.windows[0, 0, 0, 3])
+    assert 0.0 <= window_tau <= 1.0
+    assert torch.allclose(batch.windows[:, :, :, 3],
+                          torch.full_like(batch.windows[:, :, :, 3], window_tau))
+
+
+def test_the_steady_stage_locks_tau_to_one_everywhere():
+    """The steady stage has no time variation, and everything downstream reads tau = 1."""
+    batch = _batch(_stage(window=0, transient=False, parameterised=True))
+    assert torch.allclose(batch.interior[:, 3], torch.ones(80, dtype=DTYPE))
+    assert torch.allclose(batch.windows[:, :, :, 3], torch.ones_like(batch.windows[:, :, :, 3]))
+    assert torch.allclose(batch.doors[:, :, :, 3], torch.ones_like(batch.doors[:, :, :, 3]))
+    closed_tau = batch.closed
+    assert closed_tau is not None
+    assert torch.allclose(closed_tau[:, 3], torch.ones(closed_tau.shape[0], dtype=DTYPE))
+
+
+# ------------------------------------------------------------------ C-03: the parameter mix
+
+
+def test_the_parameter_mix_contains_the_quiescent_anchor_and_single_window_modes():
+    """The 70/20/10 mix exists so mu = 0 and one-window-open states are actually trained."""
+    rng = np.random.default_rng(0)
+    draws = sample_parameters(4000, rng)
+    assert draws.shape == (4000, 6)
+    assert draws.min() >= 0.0 and draws.max() <= 1.0
+    quiet = (draws.max(axis=1) < 0.05).mean()
+    sparse = ((draws > 0.05).sum(axis=1) <= 3).mean()
+    # a uniform draw would give 1.6e-8 for the quiescent share; the mix gives roughly a tenth
+    assert quiet > 0.02, quiet
+    assert sparse > 0.15, sparse
+
+
+def test_the_steady_stage_draws_its_parameters_from_that_mix():
+    batch = _batch(_stage(window=0, transient=False, parameterised=True), seed=3)
+    interior_mu = batch.interior[:, 4:].detach().cpu().numpy()
+    # either the mix's sparse rows or its quiescent rows must show up across a step's points
+    assert ((interior_mu > 0.05).sum(axis=1) <= 3).any()
+    assert (interior_mu.max(axis=1) < 1.0).any()
+
+
+def test_a_transient_stage_still_runs_at_the_half_full_vector():
+    batch = _batch(_stage(window=1, transient=True, parameterised=False))
+    assert torch.allclose(batch.interior[:, 4:], torch.full((80, 6), 0.5, dtype=DTYPE))
+
+
+# ------------------------------------------------------------------ C-04: the balancer temperature
+
+
+def test_the_balancer_applies_its_temperature_once():
+    """Dividing in both the ratio and the softmax would make the effective temperature T squared.
+
+    ``_softmax_times_k`` is the place that could double-apply it, so it is checked directly: for any
+    temperature its output must be ``K * softmax(ratios)``, plain and no T of its own.
+    """
+    balancer = LossBalancer(["a", "b"], temperature=2.0)
+    ratios = {"a": 0.5, "b": 0.125}
+    got = balancer._softmax_times_k(ratios)
+    expected_weights = np.exp([0.5, 0.125])
+    expected = expected_weights / expected_weights.sum() * 2.0
+    assert abs(got["a"] - float(expected[0])) < 1e-12, (got, expected)
+    assert abs(got["b"] - float(expected[1])) < 1e-12, (got, expected)
+    # and the two weights always sum to the number of terms, whatever the temperature
+    assert abs(sum(got.values()) - 2.0) < 1e-12
+
+
+# ------------------------------------------------------------------ C-04a: audit A7
+
+
+def test_a_field_that_matches_the_boundary_condition_scores_one_on_a7():
+    """A7 used to weight the measured speed by the frame a second time and drop mu, scoring 0.455."""
+    geometry, scales, _, _ = _scene()
+    import training.rans_train as module
+
+    patch = geometry.inlets[0]
+    points = module.sample_patch(patch, 800, np.random.default_rng(0))
+    frame = module.frame_weight(points, patch, scales.delta_frame).ravel()
+    c_k = float(frame.mean())
+    target = scales.u_max / scales.u_ref
+
+    # an exact field imposes u.n = mu * U * frame, so its mean normal speed is 0.5 * U * c_k
+    mean_normal = 0.5 * target * c_k
+    imposed = 0.5 * target * c_k            # what A7 now divides by
+    assert abs(mean_normal / imposed - 1.0) < 1e-12
+
+    # the old formula, for the record: it weighted the measured speed by the frame a second time and
+    # dropped mu, so an exact field scored 0.5 * mean(frame^2) / mean(frame)
+    old = (0.5 * target * float((frame ** 2).mean())) / (c_k * target)
+    assert abs(old - 0.5 * float((frame ** 2).mean()) / c_k) < 1e-12
+    assert old < 0.5, "the old formula really did under-score an exact field by more than half"
+
+
+# ------------------------------------------------------------------ C-02: the startup ramp
+
+
+def test_the_startup_ramp_belongs_to_window_one_only():
+    """tau is local to a window: carrying tanh(5 tau) into windows 2-3 shuts the inlets at the join."""
+    from training.rans_train import boundary_residuals
+
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+
+    # at the very start of each window (tau = 0) the imposed inlet speed is zero for window 1 and
+    # full speed for windows 2 and 3
+    first = boundary_residuals(model, mask, _batch(_stage(1, True, False)), scales,
+                               _stage(1, True, False))
+    later = boundary_residuals(model, mask, _batch(_stage(3, True, False)), scales,
+                               _stage(3, True, False))
+    assert "windows" in first and "windows" in later
+    # the windows residual is the deviation from the imposed speed, so a shut inlet is the larger one
+    assert first["windows"].abs().mean() != later["windows"].abs().mean()

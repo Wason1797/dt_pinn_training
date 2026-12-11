@@ -16,6 +16,8 @@ from training.rans_train import (
     LOSS_KEYS,
     FluidMask,
     ModifiedFourierNet,
+    AuditNumbers,
+    Residuals,
     RunConfig,
     Stage,
     SampleConfig,
@@ -116,15 +118,17 @@ def test_a_max_iters_override_applies_to_all_four_stages():
 # --------------------------------------------------------------------------- the sealed term
 
 
-def _residuals(**overrides) -> dict:
-    residuals = {
+def _residuals(sealed: torch.Tensor | None = None) -> Residuals:
+    """The full residual set, with the sealed term only when the test wants one."""
+    residuals: Residuals = {
         "momentum": torch.zeros(4, 3, dtype=DTYPE),
         "continuity": torch.zeros(4, dtype=DTYPE),
         "windows": torch.zeros(4, 3, dtype=DTYPE),
         "doors": torch.zeros(4, 3, dtype=DTYPE),
         "flux": torch.zeros(4, dtype=DTYPE),
     }
-    residuals.update(overrides)
+    if sealed is not None:
+        residuals["sealed"] = sealed
     return residuals
 
 
@@ -274,7 +278,9 @@ def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
     saved_values, loaded_values = mask.values, loaded_mask.values
     assert isinstance(saved_values, torch.Tensor) and isinstance(loaded_values, torch.Tensor)
     assert torch.allclose(saved_values, loaded_values)
-    assert tuple(loaded_mask.origin) == tuple(mask.origin)
+    saved_origin, loaded_origin = mask.origin, loaded_mask.origin
+    assert isinstance(saved_origin, torch.Tensor) and isinstance(loaded_origin, torch.Tensor)
+    assert tuple(loaded_origin.tolist()) == tuple(saved_origin.tolist())
     assert loaded_config.tag == "roundtrip"
     assert loaded_config.grid_dims == config.grid_dims
     assert loaded_config.window_edges == config.window_edges
@@ -318,7 +324,7 @@ class _Listen(nn.Module):
         return torch.cat([speed, speed * 0.5, speed * 0.1, torch.zeros_like(speed)], dim=1)
 
 
-def _audit(behaviour: nn.Module) -> dict:
+def _audit(behaviour: nn.Module) -> AuditNumbers:
     geometry, scales, grids, fluid = _scene()
     model = _network()
     model.forward = behaviour.forward
@@ -334,7 +340,8 @@ def test_the_audit_catches_a_parameter_blind_field():
 
 def test_the_audit_reports_every_number_it_promises():
     numbers = _audit(_Listen())
-    for key in ("A1_flux_ratio", "A2_sealed_mask_mean", "A2_sealed_normal_speed",
+    for key in ("A1_flux_ratio", "A2_sealed_mask_mean", "A2_sealed_mean_speed_ms",
+                "A2_sealed_max_speed_ms",
                 "A3_quiescent_max_speed", "A4_divergence_ratio", "A5_wall_slope",
                 "A6_sensitivity_mean", "A6_sensitivity_min", "A7_jet_ratio_mean",
                 "A7_jet_ratio_min", "A8_door0_share", "A8_door1_share", "A8_door_share_spread"):

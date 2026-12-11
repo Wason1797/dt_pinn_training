@@ -2,6 +2,8 @@
 
 from functools import lru_cache
 
+from typing import Dict
+
 import numpy as np
 import pytest
 import torch
@@ -15,6 +17,7 @@ from training.rans_train import (
     SampleConfig,
     Scales,
     Stage,
+    TermValues,
     batch_geometry,
     build_grids,
     fluid_seeds,
@@ -206,8 +209,9 @@ def test_a_few_steps_reduce_the_boundary_loss():
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     stage = Stage(label="w1", window=1, iterations=40, lr=5e-3, transient=True,
                   parameterised=True, points=SampleConfig(120, 8, 6, 0))
-    weights = {"momentum_x": 0.0, "momentum_y": 0.0, "momentum_z": 0.0, "continuity": 0.0,
-               "windows": 1.0, "doors": 0.0, "flux": 0.0, "ic": 0.0}
+    weights: TermValues = {"momentum_x": 0.0, "momentum_y": 0.0, "momentum_z": 0.0,
+                           "continuity": 0.0, "windows": 1.0, "doors": 0.0, "flux": 0.0,
+                           "sealed": 0.0, "ic": 0.0}
     optimiser = torch.optim.Adam(model.parameters(), lr=stage.lr)
     balancer = LossBalancer(list(weights), enabled=False)
 
@@ -230,8 +234,9 @@ def test_the_step_uses_this_windows_dt_tau():
     batch = _batch(batch_mu=1, interior=40)
     model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     # weight the momentum term: the transient coefficient is inside it, and nowhere else
-    weights = {"momentum_x": 1.0, "momentum_y": 0.0, "momentum_z": 0.0, "continuity": 0.0,
-               "windows": 0.0, "doors": 0.0, "flux": 0.0, "ic": 0.0}
+    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 0.0, "momentum_z": 0.0,
+                           "continuity": 0.0, "windows": 0.0, "doors": 0.0, "flux": 0.0,
+                           "sealed": 0.0, "ic": 0.0}
     balancer = LossBalancer(list(weights), enabled=False)
 
     rows = {}
@@ -255,11 +260,12 @@ def test_chunked_accumulation_reproduces_the_full_batch_gradient():
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
                   parameterised=False, points=SampleConfig(60, 8, 6, 4))
-    weights = {key: 1.0 for key in ("momentum_x", "momentum_y", "momentum_z", "continuity",
-                                    "windows", "doors", "flux", "sealed", "ic")}
+    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 1.0, "momentum_z": 1.0,
+                           "continuity": 1.0, "windows": 1.0, "doors": 1.0, "flux": 1.0,
+                           "sealed": 1.0, "ic": 1.0}
     batch = _batch(batch_mu=1, interior=60)
 
-    def gradients(chunks: int, seed: int) -> dict:
+    def gradients(chunks: int, seed: int) -> Dict[str, torch.Tensor]:
         torch.manual_seed(seed)
         model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
         model.zero_grad(set_to_none=True)
@@ -289,8 +295,9 @@ def test_a_chunked_step_reports_the_full_batch_terms():
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
                   parameterised=False, points=SampleConfig(60, 8, 6, 4))
-    weights = {key: 1.0 for key in ("momentum_x", "momentum_y", "momentum_z", "continuity",
-                                    "windows", "doors", "flux", "sealed", "ic")}
+    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 1.0, "momentum_z": 1.0,
+                           "continuity": 1.0, "windows": 1.0, "doors": 1.0, "flux": 1.0,
+                           "sealed": 1.0, "ic": 1.0}
     batch = _batch(batch_mu=1, interior=60)
 
     torch.manual_seed(0)
