@@ -96,10 +96,12 @@ class RunConfig:
                                    # end on a 30k schedule they are a fifth of the run's wall clock
     progress_every: int = 5_000     # conditions + prediction plot, so the field can be watched
     inference_dims: Tuple[int, int, int] = (96, 64, 32)
+    log_every: int = 10             # the console line: the only sign of life at 4 s/step
     plot_every: int = 500
     snapshot_every: int = 20_000
     seed: int = 0
     device: str = "auto"            # auto | cpu | mps | cuda
+    terminal_images: bool = True    # draw the conditions and progress figures in the terminal
     tag: str = "rans_ns"
     run_date: str = ""
     max_iters: int = 0              # >0 overrides every stage's length (smoke/ETA runs)
@@ -121,11 +123,14 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument("--static-weights", action="store_true", help="disable loss balancing")
     parser.add_argument("--smoke", action="store_true", help="20 iterations, tiny grid and batch")
     parser.add_argument("--dry-run", action="store_true", help="geometry, plots, mask, then exit")
+    parser.add_argument("--no-terminal-images", action="store_true",
+                        help="keep the figures on disk instead of drawing them in the terminal")
     args = parser.parse_args(list(argv))
 
     cfg = RunConfig(tag=args.tag, device=args.device, max_iters=args.max_iters,
                     resume=args.resume, seed=args.seed, dry_run=args.dry_run,
-                    balance_enabled=not args.static_weights)
+                    balance_enabled=not args.static_weights,
+                    terminal_images=not args.no_terminal_images)
     if args.lr is not None:
         cfg = replace(cfg, lr=args.lr)
     if args.smoke:
@@ -136,8 +141,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             cfg, max_iters=cfg.max_iters or 20, grid_dims=(96, 64, 32),
             inference_dims=(48, 32, 16), points_interior=600, points_per_window=120,
             points_per_door=60, points_ic=60, batch_mu=2,
-            inference_every=20, progress_every=20, plot_every=5, snapshot_every=20, rar_every=10,
-            audit_every=40,
+            inference_every=20, progress_every=20, plot_every=5, log_every=5, snapshot_every=20,
+            rar_every=10, audit_every=40,
             rar_pool=400,
             stage1_w1=20, stage1_w2=20, stage2_w3=20, stage3=20,
         )
@@ -2662,6 +2667,28 @@ def _next_weights(candidate: object, fallback: TermValues) -> TermValues:
     return weights
 
 
+def show_image(path: Path, width: int = 110, enabled: bool = True) -> bool:
+    """Draw a PNG in the terminal as ANSI half-blocks. Returns whether anything was drawn.
+
+    Never raises, and does nothing when stdout is not a terminal: a run started under ``nohup ... >
+    training_console.log`` must not fill its log with escape codes, and a missing renderer must never
+    stop a 30 000-step run over a plotting nicety.
+    """
+    if not enabled:
+        return False
+    stream = sys.stdout
+    if not (hasattr(stream, "isatty") and stream.isatty()):
+        log.debug("not a terminal; %s stays on disk", path)
+        return False
+    try:
+        from scripts.show_image import render
+        print(render(path, width))
+    except (ImportError, OSError, ValueError, KeyError, IndexError) as error:
+        log.warning("could not draw %s in the terminal: %s", path, error)
+        return False
+    return True
+
+
 def finish_stage(run_dir: Path, model: nn.Module, mask_module: FluidMask, cfg: RunConfig,
                  scales: Scales, index: int, iteration: int,
                  previous_model: nn.Module | None) -> nn.Module:
@@ -2737,6 +2764,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[5/7] setup figure ....", end=" ", flush=True)
     paths = write_startup_artifacts(cfg, geometry, scales, grids, sampled.points, run_dir)
     print(paths["conditions"])
+    show_image(paths["conditions"], enabled=cfg.terminal_images)
 
     if cfg.dry_run:
         print("[dry run] geometry, mask and figures only; no training")
@@ -2855,6 +2883,20 @@ def main(argv: Sequence[str] | None = None) -> int:
                 weights = next_weights
             iteration += 1
 
+            # The text line and the figures have separate cadences on purpose: the line is cheap and
+            # the only sign of life during a 34-hour run (every 10 steps), while each figure costs a
+            # render (500 for the loss plot, 5 000 for the prediction, 10 000 for the inference file).
+            if iteration % cfg.log_every == 0:
+                done = step - start_step + 1
+                rate = (time.time() - stage_started) / max(done, 1)
+                log.info("Stage %d %s | %d/%d | total %.3e | mom %.1e cont %.1e win %.1e door %.1e "
+                         "flux %.1e | lr %.2e | %.3f s/step | ETA %s",
+                         index + 1, stage.label, step + 1, stage.iterations, row["loss"],
+                         row.get("momentum_x", 0.0), row.get("continuity", 0.0),
+                         row.get("windows", 0.0), row.get("doors", 0.0), row.get("flux", 0.0),
+                         scheduler.get_last_lr()[0], rate,
+                         time.strftime("%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))))
+
             if iteration % cfg.plot_every == 0 or step == 0:
                 with history_path.open("a", newline="") as handle:
                     csv.writer(handle).writerow(
@@ -2864,16 +2906,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                         + [f"{row.get(key, 0.0):.6e}" for key in LOSS_KEYS]
                         + [f"{weights.get(key, 0.0):.4f}" for key in LOSS_KEYS])
                 plot_losses(history_path, run_dir / "loss.png")
-                elapsed = time.time() - stage_started
-                done = step - start_step + 1
-                rate = elapsed / max(done, 1)
-                log.info("Stage %d %s | %d/%d | total %.3e | mom %.1e cont %.1e win %.1e door %.1e "
-                         "flux %.1e | lr %.2e | %.3f s/step | ETA %s",
-                         index + 1, stage.label, step + 1, stage.iterations, row["loss"],
-                         row.get("momentum_x", 0.0), row.get("continuity", 0.0),
-                         row.get("windows", 0.0), row.get("doors", 0.0), row.get("flux", 0.0),
-                         scheduler.get_last_lr()[0], rate,
-                         time.strftime("%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))))
 
             if iteration % cfg.progress_every == 0:
                 half = np.full((1, 6), 0.5)
@@ -2886,10 +2918,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                                      need_laplacian=False)
                 model.train()
                 predicted = field.uvw.detach().cpu().numpy() * scales.u_ref
-                plot_training_setup(geometry, scales, sampled.points, grids.mask,
-                                    progress / ("iter_%06d.png" % iteration), coords=slice_points,
-                                    uvw=predicted, step=iteration,
+                progress_path = progress / ("iter_%06d.png" % iteration)
+                plot_training_setup(geometry, scales, sampled.points, grids.mask, progress_path,
+                                    coords=slice_points, uvw=predicted, step=iteration,
                                     note="total %.2e" % row["loss"])
+                show_image(progress_path, enabled=cfg.terminal_images)
 
             if iteration % cfg.inference_every == 0:
                 # the physical time this stage stands at: a window-1 snapshot at 15 s, not 300 s

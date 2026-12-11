@@ -33,6 +33,7 @@ from training.rans_train import (
     parse_args,
     plan_stages,
     plot_losses,
+    plot_training_setup,
     reference_scales,
     save_checkpoint,
     scalar_losses,
@@ -253,6 +254,43 @@ def test_a_checkpoint_saved_in_float64_loads_as_the_runs_float32(tmp_path):
     loaded_values = loaded_mask.values
     assert isinstance(loaded_values, torch.Tensor)
     assert loaded_values.dtype == torch.float32
+
+
+def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(tmp_path, monkeypatch):
+    """A run under nohup must not fill its log with escape codes, and a tty must show the picture."""
+    from training.rans_train import show_image
+
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12).to(torch.float32)
+    figure = export_snapshot(_network(), mask, scales, grids.mask, fluid, (48, 32, 16),
+                             np.full((1, 6), 0.5), 300.0, tmp_path / "snap.vtu")
+    del figure
+
+    class _Terminal:
+        def __init__(self) -> None:
+            self.written = ""
+            self.picture = tmp_path / "progress.png"
+
+        def isatty(self) -> bool:
+            return True
+
+        def write(self, text: str) -> int:
+            self.written += text
+            return len(text)
+
+        def flush(self) -> None:
+            return None
+
+    # not a terminal: nothing drawn, no escape codes anywhere
+    assert show_image(tmp_path / "missing.png") is False
+    assert show_image(tmp_path / "missing.png", enabled=False) is False
+
+    terminal = _Terminal()
+    plot_training_setup(geometry, scales, np.zeros((1, 3)), grids.mask, terminal.picture)
+    monkeypatch.setattr("sys.stdout", terminal)
+    assert show_image(terminal.picture, width=40) is True
+    assert "\x1b[38;2;" in terminal.written, "the picture is ANSI half-blocks"
+    assert "\u2580" in terminal.written
 
 
 def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
