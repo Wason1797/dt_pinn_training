@@ -105,6 +105,7 @@ class RunConfig:
     device: str = "auto"            # auto | cpu | mps | cuda
     terminal_images: bool = True    # draw the conditions and progress figures in the terminal
     terminal_panels: int = 1        # 1 = the whole figure (an overview); 3 = one panel at a time
+    terminal_protocol: str = "auto"  # auto | kitty | iterm | blocks (see scripts/show_image.py)
     tag: str = "rans_ns"
     run_date: str = ""
     max_iters: int = 0              # >0 overrides every stage's length (smoke/ETA runs)
@@ -130,13 +131,17 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
                         help="keep the figures on disk instead of drawing them in the terminal")
     parser.add_argument("--terminal-panels", type=int, default=1, choices=(1, 2, 3),
                         help="draw the whole figure (1, default) or one panel at a time (3)")
+    parser.add_argument("--image-protocol", default="auto",
+                        choices=("auto", "kitty", "iterm", "blocks"),
+                        help="how to draw: a graphics protocol, or ANSI blocks")
     args = parser.parse_args(list(argv))
 
     cfg = RunConfig(tag=args.tag, device=args.device, max_iters=args.max_iters,
                     resume=args.resume, seed=args.seed, dry_run=args.dry_run,
                     balance_enabled=not args.static_weights,
                     terminal_images=not args.no_terminal_images,
-                    terminal_panels=int(args.terminal_panels))
+                    terminal_panels=int(args.terminal_panels),
+                    terminal_protocol=str(args.image_protocol))
     if args.lr is not None:
         cfg = replace(cfg, lr=args.lr)
     if args.smoke:
@@ -2692,7 +2697,7 @@ def _renderer():
 
 
 def show_image(path: Path, width: int | None = None, panels: int = 1,
-               enabled: bool = True) -> bool:
+               enabled: bool = True, cfg_protocol: str = "auto") -> bool:
     """Draw a PNG in the terminal as ANSI half-blocks. Returns whether anything was drawn.
 
     ``width=None`` means "as wide as this terminal allows": a picture wider than the terminal does not
@@ -2710,7 +2715,20 @@ def show_image(path: Path, width: int | None = None, panels: int = 1,
         log.debug("not a terminal; %s stays on disk", path)
         return False
     try:
-        pieces = _renderer().render_panels(path, width, panels)
+        renderer = _renderer()
+        protocol = renderer.image_protocol(cfg_protocol)
+        if protocol == "kitty":
+            columns = renderer.terminal_width(width)
+            print(renderer.kitty_payload(renderer.png_bytes(path), columns=columns))
+            sys.stdout.flush()
+            return True
+        if protocol == "iterm":
+            # a pixel width near the terminal's own, so the drawing is not wider than the window
+            columns = renderer.terminal_width(width)
+            print(renderer.iterm_payload(renderer.png_bytes(path), width_px=columns * 9))
+            sys.stdout.flush()
+            return True
+        pieces = renderer.render_panels(path, width, panels)
     except (ImportError, OSError, ValueError, KeyError, IndexError) as error:
         log.warning("could not draw %s in the terminal: %s", path, error)
         return False
@@ -2796,7 +2814,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[5/7] setup figure ....", end=" ", flush=True)
     paths = write_startup_artifacts(cfg, geometry, scales, grids, sampled.points, run_dir)
     print(paths["conditions"])
-    show_image(paths["conditions"], panels=cfg.terminal_panels, enabled=cfg.terminal_images)
+    show_image(paths["conditions"], panels=cfg.terminal_panels, enabled=cfg.terminal_images,
+               cfg_protocol=cfg.terminal_protocol)
 
     if cfg.dry_run:
         print("[dry run] geometry, mask and figures only; no training")
@@ -2955,7 +2974,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                                     coords=slice_points, uvw=predicted, step=iteration,
                                     note="total %.2e" % row["loss"])
                 show_image(progress_path, panels=cfg.terminal_panels,
-                           enabled=cfg.terminal_images)
+                           enabled=cfg.terminal_images, cfg_protocol=cfg.terminal_protocol)
 
             if iteration % cfg.inference_every == 0:
                 # the physical time this stage stands at: a window-1 snapshot at 15 s, not 300 s

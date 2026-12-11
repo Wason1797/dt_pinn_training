@@ -13,6 +13,8 @@ A 1980x660 figure at the default width is 120 columns x 20 rows: the whole pictu
 from __future__ import annotations
 
 import argparse
+import base64
+import io
 import os
 import shutil
 from pathlib import Path
@@ -105,6 +107,60 @@ def terminal_width(requested: int | None = None, margin: int = 2) -> int:
     columns = shutil.get_terminal_size(fallback=(110, 40)).columns
     limit = max(20, columns - margin)
     return limit if requested is None else max(20, min(int(requested), limit))
+
+
+def image_protocol(requested: str | None = None) -> str:
+    """``kitty``, ``iterm`` or ``blocks``.
+
+    ``blocks`` is the ANSI fallback, and it is what a 108-column terminal gets: at that width a
+    1980-pixel figure is sampled once per 18 pixels, which is a smear whatever the escape codes say.
+    The graphics protocols send the PNG itself, so the terminal draws real pixels at whatever size it
+    likes. Detected from the environment; ``--image-protocol`` overrides.
+    """
+    if requested in {"kitty", "iterm", "blocks"}:
+        return str(requested)
+    environment = os.environ
+    term = environment.get("TERM", "")
+    program = environment.get("TERM_PROGRAM", "").lower()
+    # Ghostty, kitty and WezTerm all implement the Kitty graphics protocol; Ghostty does not
+    # implement iTerm2's OSC 1337 at all, so it must not be sent that.
+    if environment.get("KITTY_WINDOW_ID") or "kitty" in term or program in {"ghostty", "wezterm"}:
+        return "kitty"
+    if environment.get("GHOSTTY_RESOURCES_DIR"):
+        return "kitty"
+    if program in {"iterm.app", "vscode", "hyper", "tabby"}:
+        return "iterm"
+    return "blocks"
+
+
+def png_bytes(source: Path | str | Image.Image) -> bytes:
+    """The PNG itself, whether the caller handed over a path or an open image."""
+    if isinstance(source, Image.Image):
+        buffer = io.BytesIO()
+        source.save(buffer, format="PNG")
+        return buffer.getvalue()
+    return Path(source).read_bytes()
+
+
+def kitty_payload(png: bytes, columns: int | None = None) -> str:
+    """The Kitty graphics protocol: base64 PNG in 4 kB chunks, transmit and display."""
+    encoded = base64.b64encode(png).decode("ascii")
+    chunks = [encoded[index:index + 4096] for index in range(0, len(encoded), 4096)]
+    parts = []
+    for index, chunk in enumerate(chunks):
+        fields = ["m=%d" % (1 if index < len(chunks) - 1 else 0)]
+        if index == 0:
+            fields = ["a=T", "f=100"] + (["c=%d" % columns] if columns else []) + fields
+        parts.append("\x1b_G%s;%s\x1b\\" % (",".join(fields), chunk))
+    return "".join(parts)
+
+
+def iterm_payload(png: bytes, width_px: int | None = None) -> str:
+    """The iTerm2 inline-image protocol, which iTerm2, WezTerm, Ghostty and VS Code all read."""
+    options = "inline=1;preserveAspectRatio=1"
+    if width_px:
+        options += ";width=%dpx" % int(width_px)
+    return "\x1b]1337;File=%s:%s\x07" % (options, base64.b64encode(png).decode("ascii"))
 
 
 def _fit(columns: int, piece_w: float, piece_h: float, max_rows: int) -> int:
