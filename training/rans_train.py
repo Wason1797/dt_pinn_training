@@ -8,11 +8,16 @@ Run:
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Sequence, Tuple
+from typing import List, Sequence, Tuple
+
+import numpy as np
+import pyvista as pv
+from scipy import ndimage
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
 GEOMETRY_DIR = REPO_ROOT / "geometries"
@@ -115,3 +120,492 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             stage1_w1=20, stage1_w2=20, stage2_w3=20, stage3=20,
         )
     return replace(cfg, run_date=cfg.run_date or time.strftime("%Y-%m-%d"))
+
+
+# ---------------------------------------------------------------------------
+# Geometry (spec 2.1-2.2)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Patch:
+    """One opening: where it is, which way it faces, how big its **aperture** is, and its plane."""
+
+    name: str                        # "window_1", "door_2"
+    kind: str                        # "inlet" | "closed_wall" | "outlet"
+    body: pv.PolyData                # the STL body it came from
+    axis: int                        # axis the opening is normal to (1 = y here)
+    side: float                      # +1 on the high-coordinate face of `axis`, -1 on the low one
+    low: Tuple[float, float, float]  # the opening body's rectangle, in metres
+    high: Tuple[float, float, float]
+    plane: float                     # the coordinate along `axis` where the fluid meets the opening
+    inset: float                     # in-plane margin shared by the cut, the sampling and the taper
+    area: float                      # m^2, the APERTURE (body rectangle minus 2*inset on each axis)
+
+    @property
+    def aperture_low(self) -> np.ndarray:
+        """Body low, pushed in by ``inset`` on the in-plane axes: where the wall is actually cut."""
+        low = np.array(self.low, dtype=np.float64)
+        for axis in range(3):
+            if axis != self.axis:
+                low[axis] += self.inset
+        return low
+
+    @property
+    def aperture_high(self) -> np.ndarray:
+        """Body high, pulled in by ``inset`` on the in-plane axes."""
+        high = np.array(self.high, dtype=np.float64)
+        for axis in range(3):
+            if axis != self.axis:
+                high[axis] -= self.inset
+        return high
+
+    @property
+    def centre(self) -> np.ndarray:
+        """Centre of the aperture, on ``plane``."""
+        centre = 0.5 * (self.aperture_low + self.aperture_high)
+        centre[self.axis] = self.plane
+        return centre
+
+    @property
+    def outward_normal(self) -> np.ndarray:
+        """Unit normal pointing out of the room: ``e_axis * side``. Used by the doors and Test 6."""
+        normal = np.zeros(3, dtype=np.float64)
+        normal[self.axis] = self.side
+        return normal
+
+    @property
+    def inward_normal(self) -> np.ndarray:
+        """Unit normal pointing into the room: ``-e_axis * side``. Used by the inlets and the jets."""
+        return -self.outward_normal
+
+    def box(self, margin: float = 0.05) -> Tuple[float, ...]:
+        """(x0, x1, y0, y1, z0, z1): the aperture in-plane, the body extent ± margin along the normal.
+
+        The inset lives in the aperture, not here, so the cut, ``sample_patch``, ``frame_weight``
+        and ``area`` are all the same rectangle by construction. Separate insets are how a 2 cm ring
+        of uncut wall ends up inside the patch, where ``ell ~ 0`` and the inlet target is not zero.
+        """
+        low = self.aperture_low
+        high = self.aperture_high
+        bounds: List[float] = []
+        for axis in range(3):
+            if axis == self.axis:
+                bounds += [self.low[axis] - margin, self.high[axis] + margin]
+            else:
+                bounds += [float(low[axis]), float(high[axis])]
+        return tuple(bounds)
+
+
+@dataclass(frozen=True)
+class Geometry:
+    room: pv.PolyData             # RoomVolume.stl, the fluid envelope (INTACT: the domain)
+    mask_surface: pv.PolyData     # the envelope with the eight openings clipped out (the mask)
+    walls: pv.PolyData            # RoomVolume_Walls.stl, all 10 bodies
+    closed_windows: Tuple[Patch, Patch]
+    inlets: Tuple[Patch, ...]     # exactly 6
+    doors: Tuple[Patch, ...]      # exactly 2
+    bounds: Tuple[float, ...]     # (x0,x1,y0,y1,z0,z1)
+
+
+def split_windows(windows_stl: pv.PolyData) -> List[pv.PolyData]:
+    """The 8 window bodies, sorted west -> east by centroid x."""
+    return sorted(list(windows_stl.split_bodies()), key=lambda body: float(body.center[0]))
+
+
+def patch_from_body(body: pv.PolyData, name: str, kind: str,
+                    room_bounds: Sequence[float], inset: float = 0.02) -> Patch:
+    """The aperture of one opening, the plane the fluid crosses it on, and its normals.
+
+    The thin axis of the body's bounding box is the opening's normal axis; the side comes from which
+    side of the room the body sits on.
+
+    ``plane`` is the **fluid-facing face**: the low face when the opening sits on the high-coordinate
+    side of the room (``side > 0``) and the high face when it sits on the low side (``side < 0``).
+    Measured, that is 8.836 m for the windows (the glass, 0.32 m inside the envelope's 9.155 plane)
+    and +0.095 m for the doors (the inner threshold). The door case is the one that goes wrong if it
+    is not spelled out: a door body spans y = [-0.003, +0.095], so its *low* face is the outer skin
+    of the prism, and a patch there sits on the envelope boundary with the wall lip in the way
+    (measured mask mean 0.63) instead of in the doorway mouth (0.78).
+
+    ``area`` is the aperture, ``(high - low - 2*inset)`` over the in-plane axes, because that is the
+    rectangle the clip cuts, the sampler fills and the flux integral weights.
+    """
+    b = body.bounds
+    spans = np.array([b[1] - b[0], b[3] - b[2], b[5] - b[4]], dtype=np.float64)
+    axis = int(np.argmin(spans))
+    mid = 0.5 * (b[2 * axis] + b[2 * axis + 1])
+    room_mid = 0.5 * (room_bounds[2 * axis] + room_bounds[2 * axis + 1])
+    side = 1.0 if mid >= room_mid else -1.0
+    in_plane = [a for a in range(3) if a != axis]
+    low = np.array([b[2 * a] for a in range(3)], dtype=np.float64)
+    high = np.array([b[2 * a + 1] for a in range(3)], dtype=np.float64)
+    aperture = np.prod([high[a] - low[a] - 2.0 * inset for a in in_plane])
+    if aperture <= 0.0:
+        raise ValueError(f"{name}: degenerate aperture, area {aperture}")
+    plane = float(low[axis] if side > 0 else high[axis])
+    return Patch(name=name, kind=kind, body=body, axis=axis, side=side,
+                 low=tuple(low), high=tuple(high), plane=plane, inset=float(inset),
+                 area=float(aperture))
+
+
+def partition_openings(windows_stl: pv.PolyData, doors_stl: pv.PolyData, room: pv.PolyData,
+                       drop_from_ends: int = 1) -> Tuple[Tuple[Patch, Patch],
+                                                         Tuple[Patch, ...],
+                                                         Tuple[Patch, ...]]:
+    """8 windows -> 2 closed end windows + 6 active inlets; 2 doors. All normals computed.
+
+    The two outermost window bodies are kept as solid panels by name (``window_0``, ``window_7``),
+    not by position, so the patch names survive a re-export that reorders the STL bodies.
+    """
+    bodies = split_windows(windows_stl)
+    if len(bodies) - 2 * drop_from_ends < 1:
+        raise ValueError(f"cannot drop {drop_from_ends} bodies from each end of {len(bodies)} windows")
+    bounds = room.bounds
+    closed = tuple(patch_from_body(bodies[i], f"window_{i}", "closed_wall", bounds)
+                   for i in list(range(drop_from_ends)) + list(range(len(bodies) - drop_from_ends,
+                                                                     len(bodies))))
+    inlets = tuple(patch_from_body(bodies[i], f"window_{i}", "inlet", bounds)
+                   for i in range(drop_from_ends, len(bodies) - drop_from_ends))
+    door_bodies = sorted(list(doors_stl.split_bodies()), key=lambda body: float(body.center[0]))
+    doors = tuple(patch_from_body(body, f"door_{j}", "outlet", bounds)
+                  for j, body in enumerate(door_bodies))
+    return closed, inlets, doors
+
+
+def cut_openings(room: pv.PolyData, openings: Sequence[Patch],
+                 margin: float = 0.05) -> pv.PolyData:
+    """The envelope with each opening's aperture removed, by exact box clipping.
+
+    ``clip_box(box, invert=True)`` keeps everything *outside* the box: VTK clips the crossing
+    triangles, so the hole has exactly the box's edges and surviving cells are untouched. The box is
+    ``Patch.box`` — the aperture, grown by ``margin`` along the normal to cover both envelope layers
+    (pocket back at y~8.85 and wall at y~9.0, measured).
+    """
+    surface = room
+    for patch in openings:
+        surface = surface.clip_box(patch.box(margin), invert=True)
+    return surface.extract_surface(algorithm="dataset_surface")
+
+
+def load_geometry(geometry_dir: Path) -> Geometry:
+    """Read the four STLs, partition, cut the mask surface, validate. Logs the manifest."""
+    geometry_dir = Path(geometry_dir)
+    room = pv.read(geometry_dir / "RoomVolume.stl")
+    walls = pv.read(geometry_dir / "RoomVolume_Walls.stl")
+    windows = pv.read(geometry_dir / "Windows.stl")
+    doors = pv.read(geometry_dir / "Doors.stl")
+
+    closed, inlets, door_patches = partition_openings(windows, doors, room)
+    if len(inlets) != 6 or len(door_patches) != 2 or len(closed) != 2:
+        raise RuntimeError(
+            f"expected 6 inlets / 2 doors / 2 closed panels, got "
+            f"{len(inlets)} / {len(door_patches)} / {len(closed)}")
+
+    mask_surface = cut_openings(room, list(inlets) + list(door_patches))
+    geometry = Geometry(room=room, mask_surface=mask_surface, walls=walls,
+                        closed_windows=closed, inlets=inlets, doors=door_patches,
+                        bounds=tuple(float(value) for value in room.bounds))
+
+    def area(mesh: pv.PolyData) -> float:
+        return float(np.asarray(mesh.compute_cell_sizes(area=True)["Area"]).sum())
+
+    log.info("geometry: room %d cells / %.2f m2, mask %d cells / %.2f m2",
+             room.n_cells, area(room), mask_surface.n_cells, area(mask_surface))
+    for patch in closed + inlets + door_patches:
+        log.info("  %-9s %-11s plane %7.3f  area %6.4f m2  centre (%.3f, %.3f, %.3f)",
+                 patch.name, patch.kind, patch.plane, patch.area, *patch.centre)
+    return geometry
+
+
+# ---------------------------------------------------------------------------
+# Distance grid (Phase 3)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class DistanceGrid:
+    """|d_wall| at the nodes of a uniform grid, metres, plus the geometry to place it."""
+
+    values: np.ndarray            # (nx, ny, nz) float32, >= 0
+    origin: Tuple[float, float, float]
+    spacing: Tuple[float, float, float]
+
+    @property
+    def dims(self) -> Tuple[int, int, int]:
+        return (int(self.values.shape[0]), int(self.values.shape[1]), int(self.values.shape[2]))
+
+
+@dataclass(frozen=True)
+class Grids:
+    """The two fields a run needs, and they must not be confused with each other."""
+
+    domain: DistanceGrid          # envelope INTACT   -> which voxels are fluid (T-15)
+    mask: DistanceGrid            # envelope CUT      -> what the wall mask sees (T-16)
+
+
+def build_distance_grid(surface: pv.PolyData, dims: Tuple[int, int, int] = (192, 128, 64),
+                        pad: float = 0.05, smooth_voxels: float = 1.0,
+                        lattice: Tuple[Sequence[float], Sequence[float]] | None = None) -> DistanceGrid:
+    """Exact point-to-triangle |d| on the nodes, Gaussian-smoothed, re-clamped to 0 on the surface.
+
+    VTK's implicit-distance filter gives the magnitude and is fast (3 s for 1.5 M nodes). The
+    orientation of this export is inconsistent, so the sign is discarded on purpose: the mask only
+    ever needs ``tanh(|d| / delta_wall)``, which is 0 on the surface either way.
+
+    ``lattice`` pins origin and spacing so a second grid lands on the same nodes as the first.
+    """
+    if lattice is None:
+        lo = np.array(surface.bounds[::2], dtype=np.float64)
+        hi = np.array(surface.bounds[1::2], dtype=np.float64)
+        margin = pad * (hi - lo)
+        lo, hi = lo - margin, hi + margin
+        spacing = (hi - lo) / (np.array(dims, dtype=np.float64) - 1.0)
+    else:
+        lo = np.asarray(lattice[0], dtype=np.float64)
+        spacing = np.asarray(lattice[1], dtype=np.float64)
+    dims = (int(dims[0]), int(dims[1]), int(dims[2]))
+    probe = pv.ImageData(dimensions=dims, spacing=tuple(spacing), origin=tuple(lo))
+    raw = np.asarray(probe.compute_implicit_distance(surface)["implicit_distance"],
+                     dtype=np.float64)
+    # VTK hands back ImageData point data with x varying fastest, so a flat array of length
+    # nx*ny*nz is (nz, ny, nx) in C order. reshape(dims) scrambles the room on all three axes.
+    raw = np.abs(raw).reshape((dims[2], dims[1], dims[0])).transpose(2, 1, 0)   # (nx, ny, nz)
+    on_surface = raw < 0.5 * float(np.min(spacing))
+    if smooth_voxels > 0.0:
+        smoothed = ndimage.gaussian_filter(raw, sigma=float(smooth_voxels), mode="nearest")
+    else:
+        smoothed = raw
+    smoothed[on_surface] = 0.0
+    return DistanceGrid(values=np.asarray(smoothed, dtype=np.float32),
+                        origin=tuple(float(v) for v in lo),
+                        spacing=tuple(float(v) for v in spacing))
+
+
+def build_grids(geometry: Geometry, dims: Tuple[int, int, int] = (192, 128, 64), pad: float = 0.05,
+                smooth_voxels: float = 1.0) -> Grids:
+    """Both grids on the same lattice, so a voxel index means the same place in either one."""
+    domain = build_distance_grid(geometry.room, dims, pad, smooth_voxels)
+    mask = build_distance_grid(geometry.mask_surface, dims, pad, smooth_voxels,
+                               lattice=(domain.origin, domain.spacing))
+    return Grids(domain=domain, mask=mask)
+
+
+def save_grids(grids: Grids, path: Path) -> None:
+    """Cache both fields, so a resume does not rebuild them (~12 MB at 192x128x64)."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(path, domain_values=grids.domain.values, mask_values=grids.mask.values,
+                        domain_origin=np.asarray(grids.domain.origin),
+                        domain_spacing=np.asarray(grids.domain.spacing))
+
+
+def load_grids(path: Path) -> Grids:
+    with np.load(Path(path)) as data:
+        origin = tuple(float(v) for v in data["domain_origin"])
+        spacing = tuple(float(v) for v in data["domain_spacing"])
+        domain = DistanceGrid(values=data["domain_values"], origin=origin, spacing=spacing)
+        mask = DistanceGrid(values=data["mask_values"], origin=origin, spacing=spacing)
+    return Grids(domain=domain, mask=mask)
+
+
+# ---------------------------------------------------------------------------
+# Reference scales, manifest and the startup plot (T-13)
+# ---------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Scales:
+    """Non-dimensionalisation, all in metres and m/s."""
+
+    centre: np.ndarray                # x_c, the bbox centre
+    l_ref: float                      # 7.7355 m, half the long dimension
+    u_ref: float                      # 12.510 m/s
+    re_0: float                       # 6.4085e6
+    u_max: float
+    window_edges: Tuple[float, ...]   # (0.0, 15.0, 75.0, 300.0) s
+    d_tau: Tuple[float, ...]          # (24.26, 97.03, 363.87) -- one per window
+
+    def tau(self, window: int, t_seconds: float) -> float:
+        """Physical time -> this window's local tau in [0, 1]; ``window`` is 0-based."""
+        low = self.window_edges[window]
+        high = self.window_edges[window + 1]
+        return float((t_seconds - low) / (high - low))
+
+    def dt_tau(self, window: int) -> float:
+        """The dimensionless length of this window; the transient term divides by it."""
+        return float(self.d_tau[window])
+
+
+def reference_scales(geometry: Geometry, u_max: float, nu: float,
+                     window_edges: Sequence[float]) -> Scales:
+    """L_ref, U_ref, Re_0 and the geometric windows.
+
+    ``L_ref`` is half the long dimension and ``U_ref`` is ``u_max`` scaled by the inlet-to-outlet
+    aperture ratio, so both come out of the export rather than out of a table:
+
+        L_ref = 0.5 * (x_max - x_min) = 0.5 * 15.471 = 7.7355 m
+        U_ref = u_max * (sum A_inlet / sum A_door) = 5.0 * (10.5522 / 4.2176) = 12.510 m/s
+
+    ``d_tau`` is per window, not per run: the three windows differ by 15x, so a single value would
+    weight the transient term wrongly in two of the three stages. ``d_tau = dt * U_ref / L_ref`` --
+    the convective time of the window.
+    """
+    bounds = geometry.bounds
+    l_ref = 0.5 * float(bounds[1] - bounds[0])
+    area_in = float(sum(patch.area for patch in geometry.inlets))
+    area_out = float(sum(patch.area for patch in geometry.doors))
+    u_ref = float(u_max) * area_in / area_out
+    re_0 = u_ref * l_ref / float(nu)
+    edges = tuple(float(value) for value in window_edges)
+    d_tau = tuple((edges[i + 1] - edges[i]) * u_ref / l_ref for i in range(len(edges) - 1))
+    centre = np.array([0.5 * (bounds[0] + bounds[1]),
+                       0.5 * (bounds[2] + bounds[3]),
+                       0.5 * (bounds[4] + bounds[5])], dtype=np.float64)
+    return Scales(centre=centre, l_ref=l_ref, u_ref=u_ref, re_0=re_0, u_max=float(u_max),
+                  window_edges=edges, d_tau=d_tau)
+
+
+def _patch_record(patch: Patch) -> dict:
+    return {
+        "name": patch.name,
+        "kind": patch.kind,
+        "axis": int(patch.axis),
+        "side": float(patch.side),
+        "plane": float(patch.plane),
+        "area_m2": float(patch.area),
+        "inset_m": float(patch.inset),
+        "centre": [float(v) for v in patch.centre],
+        "outward_normal": [float(v) for v in patch.outward_normal],
+        "inward_normal": [float(v) for v in patch.inward_normal],
+        "body_low": [float(v) for v in patch.low],
+        "body_high": [float(v) for v in patch.high],
+    }
+
+
+def write_manifest(geometry: Geometry, scales: Scales, path: Path) -> None:
+    """JSON: every patch's name, kind, centre, normal, area, plus the scales. The run's receipt."""
+    def area(mesh: pv.PolyData) -> float:
+        return float(np.asarray(mesh.compute_cell_sizes(area=True)["Area"]).sum())
+
+    payload = {
+        "geometry": {
+            "bounds": [float(v) for v in geometry.bounds],
+            "room_cells": int(geometry.room.n_cells),
+            "room_area_m2": area(geometry.room),
+            "mask_cells": int(geometry.mask_surface.n_cells),
+            "mask_area_m2": area(geometry.mask_surface),
+        },
+        "closed_windows": [_patch_record(patch) for patch in geometry.closed_windows],
+        "inlets": [_patch_record(patch) for patch in geometry.inlets],
+        "doors": [_patch_record(patch) for patch in geometry.doors],
+        "scales": {
+            "centre": [float(v) for v in scales.centre],
+            "l_ref": float(scales.l_ref),
+            "u_ref": float(scales.u_ref),
+            "re_0": float(scales.re_0),
+            "u_max": float(scales.u_max),
+            "window_edges": [float(v) for v in scales.window_edges],
+            "d_tau": [float(v) for v in scales.d_tau],
+        },
+    }
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload, indent=2) + "\n")
+
+
+def _axes(point: Sequence[float], kind: str, mode: str):
+    """Map a 3D point onto one panel: "plan" -> (x, y), "elevation" -> (y, z), "cloud" -> 3D."""
+    x, y, z = float(point[0]), float(point[1]), float(point[2])
+    if kind == "cloud":
+        return (x, y, z)
+    if kind == "plan":
+        return (x, y + 0.1) if mode == "text" else (x, y)
+    return (y, z + 0.1) if mode == "text" else (y, z)
+
+
+def plot_training_setup(geometry: Geometry, scales: Scales, interior: np.ndarray,
+                        grid: DistanceGrid, path: Path) -> None:
+    """What the run is about to learn: the room, the points, and every condition.
+
+    Panel 1 is the plan view at breathing height, drawn over the ``d_wall < 0.05 m`` contour of the
+    mask surface: every solid face, every closed end panel and every open inlet gap is visible in one
+    picture, so a wall cut in the wrong place shows up before iteration 1 instead of after a week.
+    Panel 2 is the long elevation (with the window plane marked), panel 3 the same cloud in 3D. The
+    inlets are green with an arrow along ``inward_normal``, the closed end panels red, the doors blue
+    with an arrow along ``outward_normal``; each inlet is labelled with its speed range.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    b = geometry.bounds
+    fig = plt.figure(figsize=(18, 6), dpi=110)
+    plan = fig.add_subplot(1, 3, 1)
+    elevation = fig.add_subplot(1, 3, 2)
+    cloud = fig.add_subplot(1, 3, 3, projection="3d")
+
+    z_mid = 0.5 * (b[4] + b[5])
+    band = np.abs(interior[:, 2] - z_mid) < 0.15
+    plan.scatter(interior[band, 0], interior[band, 1], s=1, c="0.6", label="interior points")
+    plan.set_xlabel("x [m]")
+    plan.set_ylabel("y [m]")
+    plan.set_title("plan view (z = %.2f m)" % z_mid)
+
+    # the mask surface's wall contour at this height: every solid face, every closed panel, every
+    # open inlet gap. If a wall was cut in the wrong place it is visible here, before training.
+    xs = grid.origin[0] + np.arange(grid.dims[0]) * grid.spacing[0]
+    ys = grid.origin[1] + np.arange(grid.dims[1]) * grid.spacing[1]
+    zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
+    k = int(np.argmin(np.abs(zs - z_mid)))
+    plan.contour(xs, ys, grid.values[:, :, k].T, levels=[0.05], colors="black", linewidths=0.8)
+
+    # arrows: inlets point into the room, doors point out, so a flipped normal is obvious
+    for patch in geometry.inlets + geometry.doors:
+        inward = patch.inward_normal if patch.kind == "inlet" else patch.outward_normal
+        plan.annotate("", xy=(patch.centre[0] + 1.2 * inward[0], patch.centre[1] + 1.2 * inward[1]),
+                      xytext=(patch.centre[0], patch.centre[1]),
+                      arrowprops={"arrowstyle": "->",
+                                  "color": "tab:green" if patch.kind == "inlet" else "tab:blue",
+                                  "lw": 1.4})
+
+    # The elevation is a PROJECTION, not a slab: a 0.3 m slice out of a 15.5 m long room holds a
+    # couple of hundred of the 19 200 points, and the panel looks broken while the run is fine.
+    elevation.scatter(interior[:, 1], interior[:, 2], s=1, c="0.6", alpha=0.35)
+    elevation.set_xlabel("y [m]")
+    elevation.set_ylabel("z [m]")
+    elevation.set_title("elevation (all %d points projected, y-z)" % len(interior))
+    elevation.axvline(geometry.inlets[0].plane, color="tab:green", lw=0.8, ls="--")
+    elevation.axvline(geometry.doors[0].plane, color="tab:blue", lw=0.8, ls="--")
+
+    cloud.scatter(interior[::20, 0], interior[::20, 1], interior[::20, 2], s=1, c="0.6")
+
+    for panel, kind in ((plan, "plan"), (elevation, "elevation"), (cloud, "cloud")):
+        for k, patch in enumerate(geometry.inlets):
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:green")
+            panel.text(*_axes(patch.centre, kind, "text"), "inlet %d" % (k + 1),
+                       color="tab:green", fontsize=7)
+        for patch in geometry.closed_windows:
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:red", marker="s")
+        for j, patch in enumerate(geometry.doors):
+            panel.scatter(*_axes(patch.centre, kind, "point"), s=40, c="tab:blue")
+            panel.text(*_axes(patch.centre, kind, "text"), "door %d" % (j + 1),
+                       color="tab:blue", fontsize=7)
+        panel.scatter([], [], c="tab:green", label="inlet (active)")
+        panel.scatter([], [], c="tab:red", marker="s", label="closed end panel")
+        panel.scatter([], [], c="tab:blue", label="door (outlet)")
+        # lower right: the window wall runs along the top of the plan view, and a legend there hides
+        # the inlet that matters most
+        panel.legend(loc="lower right", fontsize=7)
+
+    fig.suptitle(
+        "RANS-NS PINN: %d interior / %d inlet / %d closed / %d door patches, "
+        "L_ref = %.2f m, U_ref = %.2f m/s, Re_0 = %.2e, t = 0..%.0f s"
+        % (len(interior), len(geometry.inlets), len(geometry.closed_windows), len(geometry.doors),
+           scales.l_ref, scales.u_ref, scales.re_0, scales.window_edges[-1])
+    )
+    fig.tight_layout()
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(path)
+    plt.close(fig)
