@@ -59,11 +59,12 @@ class RunConfig:
     fourier_parameter: float = 0.5
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8               # parameter vectors per step
-    points_interior: int = 19200
+    points_interior: int = 4800     # cut from 19 200: see interior_chunks
     points_per_window: int = 6400   # split over 6 active windows
     points_per_door: int = 3200     # split over 2 doors
     points_ic: int = 3200
     coarse_factor: float = 0.25     # stage 1 runs at this fraction (the spec's 8k budget)
+    interior_chunks: int = 4        # interior points per graph = points_interior / this
     # optimisation
     lr: float = 5e-4
     lr_decay: float = 0.999947
@@ -1636,16 +1637,22 @@ def scalar_losses(residuals: Dict[str, torch.Tensor], stage: Stage) -> Dict[str,
     because the mask cannot be relied on to hold them: its mean over a sealed pane is 0.02 at
     96x64x32 but 0.23 at 128x96x48, so the panes are told to be still rather than assumed still.
     """
-    momentum = residuals["momentum"]
-    losses: Dict[str, torch.Tensor] = {
-        "momentum_x": momentum[:, 0].pow(2).mean(),
-        "momentum_y": momentum[:, 1].pow(2).mean(),
-        "momentum_z": momentum[:, 2].pow(2).mean(),
-        "continuity": residuals["continuity"].pow(2).mean(),
-        "windows": residuals["windows"].abs().sum(dim=1).mean(),
-        "doors": residuals["doors"].abs().sum(dim=1).mean(),
-        "flux": residuals["flux"].pow(2).mean(),
-    }
+    momentum = residuals.get("momentum")
+    losses: Dict[str, torch.Tensor] = {}
+    if momentum is not None:
+        losses["momentum_x"] = momentum[:, 0].pow(2).mean()
+        losses["momentum_y"] = momentum[:, 1].pow(2).mean()
+        losses["momentum_z"] = momentum[:, 2].pow(2).mean()
+    # the boundary terms are absent when this is called on an interior chunk alone, which is how
+    # accumulate_step keeps the memory of one chunk while summing to the full-batch gradient
+    if "continuity" in residuals:
+        losses["continuity"] = residuals["continuity"].pow(2).mean()
+    if "windows" in residuals:
+        losses["windows"] = residuals["windows"].abs().sum(dim=1).mean()
+    if "doors" in residuals:
+        losses["doors"] = residuals["doors"].abs().sum(dim=1).mean()
+    if "flux" in residuals:
+        losses["flux"] = residuals["flux"].pow(2).mean()
     if "sealed" in residuals:
         losses["sealed"] = residuals["sealed"].abs().sum(dim=1).mean()
     if stage.transient and "ic" in residuals:
@@ -1735,24 +1742,28 @@ def _effective_viscosity(field: Field, scales: Scales) -> torch.Tensor:
     return 1.0 / scales.re_0 + turbulence
 
 
-def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales,
-                  stage: Stage, balancer: LossBalancer,
-                  weights: Dict[str, float]) -> Tuple[torch.Tensor, Dict[str, float]]:
-    """One forward + residual + weighted loss. Returns ``(loss, log row)``.
+def _weighted_loss(terms: Dict[str, torch.Tensor], weights: Dict[str, float]) -> torch.Tensor:
+    """sum_k w_k * L_k as a tensor. Written out because ``sum()`` starts at the integer 0."""
+    total = torch.zeros((), dtype=next(iter(terms.values())).dtype,
+                        device=next(iter(terms.values())).device)
+    for key, value in terms.items():
+        total = total + weights.get(key, 0.0) * value
+    return total
 
-    The transient coefficient is ``1/scales.dt_tau(stage.window - 1)``, so window 1 sees
-    ``1/24.26 = 0.041`` and window 3 ``1/363.87 = 0.0027``. Reading a single value here is the
-    mistake this signature exists to prevent.
 
-    The balancer is updated at the end of the step with this step's detached terms; the weights it
-    returns are next step's, in ``row["weights_after"]``.
+def interior_residuals(model: nn.Module, mask_module: FluidMask, features: torch.Tensor,
+                       scales: Scales, stage: Stage) -> Dict[str, torch.Tensor]:
+    """The second-order part: momentum (N, 3) and continuity (N,) on one slice of interior points.
+
+    This is the only part of a step that needs the Laplacian, so it is the only part whose graph is
+    large enough to matter: measured at the real grid, a 2 400-point slice peaks at 14 GB and a
+    4 800-point one at 21 GB, because fifteen backward passes each keep their intermediates. Split
+    into chunks and accumulated, the peak belongs to one chunk while the gradient is still the
+    full-batch gradient.
     """
-    dtype = batch.interior.dtype
-    centre = torch.as_tensor(scales.centre, dtype=dtype)
     dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else None
-
-    interior = evaluate(model, mask_module, batch.interior, scales, stage.transient)
-    residuals: Dict[str, torch.Tensor] = {
+    interior = evaluate(model, mask_module, features, scales, stage.transient)
+    return {
         "momentum": momentum_residual(interior.uvw, interior.pressure, interior.coords,
                                       _effective_viscosity(interior, scales), dt_tau=dt_tau,
                                       du_dtau=interior.du_dtau, jac=interior.jacobian,
@@ -1760,10 +1771,22 @@ def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales
         "continuity": continuity(interior),
     }
 
+
+def boundary_residuals(model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales,
+                       stage: Stage) -> Dict[str, torch.Tensor]:
+    """Everything that needs at most a first derivative: windows, doors, flux, sealed, ic."""
+    dtype = batch.interior.dtype
+    device = batch.interior.device
+    # device as well as dtype: on mps a CPU tensor here fails at the first subtraction inside
+    # frame_weight_rows with "found at least two devices, mps:0 and cpu"
+    centre = torch.as_tensor(scales.centre, dtype=dtype, device=device)
+    residuals: Dict[str, torch.Tensor] = {}
+
     batch_mu, n_windows, per_window = batch.windows.shape[:3]
     window_field = evaluate(model, mask_module, batch.windows.reshape(-1, 10), scales,
                             stage.transient, need_jacobian=False, need_laplacian=False)
-    window_index = torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu)
+    window_index = torch.arange(n_windows, device=device).repeat_interleave(per_window).repeat(
+        batch_mu)
     mu_rows = batch.mu.repeat_interleave(n_windows * per_window, dim=0)
     points_m = window_field.coords * scales.l_ref + centre
     frame = frame_weight_rows(points_m, batch.aperture_low[window_index],
@@ -1780,7 +1803,7 @@ def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales
     n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
     door_field = evaluate(model, mask_module, batch.doors.reshape(-1, 10), scales, stage.transient,
                           need_jacobian=True, need_laplacian=False)
-    door_index = torch.arange(n_doors).repeat_interleave(per_door).repeat(batch_mu)
+    door_index = torch.arange(n_doors, device=device).repeat_interleave(per_door).repeat(batch_mu)
     residuals["doors"] = door_residual(door_field, _effective_viscosity(door_field, scales),
                                        door_index, batch.outward[door_index],
                                        scales.delta_backflow)
@@ -1801,13 +1824,80 @@ def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales
         ic_field = evaluate(model, mask_module, batch.initial, scales, transient=False,
                             need_jacobian=False, need_laplacian=False)
         residuals["ic"] = initial_condition(ic_field, batch.previous)
+    return residuals
 
+
+def training_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales,
+                  stage: Stage, balancer: LossBalancer,
+                  weights: Dict[str, float]) -> Tuple[torch.Tensor, Dict[str, float]]:
+    """One forward + residual + weighted loss. Returns ``(loss, log row)``.
+
+    The transient coefficient is ``1/scales.dt_tau(stage.window - 1)``, so window 1 sees
+    ``1/24.26 = 0.041`` and window 3 ``1/363.87 = 0.0027``. Reading a single value here is the
+    mistake this signature exists to prevent.
+
+    The balancer is updated at the end of the step with this step's detached terms; the weights it
+    returns are next step's, in ``row["weights_after"]``.
+
+    This is the whole batch in one graph. ``accumulate_step`` is the memory-bounded equivalent and
+    produces the same gradient; use it for anything larger than a few thousand interior points.
+    """
+    residuals: Dict[str, torch.Tensor] = {
+        **interior_residuals(model, mask_module, batch.interior, scales, stage),
+        **boundary_residuals(model, mask_module, batch, scales, stage),
+    }
     terms = scalar_losses(residuals, stage)
-    total = sum(weights.get(key, 0.0) * value for key, value in terms.items())
-    row: Dict[str, float] = {"loss": float(total.detach()), "dt_tau": dt_tau or 0.0}
+    total = _weighted_loss(terms, weights)
+    row: Dict[str, float] = {
+        "loss": float(total.detach()),
+        "dt_tau": float(scales.dt_tau(stage.window - 1)) if stage.transient else 0.0,
+    }
     row.update({key: float(value.detach()) for key, value in terms.items()})
     row["weights_after"] = balancer.update({key: value.detach() for key, value in terms.items()})
     return total, row
+
+
+def accumulate_step(model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales,
+                    stage: Stage, balancer: LossBalancer, weights: Dict[str, float],
+                    chunks: int) -> Tuple[float, Dict[str, float], Dict[str, float]]:
+    """The same step, with the interior batch split and its gradients accumulated.
+
+    Each chunk's loss is ``mean over that chunk`` scaled by ``len(chunk)/len(interior)``, so the sum
+    of the backwards is the full-batch gradient exactly -- the boundary terms are added once at the
+    end. The peak memory is one chunk's graph; the log row still reports the full-batch mean of every
+    term, which is what the balancer must see.
+
+    The caller owns ``optimiser.zero_grad()``; this function only calls ``backward()``. Returns
+    ``(total, row, next_weights)`` -- the weights come out separately because ``row`` holds floats.
+    """
+    total_points = int(len(batch.interior))
+    chunk_size = max(1, int(round(total_points / max(1, chunks))))
+    terms_total: Dict[str, float] = {}
+    total = 0.0
+    for start in range(0, total_points, chunk_size):
+        piece = batch.interior[start:start + chunk_size]
+        share = len(piece) / total_points
+        terms = scalar_losses(interior_residuals(model, mask_module, piece, scales, stage), stage)
+        chunk_loss = _weighted_loss(terms, weights)
+        (chunk_loss * share).backward()
+        total += float(chunk_loss.detach()) * share
+        for key, value in terms.items():
+            terms_total[key] = terms_total.get(key, 0.0) + float(value.detach()) * share
+
+    boundary = scalar_losses(boundary_residuals(model, mask_module, batch, scales, stage), stage)
+    boundary_loss = _weighted_loss(boundary, weights)
+    boundary_loss.backward()
+    total += float(boundary_loss.detach())
+    for key, value in boundary.items():
+        terms_total[key] = float(value.detach())
+
+    row: Dict[str, float] = {
+        "loss": total,
+        "dt_tau": float(scales.dt_tau(stage.window - 1)) if stage.transient else 0.0,
+    }
+    row.update(terms_total)
+    next_weights = balancer.update({key: torch.tensor(value) for key, value in terms_total.items()})
+    return total, row, next_weights
 
 
 # ---------------------------------------------------------------------------
@@ -1877,8 +1967,19 @@ def resolve_device(requested: str) -> str:
 
 
 def dtype_for(device: str) -> torch.dtype:
-    """float64 on CPU (the physics), float32 on the accelerators -- MPS refuses float64 outright."""
-    return torch.float64 if device == "cpu" else torch.float32
+    """float32 on every device: one dtype, portable checkpoints, and MPS is happy.
+
+    MPS has no float64 kernel, so a float64 trainer could only ever run on the CPU -- and measured on
+    this machine at 600 interior points with the real 6x256 network, float32 is faster even there:
+    2.130 s/step in cpu float64, 1.399 in cpu float32, 0.550 on mps float32, same loss to four digits.
+    Choosing one dtype makes a checkpoint loadable on either device and removes the whole class of
+    mixed-precision bugs that only appears on the accelerator.
+
+    float64 has not gone away: the equation gates and the residual tests pin their own DTYPE and keep
+    checking the maths in double precision, which is where it belongs. This function is about runs.
+    """
+    del device                      # kept in the signature: the caller states what it asked for
+    return torch.float32
 
 
 def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, grids: Grids,
@@ -1950,6 +2051,16 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
                                     scales, transient=False, need_jacobian=False,
                                     need_laplacian=False).uvw.detach()
 
+    # dtype as well as device: on mps/cuda the batch is float32, and a float64 geometry array here
+    # fails in frame_weight_rows with "expected Double but got Float" -- the mixed-precision trap that
+    # only bites on the accelerators, never on the float64 CPU path the gates were measured on
+    def moved(array: torch.Tensor) -> torch.Tensor:
+        return array.to(device=device, dtype=dtype)
+
+    # in_plane is a BOOLEAN mask and must stay one: casting it to the run dtype makes torch.where
+    # inside frame_weight_rows fail with "expected condition to be a boolean tensor"
+    in_plane = geometry_arrays["in_plane"].to(device=device)
+
     return Batch(
         interior=interior,
         windows=torch.stack(window_columns, dim=1).to(device=device, dtype=dtype),
@@ -1958,12 +2069,12 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
         mu=torch.as_tensor(mu, device=device, dtype=dtype),
         point_counts=(per_window, per_door),
         closed=closed,
-        inward=geometry_arrays["inward"].to(device=device),
-        outward=geometry_arrays["outward"].to(device=device),
-        areas_m2=geometry_arrays["areas_m2"].to(device=device),
-        aperture_low=geometry_arrays["aperture_low"].to(device=device),
-        aperture_high=geometry_arrays["aperture_high"].to(device=device),
-        in_plane=geometry_arrays["in_plane"].to(device=device))
+        inward=moved(geometry_arrays["inward"]),
+        outward=moved(geometry_arrays["outward"]),
+        areas_m2=moved(geometry_arrays["areas_m2"]),
+        aperture_low=moved(geometry_arrays["aperture_low"]),
+        aperture_high=moved(geometry_arrays["aperture_high"]),
+        in_plane=in_plane)
 
 
 def plot_losses(history_path: Path, path: Path) -> None:
@@ -2124,23 +2235,27 @@ def save_checkpoint(path: Path, model: nn.Module, mask_module: FluidMask, cfg: R
 
 def load_checkpoint(path: Path, device: str = "cpu") -> Tuple[ModifiedFourierNet, FluidMask,
                                                              RunConfig, Dict]:
-    """Rebuild model and mask from the checkpoint alone; verify in/out features."""
-    payload = torch.load(Path(path), map_location=device, weights_only=False)
+    """Rebuild model and mask from the checkpoint alone; verify in/out features.
+
+    The file is always read onto the CPU and moved afterwards. ``map_location=device`` looks equivalent
+    and is not: loading a float64 checkpoint with ``map_location="mps"`` dies inside ``torch.load``
+    with "Cannot convert a MPS Tensor to float64 dtype", three frames below the check that is supposed
+    to explain it.
+    """
+    payload = torch.load(Path(path), map_location="cpu", weights_only=False)
     shape = payload["model_shape"]
-    # cast to the dtype that was saved, not to a default: a float64 mask compared against a float32
-    # rebuild fails with "Double did not match Float", and training a float32 model on a float64
-    # residual silently promotes every batch
-    model_dtype = next(iter(payload["model"].values())).dtype
+    # the run's dtype, not the file's: every run is float32, so a checkpoint is loaded as float32 on
+    # whatever device asked for it and there is no second dtype to keep coherent
+    run_dtype = dtype_for(device)
     model = ModifiedFourierNet(n_f=shape["n_f"], width=shape["width"], layers=shape["layers"],
-                               in_features=shape["in_features"]).to(device=device,
-                                                                    dtype=model_dtype)
+                               in_features=shape["in_features"]).to(device=device, dtype=run_dtype)
     model.load_state_dict(payload["model"])
     mask_data = payload["mask"]
     grid = DistanceGrid(values=mask_data["values"].numpy(),
                         origin=_triple(mask_data["origin"]),
                         spacing=_triple(mask_data["spacing"]))
-    mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
-        device=device, dtype=mask_data["values"].dtype)
+    mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(device=device,
+                                                                               dtype=run_dtype)
     config_values = dict(payload["config"])
     config_values["geometry_dir"] = Path(config_values["geometry_dir"])
     config_values["window_edges"] = tuple(config_values["window_edges"])
@@ -2407,16 +2522,25 @@ def main(argv: Sequence[str] | None = None) -> int:
             batch = make_batch(model, mask_module, geometry, grids, fluid, scales, stage, rng,
                                previous_model)
             optimiser.zero_grad(set_to_none=True)
-            loss, row = training_step(model, mask_module, batch, scales, stage, balancer, weights)
-            if not torch.isfinite(loss):
+            if cfg.interior_chunks > 1:
+                # memory-bounded: the interior graph is built one chunk at a time and the gradient is
+                # accumulated, so the peak belongs to a chunk rather than to the whole batch
+                _, row, next_weights = accumulate_step(model, mask_module, batch, scales, stage,
+                                                       balancer, weights, cfg.interior_chunks)
+                loss_value = row["loss"]
+            else:
+                loss, row = training_step(model, mask_module, batch, scales, stage, balancer, weights)
+                loss.backward()
+                loss_value = float(loss.detach())
+                next_weights = _next_weights(row.get("weights_after"), weights)
+            if not np.isfinite(loss_value):
                 log.error("non-finite loss at iteration %d; stopping", iteration)
                 state["stop"] = True
                 break
-            loss.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimiser.step()
             if balancer.enabled:
-                weights = _next_weights(row.get("weights_after"), weights)
+                weights = next_weights
             iteration += 1
 
             if iteration % cfg.plot_every == 0 or step == 0:

@@ -9,6 +9,7 @@ import torch
 from training.rans_train import (
     Batch,
     GEOMETRY_DIR,
+    LOSS_KEYS,
     LossBalancer,
     ModifiedFourierNet,
     SampleConfig,
@@ -244,3 +245,68 @@ def test_the_step_uses_this_windows_dt_tau():
     assert rows[1]["momentum_x"] > 0.0 and rows[3]["momentum_x"] > 0.0
     ratio = rows[1]["momentum_x"] / rows[3]["momentum_x"]
     assert abs(ratio - 1.0) > 1e-3, ratio
+
+
+def test_chunked_accumulation_reproduces_the_full_batch_gradient():
+    """Three chunks must give the same gradient as one graph, or chunking changes the model."""
+    geo, grids, fluid, scales = _scene()
+    from training.rans_train import FluidMask, accumulate_step, training_step
+
+    mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
+    stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
+                  parameterised=False, points=SampleConfig(60, 8, 6, 4))
+    weights = {key: 1.0 for key in ("momentum_x", "momentum_y", "momentum_z", "continuity",
+                                    "windows", "doors", "flux", "sealed", "ic")}
+    batch = _batch(batch_mu=1, interior=60)
+
+    def gradients(chunks: int, seed: int) -> dict:
+        torch.manual_seed(seed)
+        model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+        model.zero_grad(set_to_none=True)
+        balancer = LossBalancer(list(weights), enabled=False)
+        if chunks == 1:
+            loss, _ = training_step(model, mask, batch, scales, stage, balancer, weights)
+            loss.backward()
+        else:
+            accumulate_step(model, mask, batch, scales, stage, balancer, weights, chunks)
+        return {name: parameter.grad.clone() for name, parameter in model.named_parameters()
+                if parameter.grad is not None}
+
+    whole = gradients(1, seed=0)
+    for chunks in (2, 3, 6):
+        split = gradients(chunks, seed=0)
+        assert set(whole) == set(split)
+        for name in whole:
+            assert torch.allclose(whole[name], split[name], rtol=1e-10, atol=1e-12), \
+                f"{chunks} chunks changed the gradient of {name}"
+
+
+def test_a_chunked_step_reports_the_full_batch_terms():
+    """The row the balancer sees must be the whole-batch mean, not the last chunk's."""
+    geo, grids, fluid, scales = _scene()
+    from training.rans_train import FluidMask, accumulate_step, training_step
+
+    mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
+    stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
+                  parameterised=False, points=SampleConfig(60, 8, 6, 4))
+    weights = {key: 1.0 for key in ("momentum_x", "momentum_y", "momentum_z", "continuity",
+                                    "windows", "doors", "flux", "sealed", "ic")}
+    batch = _batch(batch_mu=1, interior=60)
+
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    whole_loss, whole_row = training_step(model, mask, batch, scales, stage,
+                                          LossBalancer(list(weights), enabled=False), weights)
+
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model.zero_grad(set_to_none=True)
+    total, row, _ = accumulate_step(model, mask, batch, scales, stage,
+                                    LossBalancer(list(weights), enabled=False), weights, 3)
+    assert abs(total - float(whole_loss.detach())) < 1e-9, (total, float(whole_loss.detach()))
+    # compare every term both rows carry, taken from LOSS_KEYS rather than a hardcoded list: "sealed"
+    # is absent from this batch (no closed-panel points) and a fixed tuple would KeyError on it
+    common = [key for key in LOSS_KEYS if key in whole_row and key in row]
+    assert len(common) >= 8, common
+    for key in common:
+        assert abs(row[key] - whole_row[key]) < 1e-9, key

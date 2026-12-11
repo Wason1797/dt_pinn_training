@@ -10,7 +10,12 @@ def test_defaults_are_the_planned_run():
     assert (cfg.layers, cfg.width, cfg.n_f) == (6, 256, 64)
     assert cfg.window_edges == (0.0, 15.0, 75.0, 300.0)
     assert cfg.inference_every == 10_000
-    assert cfg.points_interior == 19_200
+    # 4 800, not the planned 19 200: measured at the real grid, fifteen backward passes over 2 400
+    # interior points peak at 14 GB and 4 800 at 21 GB, so the default batch is the largest that fits
+    # a 20-25 GB machine, and interior_chunks splits the graph so even that stays bounded
+    assert cfg.points_interior == 4_800
+    assert cfg.interior_chunks == 4
+    assert cfg.points_interior // cfg.interior_chunks == 1_200
 
 
 def test_smoke_shrinks_everything_but_keeps_the_contract():

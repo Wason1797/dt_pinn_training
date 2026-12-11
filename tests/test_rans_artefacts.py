@@ -60,9 +60,11 @@ def _stage(label: str = "window 1", window: int = 1, iterations: int = 10, lr: f
                  points=points if points is not None else stage_points(RunConfig())[0])
 
 
-def _network(n_f: int = 8, width: int = 16, layers: int = 2) -> ModifiedFourierNet:
+def _network(n_f: int = 8, width: int = 16, layers: int = 2,
+             dtype: torch.dtype = torch.float32) -> ModifiedFourierNet:
+    """float32 by default: that is what a run uses, so a checkpoint round trip is an exact one."""
     torch.manual_seed(0)
-    return ModifiedFourierNet(n_f=n_f, width=width, layers=layers).to(DTYPE)
+    return ModifiedFourierNet(n_f=n_f, width=width, layers=layers).to(dtype)
 
 
 # --------------------------------------------------------------------------- the stage plan
@@ -173,7 +175,7 @@ def test_an_empty_history_draws_nothing_instead_of_crashing(tmp_path):
 
 def test_a_snapshot_carries_the_seven_physical_arrays(tmp_path):
     geometry, scales, grids, fluid = _scene()
-    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(torch.float32)
     target = export_snapshot(_network(), mask, scales, grids.mask, fluid, (48, 32, 16),
                              np.full((1, 6), 0.5), 300.0, tmp_path / "snap.vtu")
     cloud = pv.read(target)
@@ -191,7 +193,7 @@ def test_a_snapshot_carries_the_seven_physical_arrays(tmp_path):
 def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
     """A stage-4 step carries 8 mu vectors and must still send 6 400 + 3 200 boundary points."""
     geometry, scales, grids, fluid = _scene()
-    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(torch.float32)
     network = _network()
     config = RunConfig(batch_mu=8)
     stage = plan_stages(config)[3]        # the steady, parameterised stage
@@ -203,6 +205,47 @@ def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
         pytest.approx(6400, rel=0.02)
     assert batch.doors.shape[0] * batch.doors.shape[1] * batch.doors.shape[2] == \
         pytest.approx(3200, rel=0.02)
+
+
+def test_a_float32_network_gets_an_all_float32_batch():
+    """The MPS path: one float64 tensor here fails at the first frame_weight_rows subtraction."""
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12).to(torch.float32)
+    torch.manual_seed(0)
+    network = ModifiedFourierNet(n_f=8, width=16, layers=2).to(torch.float32)
+    stage = plan_stages(RunConfig(batch_mu=2))[2]     # window 3: transient, so it carries an IC
+    batch = make_batch(network, mask, geometry, grids, fluid, scales, stage,
+                       np.random.default_rng(0), None)
+    for name in ("interior", "windows", "doors", "mu", "inward", "outward", "areas_m2",
+                 "aperture_low", "aperture_high", "closed"):
+        value = getattr(batch, name)
+        assert value is not None and value.dtype == torch.float32, name
+    assert batch.initial is not None and batch.initial.dtype == torch.float32
+
+
+def test_every_run_is_float32_so_a_checkpoint_is_portable():
+    from training.rans_train import dtype_for, resolve_device
+
+    assert dtype_for("cpu") == torch.float32
+    assert dtype_for("mps") == torch.float32
+    assert dtype_for("cuda") == torch.float32
+    assert resolve_device("cpu") == "cpu"
+    assert resolve_device("auto") in {"cpu", "mps", "cuda"}
+
+
+def test_a_checkpoint_saved_in_float64_loads_as_the_runs_float32(tmp_path):
+    """One dtype: the file's float64 tensors come back as float32 and nothing is left mixed."""
+    geometry, scales, grids, _ = _scene()
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)      # the test's float64 model
+    target = save_checkpoint(tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, [])
+    loaded, loaded_mask, _, _ = load_checkpoint(target)
+    loaded_weights = dict(loaded.state_dict())
+    for name, left in model.state_dict().items():
+        assert loaded_weights[name].dtype == torch.float32, name
+        assert torch.allclose(loaded_weights[name], left.to(torch.float32), atol=1e-6), name
+    loaded_values = loaded_mask.values
+    assert isinstance(loaded_values, torch.Tensor)
+    assert loaded_values.dtype == torch.float32
 
 
 def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
@@ -218,7 +261,7 @@ def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
 
 def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
     geometry, scales, grids, _ = _scene()
-    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
     config = RunConfig(tag="roundtrip", max_iters=20)
     target = save_checkpoint(tmp_path / "model.pth", model, mask, config, scales, 1, 42, [])
 
@@ -237,9 +280,9 @@ def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
 
 def test_a_resumed_model_reproduces_the_field_it_was_saved_with(tmp_path):
     geometry, scales, grids, _ = _scene()
-    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)
+    model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
     points = np.array([[7.7, 4.5, 1.5], [3.0, 6.0, 2.0]])
-    features = to_features(points, np.full((2, 1), 1.0), np.full((2, 6), 0.5), scales).to(DTYPE)
+    features = to_features(points, np.full((2, 1), 1.0), np.full((2, 6), 0.5), scales).to(torch.float32)
 
     with torch.no_grad():
         before = evaluate(model, mask, features, scales, transient=False, need_jacobian=False,
@@ -249,7 +292,7 @@ def test_a_resumed_model_reproduces_the_field_it_was_saved_with(tmp_path):
     with torch.no_grad():
         after = evaluate(loaded, loaded_mask, features, scales, transient=False,
                          need_jacobian=False, need_laplacian=False).uvw
-    assert torch.allclose(before, after, atol=1e-12)
+    assert torch.allclose(before, after, atol=1e-6)
 
 
 # --------------------------------------------------------------------------- the audit
