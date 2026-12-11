@@ -10,6 +10,7 @@ from __future__ import annotations
 import argparse
 import copy
 import csv
+import importlib.util
 import json
 import logging
 import math
@@ -17,6 +18,7 @@ import signal
 import sys
 import time
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from pathlib import Path
 from typing import Dict, Generic, List, Literal, Mapping, Sequence, Tuple, TypeVar, TypedDict
 
@@ -2667,6 +2669,24 @@ def _next_weights(candidate: object, fallback: TermValues) -> TermValues:
     return weights
 
 
+@lru_cache(maxsize=1)
+def _renderer():
+    """``scripts/show_image.py`` loaded by file path, once.
+
+    Not ``import scripts.show_image``: this module is run as a script
+    (``python training/rans_train.py``), which puts ``training/`` on ``sys.path`` and not the repo
+    root, so a package import fails with "No module named 'scripts.show_image'" -- measured, that is
+    exactly the warning a run printed. Loading by location needs no PYTHONPATH and no sys.path edit.
+    """
+    location = REPO_ROOT / "scripts" / "show_image.py"
+    spec = importlib.util.spec_from_file_location("rans_show_image", location)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load a renderer from {location}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
 def show_image(path: Path, width: int = 110, enabled: bool = True) -> bool:
     """Draw a PNG in the terminal as ANSI half-blocks. Returns whether anything was drawn.
 
@@ -2681,7 +2701,7 @@ def show_image(path: Path, width: int = 110, enabled: bool = True) -> bool:
         log.debug("not a terminal; %s stays on disk", path)
         return False
     try:
-        from scripts.show_image import render
+        render = _renderer().render
         print(render(path, width))
     except (ImportError, OSError, ValueError, KeyError, IndexError) as error:
         log.warning("could not draw %s in the terminal: %s", path, error)
