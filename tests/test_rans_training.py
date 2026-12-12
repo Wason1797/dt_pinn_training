@@ -354,3 +354,13 @@ def test_a_balancer_without_floors_still_sums_to_k():
         weights = balancer.update({"a": torch.tensor(2.0), "b": torch.tensor(1.0),
                                    "c": torch.tensor(0.5)})
     assert abs(sum(weights.values()) - 3.0) < 1e-9
+
+
+def test_the_budget_goes_to_the_filling_phases():
+    """The steady stage inherits the transients' structure, so under-training them caps it."""
+    from training.rans_train import RunConfig, plan_stages
+
+    stages = plan_stages(RunConfig())
+    assert [stage.iterations for stage in stages] == [10_000, 6_000, 6_000, 8_000]
+    assert sum(stage.iterations for stage in stages) == 30_000
+    assert sum(s.iterations for s in stages if s.transient) / 30_000 > 0.70

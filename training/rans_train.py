@@ -82,13 +82,16 @@ class RunConfig:
     floor_continuity: float = 5.0    # minimum weight; 0 disables the floor
     floor_flux: float = 3.0
     floor_slab_flux: float = 3.0
-    # stage schedule (iterations) -- 30 000 in total, the plan's 80/40/50/120 ratio scaled down.
-    # Measured at 4.08 s/step on mps at the default batch: 30 000 steps is ~34 h, against 13.7 days
-    # for the plan's 290 000. Check the field in ParaView at 10k and 20k before committing to more.
-    stage1_w1: int = 8_000
-    stage1_w2: int = 4_000
-    stage2_w3: int = 5_000
-    stage3: int = 13_000
+    # stage schedule (iterations) -- 30 000 in total, weighted toward the three transient windows
+    # (22 000, 73.3 %). The steady stage inherits their spatial structure and only varies mu, so the
+    # filling phase is what limits the parametric sweep; the 20 474-step run gave the transients 57 %
+    # of the budget and the field it produced never developed a through-flow.
+    # Measured on mps: stages 1-2 run coarse at 2.25 s/step, stages 3-4 at 4.2 s/step -- 26.3 h in
+    # total, below the 28.5 h the previous schedule took, because the added steps are the cheap ones.
+    stage1_w1: int = 10_000
+    stage1_w2: int = 6_000
+    stage2_w3: int = 6_000
+    stage3: int = 8_000
     # RAR is NOT wired into the loop. refine_by_residual is implemented and tested, but active
     # refinement needs a persistent interior pool that survives steps; the loop re-draws its interior
     # every step, so scoring residuals against a fresh draw refines nothing. These three are reserved
