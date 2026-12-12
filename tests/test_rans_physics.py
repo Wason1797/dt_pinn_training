@@ -242,3 +242,47 @@ def test_transient_time_is_a_leaf():
     assert torch.isfinite(field.du_dtau).all()
     assert field.du_dtau.abs().max() > 0.0
     assert math.isfinite(float(field.du_dtau.sum()))
+
+
+def _gate_fixture():
+    """A model with non-zero weights over a mask that is 1 everywhere: only the gate can zero it."""
+    from training.rans_train import DistanceGrid, FluidMask, ModifiedFourierNet
+
+    grid = DistanceGrid(values=np.full((16, 16, 16), 1.0, dtype=np.float32),
+                        origin=(-1.0, -1.0, -1.0), spacing=(0.125, 0.125, 0.125))
+    mask = FluidMask(grid, delta_wall=0.12)
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2)
+    for parameter in model.parameters():
+        torch.nn.init.normal_(parameter, std=0.5)
+    # the physics tests differentiate in float64; runs are float32, but this test is about the gate
+    return model.to(DTYPE), mask
+
+
+def test_zero_parameters_give_identically_zero_velocity():
+    """mu = 0 must be exact, not small: audit A3 measures it in m/s against 0.0."""
+    from training.rans_train import evaluate, to_features
+
+    model, mask = _gate_fixture()
+    points = torch.rand(64, 3, dtype=DTYPE) * 2.0 - 1.0
+    shut = to_features(points, np.zeros((64, 1)), np.zeros((64, 6)), _scales())
+    field = evaluate(model, mask, shut.to(DTYPE), _scales(), transient=False,
+                     need_jacobian=False, need_laplacian=False)
+    assert float(field.uvw.abs().max()) == 0.0
+    # and the field is not zero for its own reasons: one open window must move air
+    half = np.zeros((64, 6)); half[:, 2] = 0.5
+    open_features = to_features(points, np.zeros((64, 1)), half, _scales())
+    field = evaluate(model, mask, open_features.to(DTYPE), _scales(), transient=False,
+                     need_jacobian=False, need_laplacian=False)
+    assert float(field.uvw.abs().max()) > 1e-3
+
+
+def test_the_gate_barely_touches_a_single_low_flow_window():
+    """At mu = 0.05 with delta = 0.02 the attenuation is 0.987; a 0.05 delta would give 0.762."""
+    from training.rans_train import quiescent_gate
+
+    assert float(quiescent_gate(torch.zeros(1, 6))) == 0.0
+    low = torch.zeros(1, 6); low[0, 1] = 0.05
+    assert float(quiescent_gate(low)) > 0.98
+    one = torch.zeros(1, 6); one[0, 2] = 0.5
+    assert float(quiescent_gate(one)) > 0.99999

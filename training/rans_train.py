@@ -1398,6 +1398,24 @@ def laplacian_from_jacobian(jac: torch.Tensor, coords: torch.Tensor) -> torch.Te
     return torch.stack(rows, dim=1)
 
 
+QUIESCENT_DELTA = 0.02
+"""Width of the inlet-activity gate, in units of the summed parameter vector.
+
+``psi(mu) = tanh(sum(mu) / QUIESCENT_DELTA)`` is exactly 0 at ``mu = 0`` -- which is what audit A3
+measures, a shut room must be identically still rather than nearly still -- 0.987 at a single window
+opened to mu = 0.05, and 1 - 5e-22 at any window at mu = 0.5. It is a function of mu alone, so it
+costs no autograd pass and no spatial evaluation.
+
+0.02 rather than 0.05: at 0.05 a single window at 5 % open is attenuated to 0.762, a 24 % bias in the
+weakest flow the parameter box can ask for.
+"""
+
+
+def quiescent_gate(mu: torch.Tensor) -> torch.Tensor:
+    """(N,1) inlet-activity envelope from the (N,6) parameter block."""
+    return torch.tanh(mu.sum(dim=1, keepdim=True) / QUIESCENT_DELTA)
+
+
 def evaluate(model: nn.Module, mask_module: FluidMask, features: torch.Tensor, scales: Scales,
              transient: bool, need_jacobian: bool = True,
              need_laplacian: bool = True) -> Field:
@@ -1440,7 +1458,11 @@ def evaluate(model: nn.Module, mask_module: FluidMask, features: torch.Tensor, s
     coords_m = x_tilde * scales.l_ref + centre
     distance = mask_module.wall_distance(coords_m)                   # metres, differentiable
     ell = torch.tanh(distance / mask_module.delta_wall)
-    uvw = ell * raw[:, 0:3]
+    # The gate makes "every window shut" an exact zero instead of a small number the loss can leave
+    # behind. It multiplies the masked velocity, so continuity and momentum see the gated field.
+    # Pressure is deliberately not gated: the door residual is a traction condition whose pressure
+    # term is meaningful at mu = 0.
+    uvw = quiescent_gate(linked[:, 4:10]) * ell * raw[:, 0:3]
     jac = jacobian(uvw, x_tilde) if need_jacobian else None
     lap = laplacian_from_jacobian(jac, x_tilde) if need_laplacian and jac is not None else None
     du_dtau = None
