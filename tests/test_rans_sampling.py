@@ -166,3 +166,23 @@ def test_the_slab_plane_is_one_grid_plane_inside_the_room():
         assert points[..., axis].max() <= bounds[axis, 1] + 1e-6
     assert float(areas.max()) < 48.52, "no x-z section of the room exceeds its bounding box"
     assert float(areas.min()) > 0.75 * 48.52, "the domain's section is most of the room"
+
+
+def test_the_aperture_taper_factor_is_the_number_the_plan_measured():
+    """c_k is what A7 divides by, so if it moves every A7 number moves with it.
+
+    Measured over 2 000 points per aperture: 0.863 at delta_frame 0.05, 0.784 at 0.08, 0.687 at 0.12.
+    The apertures are 0.571 m wide, so matching delta_wall (0.12) costs a fifth of the inlet drive
+    while A7 still reads 1.00 -- it divides by a c_k recomputed from the field it measures. That is a
+    decision, not a refactor, which is why the number is pinned here.
+    """
+    import numpy as np
+
+    from training.rans_train import RunConfig, frame_weight, load_geometry, sample_patch
+
+    geometry = load_geometry(RunConfig().geometry_dir)
+    rng = np.random.default_rng(1)
+    values = [float(frame_weight(sample_patch(p, 2000, rng), p, 0.05).mean())
+              for p in geometry.inlets]
+    assert abs(float(np.mean(values)) - 0.863) < 0.01, np.mean(values)
+    assert min(values) > 0.5, "a 0.57 m wide aperture with a 0.12 m taper loses a fifth of its drive"
