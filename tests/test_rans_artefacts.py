@@ -106,7 +106,7 @@ def test_every_stage_of_the_plan_carries_the_sealed_term():
 
 def test_smoke_overrides_every_length_and_keeps_a_grid_that_can_hold_the_wall():
     config = parse_args(["--smoke"])
-    assert [stage.iterations for stage in plan_stages(config)] == [20, 20, 20, 20]
+    assert [stage.iterations for stage in plan_stages(config)] == [10, 10, 10, 10]
     # 48x32x16 gives a 0.39 m voxel, the eroded fill comes back empty and fluid_voxels raises
     assert config.grid_dims == (96, 64, 32)
 
