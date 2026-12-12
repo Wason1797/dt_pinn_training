@@ -35,7 +35,7 @@ def test_render_draws_two_pixels_per_cell_at_the_requested_width(tmp_path):
 
     text = render(path, width=20, mode="truecolor")
     lines = text.splitlines()
-    assert len(lines) == 5                       # 20 px wide / 4:1 aspect -> 20 x 10 -> 5 rows
+    assert len(lines) == 5  # 20 px wide / 4:1 aspect -> 20 x 10 -> 5 rows
     for line in lines:
         assert line.endswith(RESET)
         assert _strip(line) == UPPER_HALF * 20
@@ -76,7 +76,10 @@ def test_a_figure_wider_than_the_terminal_is_clamped(monkeypatch):
     """A picture drawn wider than the terminal wraps every row and shears into a diagonal."""
     from show_image import terminal_width
 
-    monkeypatch.setattr("shutil.get_terminal_size", lambda fallback=(110, 40): os.terminal_size((80, 40)))
+    monkeypatch.setattr(
+        "shutil.get_terminal_size",
+        lambda fallback=(110, 40): os.terminal_size((80, 40)),
+    )
     assert terminal_width() == 78
     assert terminal_width(200) == 78, "asking for more than fits must not wrap"
 

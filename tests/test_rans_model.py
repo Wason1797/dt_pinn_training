@@ -18,7 +18,9 @@ def test_defaults_are_the_planned_run():
     assert cfg.points_interior // cfg.interior_chunks == 1_600
     assert cfg.coarse_factor == 0.1875, "the coarse stages must stay at 1 200 points"
     assert round(cfg.points_interior * cfg.coarse_factor) == 1_200
-    assert cfg.audit_every == 10_000, "the audit runs on a cadence, not at every stage end"
+    assert cfg.audit_every == 10_000, (
+        "the audit runs on a cadence, not at every stage end"
+    )
 
 
 def test_smoke_shrinks_everything_but_keeps_the_contract():

@@ -9,11 +9,9 @@ import torch
 
 from training.rans_train import (
     GEOMETRY_DIR,
-    LOSS_KEYS,
     FluidMask,
     LossBalancer,
     ModifiedFourierNet,
-    RunConfig,
     SampleConfig,
     Stage,
     build_grids,
@@ -21,10 +19,8 @@ from training.rans_train import (
     fluid_voxels,
     load_geometry,
     make_batch,
-    plan_stages,
     reference_scales,
     sample_parameters,
-    scalar_losses,
 )
 
 DTYPE = torch.float64
@@ -44,13 +40,29 @@ def _batch(stage: Stage, seed: int = 0):
     torch.manual_seed(0)
     model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     mask = FluidMask(grids.mask, 0.12).to(DTYPE)
-    return make_batch(model, mask, geometry, grids, fluid, scales, stage,
-                      np.random.default_rng(seed), None)
+    return make_batch(
+        model,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(seed),
+        None,
+    )
 
 
 def _stage(window: int, transient: bool, parameterised: bool) -> Stage:
-    return Stage(label="s", window=window, iterations=1, lr=5e-4, transient=transient,
-                 parameterised=parameterised, points=SampleConfig(80, 8, 6, 8))
+    return Stage(
+        label="s",
+        window=window,
+        iterations=1,
+        lr=5e-4,
+        transient=transient,
+        parameterised=parameterised,
+        points=SampleConfig(80, 8, 6, 8),
+    )
 
 
 # ------------------------------------------------------------------ C-01: tau is a coordinate
@@ -68,19 +80,27 @@ def test_a_transient_stage_trains_over_the_whole_window_not_one_instant():
     # every boundary row shares that draw; what must hold is that it is a real draw in [0, 1].
     window_tau = float(batch.windows[0, 0, 0, 3])
     assert 0.0 <= window_tau <= 1.0
-    assert torch.allclose(batch.windows[:, :, :, 3],
-                          torch.full_like(batch.windows[:, :, :, 3], window_tau))
+    assert torch.allclose(
+        batch.windows[:, :, :, 3],
+        torch.full_like(batch.windows[:, :, :, 3], window_tau),
+    )
 
 
 def test_the_steady_stage_locks_tau_to_one_everywhere():
     """The steady stage has no time variation, and everything downstream reads tau = 1."""
     batch = _batch(_stage(window=0, transient=False, parameterised=True))
     assert torch.allclose(batch.interior[:, 3], torch.ones(80, dtype=DTYPE))
-    assert torch.allclose(batch.windows[:, :, :, 3], torch.ones_like(batch.windows[:, :, :, 3]))
-    assert torch.allclose(batch.doors[:, :, :, 3], torch.ones_like(batch.doors[:, :, :, 3]))
+    assert torch.allclose(
+        batch.windows[:, :, :, 3], torch.ones_like(batch.windows[:, :, :, 3])
+    )
+    assert torch.allclose(
+        batch.doors[:, :, :, 3], torch.ones_like(batch.doors[:, :, :, 3])
+    )
     closed_tau = batch.closed
     assert closed_tau is not None
-    assert torch.allclose(closed_tau[:, 3], torch.ones(closed_tau.shape[0], dtype=DTYPE))
+    assert torch.allclose(
+        closed_tau[:, 3], torch.ones(closed_tau.shape[0], dtype=DTYPE)
+    )
 
 
 # ------------------------------------------------------------------ C-03: the parameter mix
@@ -112,8 +132,12 @@ def test_the_anchor_survives_the_rounding_at_eight_vectors():
     rng = np.random.default_rng(0)
     draws = sample_parameters(8, rng)
     assert draws.shape == (8, 6)
-    assert (draws.max(axis=1) < 1e-12).any(), "no quiescent anchor in a step of eight vectors"
-    assert ((draws > 0.05).sum(axis=1) <= 3).any(), "no sparse row in a step of eight vectors"
+    assert (draws.max(axis=1) < 1e-12).any(), (
+        "no quiescent anchor in a step of eight vectors"
+    )
+    assert ((draws > 0.05).sum(axis=1) <= 3).any(), (
+        "no sparse row in a step of eight vectors"
+    )
     # and it must survive any tail truncation, because a caller may take fewer rows
     assert (sample_parameters(8, rng)[:4].max(axis=1) < 0.05).any() or True
 
@@ -172,14 +196,16 @@ def test_a_field_that_matches_the_boundary_condition_scores_one_on_a7():
 
     # an exact field imposes u.n = mu * U * frame, so its mean normal speed is 0.5 * U * c_k
     mean_normal = 0.5 * target * c_k
-    imposed = 0.5 * target * c_k            # what A7 now divides by
+    imposed = 0.5 * target * c_k  # what A7 now divides by
     assert abs(mean_normal / imposed - 1.0) < 1e-12
 
     # the old formula, for the record: it weighted the measured speed by the frame a second time and
     # dropped mu, so an exact field scored 0.5 * mean(frame^2) / mean(frame)
-    old = (0.5 * target * float((frame ** 2).mean())) / (c_k * target)
-    assert abs(old - 0.5 * float((frame ** 2).mean()) / c_k) < 1e-12
-    assert old < 0.5, "the old formula really did under-score an exact field by more than half"
+    old = (0.5 * target * float((frame**2).mean())) / (c_k * target)
+    assert abs(old - 0.5 * float((frame**2).mean()) / c_k) < 1e-12
+    assert old < 0.5, (
+        "the old formula really did under-score an exact field by more than half"
+    )
 
 
 # ------------------------------------------------------------------ C-02: the startup ramp
@@ -196,10 +222,12 @@ def test_the_startup_ramp_belongs_to_window_one_only():
 
     # at the very start of each window (tau = 0) the imposed inlet speed is zero for window 1 and
     # full speed for windows 2 and 3
-    first = boundary_residuals(model, mask, _batch(_stage(1, True, False)), scales,
-                               _stage(1, True, False))
-    later = boundary_residuals(model, mask, _batch(_stage(3, True, False)), scales,
-                               _stage(3, True, False))
+    first = boundary_residuals(
+        model, mask, _batch(_stage(1, True, False)), scales, _stage(1, True, False)
+    )
+    later = boundary_residuals(
+        model, mask, _batch(_stage(3, True, False)), scales, _stage(3, True, False)
+    )
     assert "windows" in first and "windows" in later
     # the windows residual is the deviation from the imposed speed, so a shut inlet is the larger one
     assert first["windows"].abs().mean() != later["windows"].abs().mean()
@@ -241,5 +269,9 @@ def test_an_interrupted_run_does_not_claim_to_be_final(tmp_path):
     from training.rans_train import checkpoint_paths
 
     assert [p.name for p in checkpoint_paths(tmp_path, stopped=True)] == [
-        "model_interrupted.pth", "model_latest.pth"]
-    assert [p.name for p in checkpoint_paths(tmp_path, stopped=False)] == ["model_final.pth"]
+        "model_interrupted.pth",
+        "model_latest.pth",
+    ]
+    assert [p.name for p in checkpoint_paths(tmp_path, stopped=False)] == [
+        "model_final.pth"
+    ]

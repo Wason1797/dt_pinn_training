@@ -55,16 +55,29 @@ def _scene():
     return geometry, scales, grids, fluid
 
 
-def _stage(label: str = "window 1", window: int = 1, iterations: int = 10, lr: float = 1e-3,
-           transient: bool = True, parameterised: bool = False,
-           points: SampleConfig | None = None) -> Stage:
-    return Stage(label=label, window=window, iterations=iterations, lr=lr, transient=transient,
-                 parameterised=parameterised,
-                 points=points if points is not None else stage_points(RunConfig())[0])
+def _stage(
+    label: str = "window 1",
+    window: int = 1,
+    iterations: int = 10,
+    lr: float = 1e-3,
+    transient: bool = True,
+    parameterised: bool = False,
+    points: SampleConfig | None = None,
+) -> Stage:
+    return Stage(
+        label=label,
+        window=window,
+        iterations=iterations,
+        lr=lr,
+        transient=transient,
+        parameterised=parameterised,
+        points=points if points is not None else stage_points(RunConfig())[0],
+    )
 
 
-def _network(n_f: int = 8, width: int = 16, layers: int = 2,
-             dtype: torch.dtype = torch.float32) -> ModifiedFourierNet:
+def _network(
+    n_f: int = 8, width: int = 16, layers: int = 2, dtype: torch.dtype = torch.float32
+) -> ModifiedFourierNet:
     """float32 by default: that is what a run uses, so a checkpoint round trip is an exact one."""
     torch.manual_seed(0)
     return ModifiedFourierNet(n_f=n_f, width=width, layers=layers).to(dtype)
@@ -85,7 +98,12 @@ def test_the_plan_is_three_windows_then_one_steady_stage():
     # Weighted to the filling phases rather than to the plan's original 80/40/50/120 ratio: the
     # steady stage inherits the transients' spatial structure, and the transients run coarse at
     # 2.25 s/step against 4.2, so the added steps are the affordable ones (26.3 h against 28.5 h).
-    assert [round(stage.iterations / 30_000, 2) for stage in stages] == [0.33, 0.20, 0.20, 0.27]
+    assert [round(stage.iterations / 30_000, 2) for stage in stages] == [
+        0.33,
+        0.20,
+        0.20,
+        0.27,
+    ]
 
 
 def test_only_the_first_stage_runs_at_the_coarse_budget():
@@ -140,15 +158,21 @@ def _residuals(sealed: torch.Tensor | None = None) -> Residuals:
 
 
 def test_the_sealed_term_is_the_mean_velocity_over_the_panes():
-    sealed = torch.tensor([[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
-                          dtype=DTYPE)
-    assert float(scalar_losses(_residuals(sealed=sealed), _stage())["sealed"]) == (0.3 + 0.4) / 4
+    sealed = torch.tensor(
+        [[0.3, 0.0, 0.0], [0.0, 0.4, 0.0], [0.0, 0.0, 0.0], [0.0, 0.0, 0.0]],
+        dtype=DTYPE,
+    )
+    assert (
+        float(scalar_losses(_residuals(sealed=sealed), _stage())["sealed"])
+        == (0.3 + 0.4) / 4
+    )
 
 
 def test_air_through_a_sealed_pane_costs_more_than_still_air():
     still = scalar_losses(_residuals(sealed=torch.zeros(4, 3, dtype=DTYPE)), _stage())
     moving = scalar_losses(
-        _residuals(sealed=torch.full((4, 3), 0.1, dtype=DTYPE)), _stage())
+        _residuals(sealed=torch.full((4, 3), 0.1, dtype=DTYPE)), _stage()
+    )
     assert float(sum(moving.values())) > float(sum(still.values()))
 
 
@@ -161,17 +185,27 @@ def test_a_batch_without_closed_points_has_no_sealed_term():
 
 def test_the_loss_plot_is_written_and_a_missing_term_becomes_a_gap(tmp_path):
     history = tmp_path / "loss_history.csv"
-    header = ["iteration", "stage", "window", "seconds", "lr", "total", "stage_start"] + \
-             [f"L_{key}" for key in LOSS_KEYS] + [f"w_{key}" for key in LOSS_KEYS]
+    header = (
+        ["iteration", "stage", "window", "seconds", "lr", "total", "stage_start"]
+        + [f"L_{key}" for key in LOSS_KEYS]
+        + [f"w_{key}" for key in LOSS_KEYS]
+    )
     with history.open("w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(header)
         for iteration in (5, 10, 15):
-            row = [iteration, 1 if iteration < 15 else 4, 1, 1.0, 5e-4, 10.0 / iteration,
-                   int(iteration == 5)]
+            row = [
+                iteration,
+                1 if iteration < 15 else 4,
+                1,
+                1.0,
+                5e-4,
+                10.0 / iteration,
+                int(iteration == 5),
+            ]
             row += [1.0 / iteration] * len(LOSS_KEYS)
             if iteration == 15:
-                row[6 + LOSS_KEYS.index("ic")] = 0.0      # the steady stage has no ic
+                row[6 + LOSS_KEYS.index("ic")] = 0.0  # the steady stage has no ic
             row += [1.0] * len(LOSS_KEYS)
             writer.writerow(row)
 
@@ -190,18 +224,37 @@ def test_an_empty_history_draws_nothing_instead_of_crashing(tmp_path):
 def test_a_snapshot_carries_the_seven_physical_arrays(tmp_path):
     geometry, scales, grids, fluid = _scene()
     mask = FluidMask(grids.mask, 0.12).to(torch.float32)
-    target = export_snapshot(_network(), mask, scales, grids.mask, fluid, (48, 32, 16),
-                             np.full((1, 6), 0.5), 300.0, tmp_path / "snap.vtu")
+    target = export_snapshot(
+        _network(),
+        mask,
+        scales,
+        grids.mask,
+        fluid,
+        (48, 32, 16),
+        np.full((1, 6), 0.5),
+        300.0,
+        tmp_path / "snap.vtu",
+    )
     cloud = pv.read(target)
     assert isinstance(cloud, pv.UnstructuredGrid)
     assert cloud.n_points > 1_000
-    for name in ("velocity_u", "velocity_v", "velocity_w", "velocity_magnitude", "pressure",
-                 "pressure_pa", "eddy_viscosity", "time_s"):
+    for name in (
+        "velocity_u",
+        "velocity_v",
+        "velocity_w",
+        "velocity_magnitude",
+        "pressure",
+        "pressure_pa",
+        "eddy_viscosity",
+        "time_s",
+    ):
         assert name in cloud.point_data, name
     speed: np.ndarray = np.asarray(cloud["velocity_magnitude"], dtype=np.float64)
     pressure_pa: np.ndarray = np.asarray(cloud["pressure_pa"], dtype=np.float64)
     assert float(speed.min()) >= 0.0
-    assert float(np.abs(pressure_pa).max()) < 1_000.0, "Pa, not the dimensionless pressure"
+    assert float(np.abs(pressure_pa).max()) < 1_000.0, (
+        "Pa, not the dimensionless pressure"
+    )
 
 
 def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
@@ -210,15 +263,26 @@ def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
     mask = FluidMask(grids.mask, 0.12).to(torch.float32)
     network = _network()
     config = RunConfig(batch_mu=8)
-    stage = plan_stages(config)[3]        # the steady, parameterised stage
-    batch = make_batch(network, mask, geometry, grids, fluid, scales, stage,
-                       np.random.default_rng(0), None)
+    stage = plan_stages(config)[3]  # the steady, parameterised stage
+    batch = make_batch(
+        network,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(0),
+        None,
+    )
     assert batch.windows.shape[0] == 8
     assert batch.windows.shape[1] == 6
-    assert batch.windows.shape[0] * batch.windows.shape[1] * batch.windows.shape[2] == \
-        pytest.approx(6400, rel=0.02)
-    assert batch.doors.shape[0] * batch.doors.shape[1] * batch.doors.shape[2] == \
-        pytest.approx(3200, rel=0.02)
+    assert batch.windows.shape[0] * batch.windows.shape[1] * batch.windows.shape[
+        2
+    ] == pytest.approx(6400, rel=0.02)
+    assert batch.doors.shape[0] * batch.doors.shape[1] * batch.doors.shape[
+        2
+    ] == pytest.approx(3200, rel=0.02)
 
 
 def test_a_float32_network_gets_an_all_float32_batch():
@@ -227,11 +291,32 @@ def test_a_float32_network_gets_an_all_float32_batch():
     mask = FluidMask(grids.mask, 0.12).to(torch.float32)
     torch.manual_seed(0)
     network = ModifiedFourierNet(n_f=8, width=16, layers=2).to(torch.float32)
-    stage = plan_stages(RunConfig(batch_mu=2))[2]     # window 3: transient, so it carries an IC
-    batch = make_batch(network, mask, geometry, grids, fluid, scales, stage,
-                       np.random.default_rng(0), None)
-    for name in ("interior", "windows", "doors", "mu", "inward", "outward", "areas_m2",
-                 "aperture_low", "aperture_high", "closed"):
+    stage = plan_stages(RunConfig(batch_mu=2))[
+        2
+    ]  # window 3: transient, so it carries an IC
+    batch = make_batch(
+        network,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(0),
+        None,
+    )
+    for name in (
+        "interior",
+        "windows",
+        "doors",
+        "mu",
+        "inward",
+        "outward",
+        "areas_m2",
+        "aperture_low",
+        "aperture_high",
+        "closed",
+    ):
         value = getattr(batch, name)
         assert value is not None and value.dtype == torch.float32, name
     assert batch.initial is not None and batch.initial.dtype == torch.float32
@@ -250,26 +335,44 @@ def test_every_run_is_float32_so_a_checkpoint_is_portable():
 def test_a_checkpoint_saved_in_float64_loads_as_the_runs_float32(tmp_path):
     """One dtype: the file's float64 tensors come back as float32 and nothing is left mixed."""
     geometry, scales, grids, _ = _scene()
-    model, mask = _network(), FluidMask(grids.mask, 0.12).to(DTYPE)      # the test's float64 model
-    target = save_checkpoint(tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, [])
+    model, mask = (
+        _network(),
+        FluidMask(grids.mask, 0.12).to(DTYPE),
+    )  # the test's float64 model
+    target = save_checkpoint(
+        tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, []
+    )
     loaded, loaded_mask, _, _ = load_checkpoint(target)
     loaded_weights = dict(loaded.state_dict())
     for name, left in model.state_dict().items():
         assert loaded_weights[name].dtype == torch.float32, name
-        assert torch.allclose(loaded_weights[name], left.to(torch.float32), atol=1e-6), name
+        assert torch.allclose(
+            loaded_weights[name], left.to(torch.float32), atol=1e-6
+        ), name
     loaded_values = loaded_mask.values
     assert isinstance(loaded_values, torch.Tensor)
     assert loaded_values.dtype == torch.float32
 
 
-def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(tmp_path, monkeypatch):
+def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(
+    tmp_path, monkeypatch
+):
     """A run under nohup must not fill its log with escape codes, and a tty must show the picture."""
     from training.rans_train import show_image
 
     geometry, scales, grids, fluid = _scene()
     mask = FluidMask(grids.mask, 0.12).to(torch.float32)
-    figure = export_snapshot(_network(), mask, scales, grids.mask, fluid, (48, 32, 16),
-                             np.full((1, 6), 0.5), 300.0, tmp_path / "snap.vtu")
+    figure = export_snapshot(
+        _network(),
+        mask,
+        scales,
+        grids.mask,
+        fluid,
+        (48, 32, 16),
+        np.full((1, 6), 0.5),
+        300.0,
+        tmp_path / "snap.vtu",
+    )
     del figure
 
     class _Terminal:
@@ -292,9 +395,13 @@ def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(tmp_path, 
     assert show_image(tmp_path / "missing.png", enabled=False) is False
 
     terminal = _Terminal()
-    plot_training_setup(geometry, scales, np.zeros((1, 3)), grids.mask, terminal.picture)
+    plot_training_setup(
+        geometry, scales, np.zeros((1, 3)), grids.mask, terminal.picture
+    )
     monkeypatch.setattr("sys.stdout", terminal)
-    monkeypatch.setenv("COLORTERM", "truecolor")      # the mode is read from the environment
+    monkeypatch.setenv(
+        "COLORTERM", "truecolor"
+    )  # the mode is read from the environment
     assert show_image(terminal.picture, width=40) is True
     assert "\x1b[38;2;" in terminal.written, "the picture is ANSI half-blocks"
     assert "\u2580" in terminal.written
@@ -302,7 +409,10 @@ def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(tmp_path, 
 
 def test_the_pvd_lists_the_snapshots_in_time_order(tmp_path):
     target = tmp_path / "flow.pvd"
-    write_pvd(target, [(20.0, "inference/iter_000020.vtu"), (40.0, "inference/iter_000040.vtu")])
+    write_pvd(
+        target,
+        [(20.0, "inference/iter_000020.vtu"), (40.0, "inference/iter_000040.vtu")],
+    )
     text = target.read_text()
     assert text.index("iter_000020.vtu") < text.index("iter_000040.vtu")
     assert text.count("<DataSet") == 2
@@ -315,16 +425,22 @@ def test_a_checkpoint_round_trips_the_weights_the_mask_and_the_config(tmp_path):
     geometry, scales, grids, _ = _scene()
     model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
     config = RunConfig(tag="roundtrip", max_iters=20)
-    target = save_checkpoint(tmp_path / "model.pth", model, mask, config, scales, 1, 42, [])
+    target = save_checkpoint(
+        tmp_path / "model.pth", model, mask, config, scales, 1, 42, []
+    )
 
     loaded_model, loaded_mask, loaded_config, payload = load_checkpoint(target)
     for name, left in model.state_dict().items():
         assert torch.equal(left, loaded_model.state_dict()[name]), name
     saved_values, loaded_values = mask.values, loaded_mask.values
-    assert isinstance(saved_values, torch.Tensor) and isinstance(loaded_values, torch.Tensor)
+    assert isinstance(saved_values, torch.Tensor) and isinstance(
+        loaded_values, torch.Tensor
+    )
     assert torch.allclose(saved_values, loaded_values)
     saved_origin, loaded_origin = mask.origin, loaded_mask.origin
-    assert isinstance(saved_origin, torch.Tensor) and isinstance(loaded_origin, torch.Tensor)
+    assert isinstance(saved_origin, torch.Tensor) and isinstance(
+        loaded_origin, torch.Tensor
+    )
     assert tuple(loaded_origin.tolist()) == tuple(saved_origin.tolist())
     assert loaded_config.tag == "roundtrip"
     assert loaded_config.grid_dims == config.grid_dims
@@ -342,8 +458,16 @@ def test_a_stage_checkpoint_starts_the_next_stage_at_step_zero(tmp_path):
 
     geometry, scales, grids, _ = _scene()
     model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
-    frozen = finish_stage(tmp_path, model, mask, RunConfig(), scales, index=0, iteration=8_000,
-                          previous_model=None)
+    frozen = finish_stage(
+        tmp_path,
+        model,
+        mask,
+        RunConfig(),
+        scales,
+        index=0,
+        iteration=8_000,
+        previous_model=None,
+    )
 
     _, _, _, payload = load_checkpoint(tmp_path / "model_stage1.pth")
     assert payload["stage_index"] == 1, "the next stage"
@@ -357,16 +481,34 @@ def test_a_resumed_model_reproduces_the_field_it_was_saved_with(tmp_path):
     geometry, scales, grids, _ = _scene()
     model, mask = _network(), FluidMask(grids.mask, 0.12).to(torch.float32)
     points = np.array([[7.7, 4.5, 1.5], [3.0, 6.0, 2.0]])
-    features = to_features(points, np.full((2, 1), 1.0), np.full((2, 6), 0.5), scales).to(torch.float32)
+    features = to_features(
+        points, np.full((2, 1), 1.0), np.full((2, 6), 0.5), scales
+    ).to(torch.float32)
 
     with torch.no_grad():
-        before = evaluate(model, mask, features, scales, transient=False, need_jacobian=False,
-                          need_laplacian=False).uvw
-    target = save_checkpoint(tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, [])
+        before = evaluate(
+            model,
+            mask,
+            features,
+            scales,
+            transient=False,
+            need_jacobian=False,
+            need_laplacian=False,
+        ).uvw
+    target = save_checkpoint(
+        tmp_path / "m.pth", model, mask, RunConfig(), scales, 0, 1, []
+    )
     loaded, loaded_mask, _, _ = load_checkpoint(target)
     with torch.no_grad():
-        after = evaluate(loaded, loaded_mask, features, scales, transient=False,
-                         need_jacobian=False, need_laplacian=False).uvw
+        after = evaluate(
+            loaded,
+            loaded_mask,
+            features,
+            scales,
+            transient=False,
+            need_jacobian=False,
+            need_laplacian=False,
+        ).uvw
     assert torch.allclose(before, after, atol=1e-6)
 
 
@@ -378,8 +520,15 @@ class _Blind(nn.Module):
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         x = features[:, 0:1]
-        return torch.cat([torch.full_like(x, 2.0), torch.full_like(x, 0.5),
-                          torch.full_like(x, 0.1), torch.zeros_like(x)], dim=1)
+        return torch.cat(
+            [
+                torch.full_like(x, 2.0),
+                torch.full_like(x, 0.5),
+                torch.full_like(x, 0.1),
+                torch.zeros_like(x),
+            ],
+            dim=1,
+        )
 
 
 class _Listen(nn.Module):
@@ -387,15 +536,25 @@ class _Listen(nn.Module):
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         speed = features[:, 4:].mean(dim=1, keepdim=True) + 0.1
-        return torch.cat([speed, speed * 0.5, speed * 0.1, torch.zeros_like(speed)], dim=1)
+        return torch.cat(
+            [speed, speed * 0.5, speed * 0.1, torch.zeros_like(speed)], dim=1
+        )
 
 
 def _audit(behaviour: nn.Module) -> AuditNumbers:
     geometry, scales, grids, fluid = _scene()
     model = _network()
     model.forward = behaviour.forward
-    return audit_field(model, FluidMask(grids.mask, 0.12).to(DTYPE), scales, geometry,
-                       grids.mask, fluid, RunConfig(), samples=200)
+    return audit_field(
+        model,
+        FluidMask(grids.mask, 0.12).to(DTYPE),
+        scales,
+        geometry,
+        grids.mask,
+        fluid,
+        RunConfig(),
+        samples=200,
+    )
 
 
 def test_the_audit_catches_a_parameter_blind_field():
@@ -406,11 +565,22 @@ def test_the_audit_catches_a_parameter_blind_field():
 
 def test_the_audit_reports_every_number_it_promises():
     numbers = _audit(_Listen())
-    for key in ("A1_flux_ratio", "A2_sealed_mask_mean", "A2_sealed_mean_speed_ms",
-                "A2_sealed_max_speed_ms",
-                "A3_quiescent_max_speed", "A4_divergence_ratio", "A5_wall_slope",
-                "A6_sensitivity_mean", "A6_sensitivity_min", "A7_jet_ratio_mean",
-                "A7_jet_ratio_min", "A8_door0_share", "A8_door1_share", "A8_door_share_spread"):
+    for key in (
+        "A1_flux_ratio",
+        "A2_sealed_mask_mean",
+        "A2_sealed_mean_speed_ms",
+        "A2_sealed_max_speed_ms",
+        "A3_quiescent_max_speed",
+        "A4_divergence_ratio",
+        "A5_wall_slope",
+        "A6_sensitivity_mean",
+        "A6_sensitivity_min",
+        "A7_jet_ratio_mean",
+        "A7_jet_ratio_min",
+        "A8_door0_share",
+        "A8_door1_share",
+        "A8_door_share_spread",
+    ):
         assert key in numbers, key
 
 

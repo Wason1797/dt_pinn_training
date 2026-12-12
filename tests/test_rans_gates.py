@@ -6,7 +6,6 @@ field from scratch and the two numbers have to agree.
 """
 
 import math
-from functools import lru_cache
 
 import numpy as np
 import pytest
@@ -49,11 +48,14 @@ def _gauge_pressure(coords: torch.Tensor, shift: float = 0.0) -> torch.Tensor:
 def _trig_field(coords: torch.Tensor, decay: float = 0.0):
     """The divergence-free field the oracle uses: every off-diagonal derivative is non-zero."""
     x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
-    uvw = torch.cat([
-        torch.sin(CI * x) * torch.cos(CI * y) * torch.cos(CI * z),
-        torch.cos(CI * x) * torch.sin(CI * y) * torch.cos(CI * z),
-        -2.0 * torch.cos(CI * x) * torch.cos(CI * y) * torch.sin(CI * z),
-    ], dim=1)
+    uvw = torch.cat(
+        [
+            torch.sin(CI * x) * torch.cos(CI * y) * torch.cos(CI * z),
+            torch.cos(CI * x) * torch.sin(CI * y) * torch.cos(CI * z),
+            -2.0 * torch.cos(CI * x) * torch.cos(CI * y) * torch.sin(CI * z),
+        ],
+        dim=1,
+    )
     if decay:
         uvw = uvw * torch.exp(-decay * torch.zeros_like(x))
     return uvw
@@ -78,15 +80,17 @@ def _sympy_momentum(field: str = "trig"):
     c = (x, y, z)
     pi = sp.pi
     if field == "trig":
-        u = sp.Matrix([
-            sp.sin(pi * x) * sp.cos(pi * y) * sp.cos(pi * z),
-            sp.cos(pi * x) * sp.sin(pi * y) * sp.cos(pi * z),
-            -2 * sp.cos(pi * x) * sp.cos(pi * y) * sp.sin(pi * z),
-        ])
+        u = sp.Matrix(
+            [
+                sp.sin(pi * x) * sp.cos(pi * y) * sp.cos(pi * z),
+                sp.cos(pi * x) * sp.sin(pi * y) * sp.cos(pi * z),
+                -2 * sp.cos(pi * x) * sp.cos(pi * y) * sp.sin(pi * z),
+            ]
+        )
         p = sp.cos(2 * pi * x) * sp.sin(2 * pi * y) * sp.cos(pi * z)
         nu = 1.5 + sp.Rational(2, 5) * sp.sin(x) * sp.cos(y) * sp.sin(z)
     elif field == "polynomial":
-        u = sp.Matrix([x ** 2, y ** 2, z ** 2])
+        u = sp.Matrix([x**2, y**2, z**2])
         p = sp.cos(2 * pi * x) * sp.sin(2 * pi * y) * sp.cos(pi * z)
         nu = 1 + sp.Rational(1, 2) * x
     else:
@@ -95,11 +99,15 @@ def _sympy_momentum(field: str = "trig"):
     jac = sp.Matrix(3, 3, lambda i, j: sp.diff(u[i], c[j]))
     strain = sp.Matrix(3, 3, lambda i, j: (jac[i, j] + jac[j, i]) / 2)
     divergence = sum(jac[i, i] for i in range(3))
-    residual = sp.Matrix(3, 1, lambda i, _: (
-        sum(u[j] * jac[i, j] for j in range(3))
-        + sp.diff(p, c[i])
-        - sum(sp.diff(2 * nu * strain[i, j], c[j]) for j in range(3))
-    ))
+    residual = sp.Matrix(
+        3,
+        1,
+        lambda i, _: (
+            sum(u[j] * jac[i, j] for j in range(3))
+            + sp.diff(p, c[i])
+            - sum(sp.diff(2 * nu * strain[i, j], c[j]) for j in range(3))
+        ),
+    )
     assert divergence is not None
     return sp.lambdify(c, residual, "numpy"), sp.lambdify(c, divergence, "numpy")
 
@@ -107,7 +115,11 @@ def _sympy_momentum(field: str = "trig"):
 def _evaluate_oracle(oracle, points: np.ndarray) -> np.ndarray:
     """(N,3) from a SymPy 3-vector, (N,) from a scalar one."""
     raw = np.array(oracle(points[:, 0], points[:, 1], points[:, 2]), dtype=float)
-    return raw.reshape(1, -1).T if raw.ndim < 2 or raw.shape[0] == 1 else raw.reshape(3, -1).T
+    return (
+        raw.reshape(1, -1).T
+        if raw.ndim < 2 or raw.shape[0] == 1
+        else raw.reshape(3, -1).T
+    )
 
 
 # --------------------------------------------------------------------------- gate 0
@@ -122,7 +134,9 @@ def test_gate_0_the_partition_is_open_and_the_closed_panels_are_sealed():
     """
     geo = load_geometry(GEOMETRY_DIR)
     assert [patch.name for patch in geo.closed_windows] == ["window_0", "window_7"]
-    assert [patch.name for patch in geo.inlets] == [f"window_{index}" for index in range(1, 7)]
+    assert [patch.name for patch in geo.inlets] == [
+        f"window_{index}" for index in range(1, 7)
+    ]
     assert len(geo.doors) == 2
     centres = sorted(patch.centre[0] for patch in geo.closed_windows + geo.inlets)
     assert centres == sorted(centres) and len(centres) == 8
@@ -131,8 +145,9 @@ def test_gate_0_the_partition_is_open_and_the_closed_panels_are_sealed():
     scales = reference_scales(geo, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     for patch in list(geo.inlets) + list(geo.doors):
-        numbers = assert_patch_is_open(patch, mask, delta_wall=0.12,
-                                       spacing=max(grids.mask.spacing))
+        numbers = assert_patch_is_open(
+            patch, mask, delta_wall=0.12, spacing=max(grids.mask.spacing)
+        )
         assert 0.80 < numbers["centre"] <= 1.0
 
     # A sealed pane reads ~0 across its aperture and an inlet ~0.6-0.9. A pointwise
@@ -146,7 +161,10 @@ def test_gate_0_the_partition_is_open_and_the_closed_panels_are_sealed():
     for patch in list(geo.closed_windows) + list(geo.inlets) + list(geo.doors):
         points = sample_patch(patch, 400, rng)
         from training.rans_train import to_features
-        features = to_features(points, np.zeros((400, 1)), np.full((400, 6), 0.5), scales)
+
+        features = to_features(
+            points, np.zeros((400, 1)), np.full((400, 6), 0.5), scales
+        )
         metres = features[:, :3] * scales.l_ref + np.asarray(scales.centre)
         means[patch.name] = float(mask(metres).mean())
     for patch in geo.closed_windows:
@@ -164,8 +182,12 @@ def test_gate_0_the_partition_is_open_and_the_closed_panels_are_sealed():
     for dims in ((96, 64, 32), (192, 128, 64)):
         grids_here = build_grids(geo, dims=dims)
         fine = FluidMask(grids_here.mask, delta_wall=0.12).to(DTYPE)
-        sampled = np.concatenate([sample_patch(patch, 400, np.random.default_rng(1))
-                                  for patch in geo.closed_windows])
+        sampled = np.concatenate(
+            [
+                sample_patch(patch, 400, np.random.default_rng(1))
+                for patch in geo.closed_windows
+            ]
+        )
         metres = torch.as_tensor(sampled, dtype=DTYPE)
         assert float(fine(metres).mean()) < 0.10, (dims, float(fine(metres).mean()))
 
@@ -187,11 +209,19 @@ def test_gate_1_the_quiescent_anchor_is_exactly_zero():
     pressure = 0.0 * coords[:, :1]
     nu_eff = 1.0 + 0.0 * coords[:, :1]
     jac = torch.zeros(50, 3, 3, dtype=DTYPE)
-    momentum = momentum_residual(uvw, pressure, coords, nu_eff, jac=jac,
-                                 lap=torch.zeros(50, 3, dtype=DTYPE))
+    momentum = momentum_residual(
+        uvw, pressure, coords, nu_eff, jac=jac, lap=torch.zeros(50, 3, dtype=DTYPE)
+    )
     assert float(momentum.abs().max()) < 1e-15, float(momentum.abs().max())
-    field = Field(coords=coords, uvw=uvw, pressure=pressure, jacobian=jac, laplacian=None,
-                  mask=torch.ones_like(pressure), wall_distance=torch.ones_like(pressure))
+    field = Field(
+        coords=coords,
+        uvw=uvw,
+        pressure=pressure,
+        jacobian=jac,
+        laplacian=None,
+        mask=torch.ones_like(pressure),
+        wall_distance=torch.ones_like(pressure),
+    )
     assert float(continuity(field).abs().max()) < 1e-15
 
     # d nu_t / du stays finite where the speed is zero -- the eps_u floor
@@ -202,9 +232,15 @@ def test_gate_1_the_quiescent_anchor_is_exactly_zero():
 
     # and the inlet residual at mu = 0 is zero too: no drive, no target
     drive = torch.zeros(50, 1, dtype=DTYPE)
-    inlet = window_residual(field, torch.zeros(50, dtype=torch.long),
-                            torch.zeros(50, 6, dtype=DTYPE), drive,
-                            torch.zeros(50, 3, dtype=DTYPE), 1.5, drive)
+    inlet = window_residual(
+        field,
+        torch.zeros(50, dtype=torch.long),
+        torch.zeros(50, 6, dtype=DTYPE),
+        drive,
+        torch.zeros(50, 3, dtype=DTYPE),
+        1.5,
+        drive,
+    )
     assert float(inlet.abs().max()) < 1e-15
 
 
@@ -223,12 +259,24 @@ def test_gate_2_the_pressure_gauge_does_not_move_the_momentum_residual():
     shift = 3.7
     normal = torch.tensor([[0.0, -1.0, 0.0]] * 64, dtype=DTYPE)
     jac = jacobian(uvw, coords)
-    field_plain = Field(coords=coords, uvw=uvw, pressure=_gauge_pressure(coords),
-                        jacobian=jac, laplacian=None, mask=torch.ones(64, 1, dtype=DTYPE),
-                        wall_distance=torch.ones(64, 1, dtype=DTYPE))
-    field_shifted = Field(coords=coords, uvw=uvw, pressure=_gauge_pressure(coords, shift),
-                          jacobian=jac, laplacian=None, mask=torch.ones(64, 1, dtype=DTYPE),
-                          wall_distance=torch.ones(64, 1, dtype=DTYPE))
+    field_plain = Field(
+        coords=coords,
+        uvw=uvw,
+        pressure=_gauge_pressure(coords),
+        jacobian=jac,
+        laplacian=None,
+        mask=torch.ones(64, 1, dtype=DTYPE),
+        wall_distance=torch.ones(64, 1, dtype=DTYPE),
+    )
+    field_shifted = Field(
+        coords=coords,
+        uvw=uvw,
+        pressure=_gauge_pressure(coords, shift),
+        jacobian=jac,
+        laplacian=None,
+        mask=torch.ones(64, 1, dtype=DTYPE),
+        wall_distance=torch.ones(64, 1, dtype=DTYPE),
+    )
     index = torch.zeros(64, dtype=torch.long)
     door_plain = door_residual(field_plain, nu_eff, index, normal, 0.02)
     door_shifted = door_residual(field_shifted, nu_eff, index, normal, 0.02)
@@ -246,10 +294,12 @@ def test_gate_3_the_variable_viscosity_product_rule_matches_sympy():
     coords = torch.tensor(points, dtype=DTYPE, requires_grad=True)
     uvw = _trig_field(coords)
     nu_eff = _viscosity(coords)
-    mine = momentum_residual(uvw, _gauge_pressure(coords), coords, nu_eff).detach().numpy()
+    mine = (
+        momentum_residual(uvw, _gauge_pressure(coords), coords, nu_eff).detach().numpy()
+    )
     theirs = _evaluate_oracle(oracle, points)
     assert np.abs(mine - theirs).max() < 1e-10, np.abs(mine - theirs).max()
-    assert np.abs(theirs).max() > 1e-2                    # the comparison is not two zeros
+    assert np.abs(theirs).max() > 1e-2  # the comparison is not two zeros
 
 
 def test_gate_3_the_transient_term_is_du_dtau_over_dt_tau():
@@ -259,18 +309,32 @@ def test_gate_3_the_transient_term_is_du_dtau_over_dt_tau():
     tau = torch.full((100, 1), 0.3, dtype=DTYPE, requires_grad=True)
     x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
     decay = torch.exp(-0.2 * tau)
-    uvw = torch.cat([
-        torch.sin(CI * x) * torch.cos(CI * y) * torch.cos(CI * z),
-        torch.cos(CI * x) * torch.sin(CI * y) * torch.cos(CI * z),
-        -2.0 * torch.cos(CI * x) * torch.cos(CI * y) * torch.sin(CI * z),
-    ], dim=1) * decay
+    uvw = (
+        torch.cat(
+            [
+                torch.sin(CI * x) * torch.cos(CI * y) * torch.cos(CI * z),
+                torch.cos(CI * x) * torch.sin(CI * y) * torch.cos(CI * z),
+                -2.0 * torch.cos(CI * x) * torch.cos(CI * y) * torch.sin(CI * z),
+            ],
+            dim=1,
+        )
+        * decay
+    )
     du_dtau = torch.stack(
-        [torch.autograd.grad(uvw[:, i].sum(), tau, create_graph=True, retain_graph=True)[0][:, 0]
-         for i in range(3)], dim=1)
+        [
+            torch.autograd.grad(
+                uvw[:, i].sum(), tau, create_graph=True, retain_graph=True
+            )[0][:, 0]
+            for i in range(3)
+        ],
+        dim=1,
+    )
     nu_eff = _viscosity(coords)
     pressure = _gauge_pressure(coords)
     steady = momentum_residual(uvw, pressure, coords, nu_eff)
-    transient = momentum_residual(uvw, pressure, coords, nu_eff, dt_tau=24.26, du_dtau=du_dtau)
+    transient = momentum_residual(
+        uvw, pressure, coords, nu_eff, dt_tau=24.26, du_dtau=du_dtau
+    )
     assert float((transient - steady - du_dtau / 24.26).detach().abs().max()) < 1e-12
 
 
@@ -286,7 +350,11 @@ def test_gate_3b_physicsnemo_compiles_the_same_navier_stokes():
         def __init__(self, constant_nu: float | None = None) -> None:
             self.dim = 3
             c = (sympy.Symbol("x"), sympy.Symbol("y"), sympy.Symbol("z"))
-            nu = sympy.Number(constant_nu) if constant_nu is not None else sympy.Function("nu")(*c)
+            nu = (
+                sympy.Number(constant_nu)
+                if constant_nu is not None
+                else sympy.Function("nu")(*c)
+            )
             velocity = [sympy.Function(name)(*c) for name in ("u", "v", "w")]
             pressure = sympy.Function("p")(*c)
             jac = [[velocity[i].diff(c[j]) for j in range(3)] for i in range(3)]
@@ -301,7 +369,9 @@ def test_gate_3b_physicsnemo_compiles_the_same_navier_stokes():
     axes = "xyz"
 
     def compile_equation(pde, equation):
-        return next(item for item in pde.make_computations() if item.outputs == [equation])
+        return next(
+            item for item in pde.make_computations() if item.outputs == [equation]
+        )
 
     def evaluate_equation(computation, coords, tensors):
         supplied = {key: tensors[key] for key in computation.inputs}
@@ -309,9 +379,9 @@ def test_gate_3b_physicsnemo_compiles_the_same_navier_stokes():
             base, *directions = name.split("__")
             value = tensors[base]
             for direction in directions:
-                value = torch.autograd.grad(value.sum(), coords, create_graph=True,
-                                            retain_graph=True)[0][:, axes.index(direction):
-                                                                     axes.index(direction) + 1]
+                value = torch.autograd.grad(
+                    value.sum(), coords, create_graph=True, retain_graph=True
+                )[0][:, axes.index(direction) : axes.index(direction) + 1]
             supplied[name] = value
         return computation.evaluate(supplied)[computation.outputs[0]]
 
@@ -319,16 +389,26 @@ def test_gate_3b_physicsnemo_compiles_the_same_navier_stokes():
     coords = torch.tensor(points, dtype=DTYPE, requires_grad=True)
     uvw = _trig_field(coords)
     pressure = _gauge_pressure(coords)
-    tensors = {"u": uvw[:, 0:1], "v": uvw[:, 1:2], "w": uvw[:, 2:3], "p": pressure,
-               "nu": _viscosity(coords)}
+    tensors = {
+        "u": uvw[:, 0:1],
+        "v": uvw[:, 1:2],
+        "w": uvw[:, 2:3],
+        "p": pressure,
+        "nu": _viscosity(coords),
+    }
     for constant in (0.3, None):
         pde = NavierStokesSymbolic(constant_nu=constant)
         nu_eff = _viscosity(coords, constant=constant)
         for index, equation in enumerate(("momentum_x", "momentum_y", "momentum_z")):
             computation = compile_equation(pde, equation)
             theirs = evaluate_equation(computation, coords, tensors)
-            mine = momentum_residual(uvw, pressure, coords, nu_eff)[:, index:index + 1]
-            assert float((mine - theirs).detach().abs().max()) < 1e-11, (constant, equation)
+            mine = momentum_residual(uvw, pressure, coords, nu_eff)[
+                :, index : index + 1
+            ]
+            assert float((mine - theirs).detach().abs().max()) < 1e-11, (
+                constant,
+                equation,
+            )
 
 
 # --------------------------------------------------------------------------- gate 4
@@ -340,7 +420,7 @@ def test_gate_4_non_zero_divergence_keeps_the_divergence_term():
     points = np.random.default_rng(8).uniform(-0.8, 0.8, size=(200, 3))
     coords = torch.tensor(points, dtype=DTYPE, requires_grad=True)
     x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
-    uvw = torch.cat([x ** 2, y ** 2, z ** 2], dim=1)
+    uvw = torch.cat([x**2, y**2, z**2], dim=1)
     nu_eff = 1.0 + 0.5 * x
     pressure = _gauge_pressure(coords)
 
@@ -349,20 +429,46 @@ def test_gate_4_non_zero_divergence_keeps_the_divergence_term():
     assert np.abs(mine - theirs).max() < 1e-11
 
     # the divergence is 2(x+y+z) here, so the field really is compressible
-    divergence = continuity(Field(coords=coords, uvw=uvw, pressure=pressure,
-                                  jacobian=jacobian(uvw, coords), laplacian=None,
-                                  mask=torch.ones_like(pressure),
-                                  wall_distance=torch.ones_like(pressure))).detach().numpy().ravel()
+    divergence = (
+        continuity(
+            Field(
+                coords=coords,
+                uvw=uvw,
+                pressure=pressure,
+                jacobian=jacobian(uvw, coords),
+                laplacian=None,
+                mask=torch.ones_like(pressure),
+                wall_distance=torch.ones_like(pressure),
+            )
+        )
+        .detach()
+        .numpy()
+        .ravel()
+    )
     assert np.abs(divergence).max() > 1.0
-    assert np.abs(divergence - _evaluate_oracle(divergence_oracle, points).ravel()).max() < 1e-12
+    assert (
+        np.abs(divergence - _evaluate_oracle(divergence_oracle, points).ravel()).max()
+        < 1e-12
+    )
 
     kept = momentum_residual(uvw, pressure, coords, nu_eff, keep_divergence=True)
     dropped = momentum_residual(uvw, pressure, coords, nu_eff, keep_divergence=False)
     d_cont = torch.autograd.grad(
-        continuity(Field(coords=coords, uvw=uvw, pressure=pressure,
-                         jacobian=jacobian(uvw, coords), laplacian=None,
-                         mask=torch.ones_like(pressure), wall_distance=torch.ones_like(pressure))
-                   ).sum(), coords, create_graph=True, retain_graph=True)[0]
+        continuity(
+            Field(
+                coords=coords,
+                uvw=uvw,
+                pressure=pressure,
+                jacobian=jacobian(uvw, coords),
+                laplacian=None,
+                mask=torch.ones_like(pressure),
+                wall_distance=torch.ones_like(pressure),
+            )
+        ).sum(),
+        coords,
+        create_graph=True,
+        retain_graph=True,
+    )[0]
     assert float((dropped - kept - nu_eff * d_cont).detach().abs().max()) < 1e-12
 
 
@@ -387,24 +493,47 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     # the linear layers otherwise differ on every run and the test fails about one run in six
     torch.manual_seed(0)
     net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
-    scales = dataclasses.replace(reference_scales(load_geometry(GEOMETRY_DIR), 5.0, 1.51e-5,
-                                                 (0.0, 15.0, 75.0, 300.0)),
-                                 centre=np.zeros(3), l_ref=1.0)
+    scales = dataclasses.replace(
+        reference_scales(
+            load_geometry(GEOMETRY_DIR), 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0)
+        ),
+        centre=np.zeros(3),
+        l_ref=1.0,
+    )
 
     point = np.array([0.1, 0.2, 0.3])
-    features = torch.cat([torch.tensor(point, dtype=DTYPE)[None, :], torch.zeros(1, 1, dtype=DTYPE),
-                          torch.full((1, 6), 0.4, dtype=DTYPE)], dim=1)
+    features = torch.cat(
+        [
+            torch.tensor(point, dtype=DTYPE)[None, :],
+            torch.zeros(1, 1, dtype=DTYPE),
+            torch.full((1, 6), 0.4, dtype=DTYPE),
+        ],
+        dim=1,
+    )
 
     def sum_at(xyz: np.ndarray) -> float:
         probe = features.clone()
         probe[0, :3] = torch.tensor(xyz, dtype=DTYPE)
         with torch.no_grad():
-            field = evaluate(net, mask, probe, scales, transient=False, need_jacobian=False,
-                             need_laplacian=False)
-        return float(field.uvw[:, 0].sum())          # one component: the Laplacian is per component
+            field = evaluate(
+                net,
+                mask,
+                probe,
+                scales,
+                transient=False,
+                need_jacobian=False,
+                need_laplacian=False,
+            )
+        return float(
+            field.uvw[:, 0].sum()
+        )  # one component: the Laplacian is per component
 
     field = evaluate(net, mask, features.clone(), scales, transient=False)
-    gradient = torch.autograd.grad(field.uvw[:, 0].sum(), field.coords)[0][0, :3].detach().numpy()
+    gradient = (
+        torch.autograd.grad(field.uvw[:, 0].sum(), field.coords)[0][0, :3]
+        .detach()
+        .numpy()
+    )
 
     # two different steps: a first difference is best at h ~ eps^(1/3) = 6e-6, a second difference at
     # h ~ eps^(1/4) = 1e-4. Using 1e-6 for both puts the second one's roundoff at eps/h^2 = 2e-4,
@@ -423,10 +552,19 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     # the Laplacian of that component is the sum of the three second differences
     laplacian = float(field.laplacian[0, 0].detach())
     centre = sum_at(point)
-    second = sum((sum_at(point + step_second * np.eye(3)[axis]) - 2 * centre
-                  + sum_at(point - step_second * np.eye(3)[axis])) / step_second ** 2
-                 for axis in range(3))
-    assert abs(laplacian - second) / max(abs(laplacian), 1e-6) < 1e-5, (laplacian, second)
+    second = sum(
+        (
+            sum_at(point + step_second * np.eye(3)[axis])
+            - 2 * centre
+            + sum_at(point - step_second * np.eye(3)[axis])
+        )
+        / step_second**2
+        for axis in range(3)
+    )
+    assert abs(laplacian - second) / max(abs(laplacian), 1e-6) < 1e-5, (
+        laplacian,
+        second,
+    )
 
 
 # --------------------------------------------------------------------------- gate 6
@@ -446,7 +584,9 @@ def test_gate_6_the_surface_partition_is_complete():
     """
     geo = load_geometry(GEOMETRY_DIR)
     room_area = float(np.asarray(geo.room.compute_cell_sizes(area=True)["Area"]).sum())
-    mask_area = float(np.asarray(geo.mask_surface.compute_cell_sizes(area=True)["Area"]).sum())
+    mask_area = float(
+        np.asarray(geo.mask_surface.compute_cell_sizes(area=True)["Area"]).sum()
+    )
     apertures = float(sum(patch.area for patch in list(geo.inlets) + list(geo.doors)))
     caps = float(sum(patch.area for patch in geo.closed_windows))
 
@@ -459,10 +599,11 @@ def test_gate_6_the_surface_partition_is_complete():
     doors = -torch.ones(1, 2, 4, 3, dtype=DTYPE)
     inward = torch.tensor([[0.0, -1.0, 0.0]] * 6, dtype=DTYPE)
     outward = torch.tensor([[0.0, -1.0, 0.0]] * 2, dtype=DTYPE)
-    areas = torch.as_tensor([patch.area for patch in list(geo.inlets) + list(geo.doors)],
-                            dtype=DTYPE)
+    areas = torch.as_tensor(
+        [patch.area for patch in list(geo.inlets) + list(geo.doors)], dtype=DTYPE
+    )
     value = float(flux_residual(windows, doors, areas, inward, outward, 7.7355)[0])
-    hand = (float(areas[:6].sum()) - float(areas[6:].sum())) / 7.7355 ** 2
+    hand = (float(areas[:6].sum()) - float(areas[6:].sum())) / 7.7355**2
     assert abs(value - hand) < 1e-12
 
     # drop one opening from the partition and the number moves by that opening's share
@@ -502,16 +643,27 @@ def test_gate_7_the_backflow_indicator_has_the_right_sign():
 
     def residual(speed_y: float):
         uvw = torch.tensor([[0.0, speed_y, 0.0]], dtype=DTYPE)
-        field = Field(coords=torch.zeros(1, 3, dtype=DTYPE), uvw=uvw, pressure=pressure,
-                      jacobian=jac, laplacian=torch.zeros(1, 3, dtype=DTYPE),
-                      mask=torch.ones(1, 1, dtype=DTYPE), wall_distance=torch.zeros(1, 1, dtype=DTYPE))
-        return door_residual(field, torch.zeros(1, 1, dtype=DTYPE),
-                             torch.zeros(1, dtype=torch.long), normal, 0.02)
+        field = Field(
+            coords=torch.zeros(1, 3, dtype=DTYPE),
+            uvw=uvw,
+            pressure=pressure,
+            jacobian=jac,
+            laplacian=torch.zeros(1, 3, dtype=DTYPE),
+            mask=torch.ones(1, 1, dtype=DTYPE),
+            wall_distance=torch.zeros(1, 1, dtype=DTYPE),
+        )
+        return door_residual(
+            field,
+            torch.zeros(1, 1, dtype=DTYPE),
+            torch.zeros(1, dtype=torch.long),
+            normal,
+            0.02,
+        )
 
-    outflow = residual(-0.8)              # u.n = +0.8, air leaving through the door
+    outflow = residual(-0.8)  # u.n = +0.8, air leaving through the door
     assert float(outflow.abs().max()) < 1e-10
 
-    backflow = residual(0.8)              # u.n = -0.8, air coming in through an outlet
+    backflow = residual(0.8)  # u.n = -0.8, air coming in through an outlet
     along_normal = float((backflow * normal).sum())
     assert abs(along_normal + 0.32) < 1e-3, along_normal
     assert along_normal < 0.0
@@ -519,7 +671,13 @@ def test_gate_7_the_backflow_indicator_has_the_right_sign():
 
 def test_the_pipeline_takes_a_step_without_exploding():
     """A last smoke gate: real geometry, real mask, real residuals, ten Adam steps, finite numbers."""
-    from training.rans_train import Batch, LossBalancer, batch_geometry, to_features, training_step
+    from training.rans_train import (
+        Batch,
+        LossBalancer,
+        batch_geometry,
+        to_features,
+        training_step,
+    )
 
     geo = load_geometry(GEOMETRY_DIR)
     grids = build_grids(geo, dims=(96, 64, 32))
@@ -530,25 +688,64 @@ def test_the_pipeline_takes_a_step_without_exploding():
     rng = np.random.default_rng(0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     voxels = np.argwhere(fluid)
-    points = np.array(grids.mask.origin) + voxels[rng.integers(0, len(voxels), 60)] * np.array(
-        grids.mask.spacing)
+    points = np.array(grids.mask.origin) + voxels[
+        rng.integers(0, len(voxels), 60)
+    ] * np.array(grids.mask.spacing)
     per_window, per_door, batch_mu = 4, 3, 1
-    windows = np.stack([sample_patch(patch, per_window, rng) for patch in geo.inlets], axis=0)
-    doors = np.stack([sample_patch(patch, per_door, rng) for patch in geo.doors], axis=0)
+    windows = np.stack(
+        [sample_patch(patch, per_window, rng) for patch in geo.inlets], axis=0
+    )
+    doors = np.stack(
+        [sample_patch(patch, per_door, rng) for patch in geo.doors], axis=0
+    )
     mu = np.full((batch_mu, 6), 0.5)
     batch = Batch(
-        interior=to_features(points, np.full((60, 1), 0.1), np.full((60, 6), 0.5), scales).to(DTYPE),
-        windows=to_features(windows[None], np.full((6 * per_window, 1), 0.1),
-                            np.full((6 * per_window, 6), 0.5), scales).reshape(1, 6, per_window,
-                                                                               10).to(DTYPE),
-        doors=to_features(doors[None], np.full((2 * per_door, 1), 0.1),
-                          np.full((2 * per_door, 6), 0.5), scales).reshape(1, 2, per_door, 10).to(DTYPE),
-        initial=None, previous=None, mu=torch.as_tensor(mu, dtype=DTYPE),
-        point_counts=(per_window, per_door), **batch_geometry(geo))
-    stage = Stage(label="w1", window=1, iterations=10, lr=1e-3, transient=True,
-                  parameterised=False, points=SampleConfig(60, per_window, per_door, 0))
-    balancer = LossBalancer(["momentum_x", "momentum_y", "momentum_z", "continuity", "windows",
-                             "doors", "flux"], generator=torch.Generator().manual_seed(0))
+        interior=to_features(
+            points, np.full((60, 1), 0.1), np.full((60, 6), 0.5), scales
+        ).to(DTYPE),
+        windows=to_features(
+            windows[None],
+            np.full((6 * per_window, 1), 0.1),
+            np.full((6 * per_window, 6), 0.5),
+            scales,
+        )
+        .reshape(1, 6, per_window, 10)
+        .to(DTYPE),
+        doors=to_features(
+            doors[None],
+            np.full((2 * per_door, 1), 0.1),
+            np.full((2 * per_door, 6), 0.5),
+            scales,
+        )
+        .reshape(1, 2, per_door, 10)
+        .to(DTYPE),
+        initial=None,
+        previous=None,
+        mu=torch.as_tensor(mu, dtype=DTYPE),
+        point_counts=(per_window, per_door),
+        **batch_geometry(geo),
+    )
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=10,
+        lr=1e-3,
+        transient=True,
+        parameterised=False,
+        points=SampleConfig(60, per_window, per_door, 0),
+    )
+    balancer = LossBalancer(
+        [
+            "momentum_x",
+            "momentum_y",
+            "momentum_z",
+            "continuity",
+            "windows",
+            "doors",
+            "flux",
+        ],
+        generator=torch.Generator().manual_seed(0),
+    )
     weights = balancer.initial_weights()
     optimiser = torch.optim.Adam(net.parameters(), lr=stage.lr)
     for _ in range(10):
@@ -558,12 +755,23 @@ def test_the_pipeline_takes_a_step_without_exploding():
         loss.backward()
         optimiser.step()
         weights = row["weights_after"]
-    assert all(np.isfinite(value) for value in row.values()
-               if isinstance(value, float)), row
+    assert all(
+        np.isfinite(value) for value in row.values() if isinstance(value, float)
+    ), row
 
 
 def test_a_patch_is_a_thin_slab_not_a_plane():
     """Guards the trap the plan records: a pv.Plane has zero extent on one axis, so never a grid."""
     with pytest.raises(TypeError):
-        Patch(name="x", kind="inlet", body=object(), axis=1, side=1.0, low=(0.0, 0.0, 0.0),
-              high=(1.0, 1.0, 1.0), plane=0.0, inset=0.02, area=1.0).box(margin="0.05")
+        Patch(
+            name="x",
+            kind="inlet",
+            body=object(),
+            axis=1,
+            side=1.0,
+            low=(0.0, 0.0, 0.0),
+            high=(1.0, 1.0, 1.0),
+            plane=0.0,
+            inset=0.02,
+            area=1.0,
+        ).box(margin="0.05")

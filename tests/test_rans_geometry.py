@@ -37,8 +37,12 @@ def test_partition_is_two_closed_and_six_open():
     assert [p.name for p in geo.inlets] == [f"window_{k}" for k in range(1, 7)]
     assert len(geo.doors) == 2
     # the names follow west -> east: window_0 is the westernmost body, window_7 the easternmost
-    order = [p.name for p in sorted(geo.closed_windows + geo.inlets,
-                                    key=lambda patch: patch.centre[0])]
+    order = [
+        p.name
+        for p in sorted(
+            geo.closed_windows + geo.inlets, key=lambda patch: patch.centre[0]
+        )
+    ]
     assert order == ["window_%d" % index for index in range(8)]
     centres = sorted(p.centre[0] for p in geo.closed_windows + geo.inlets)
     assert centres[0] < min(p.centre[0] for p in geo.inlets) < centres[-1]
@@ -47,17 +51,17 @@ def test_partition_is_two_closed_and_six_open():
 def test_patch_geometry_matches_the_measured_export():
     geo = _geometry()
     for patch in geo.inlets:
-        assert patch.axis == 1 and patch.side == 1.0            # +y wall
-        assert abs(patch.area - 1.7587) < 5e-3                  # the APERTURE
+        assert patch.axis == 1 and patch.side == 1.0  # +y wall
+        assert abs(patch.area - 1.7587) < 5e-3  # the APERTURE
         assert patch.kind == "inlet"
-        assert abs(patch.plane - 8.836) < 1e-3                  # the glass, NOT 9.155
+        assert abs(patch.plane - 8.836) < 1e-3  # the glass, NOT 9.155
         assert np.allclose(patch.outward_normal, [0.0, 1.0, 0.0])
         assert np.allclose(patch.inward_normal, [0.0, -1.0, 0.0])
     for patch in geo.doors:
-        assert patch.axis == 1 and patch.side == -1.0           # -y wall
+        assert patch.axis == 1 and patch.side == -1.0  # -y wall
         assert abs(patch.area - 2.1088) < 5e-3
         assert patch.kind == "outlet"
-        assert abs(patch.plane - 0.095) < 1e-3                  # the inner threshold, NOT -0.003
+        assert abs(patch.plane - 0.095) < 1e-3  # the inner threshold, NOT -0.003
         assert np.allclose(patch.outward_normal, [0.0, -1.0, 0.0])
         assert np.allclose(patch.inward_normal, [0.0, 1.0, 0.0])
 
@@ -65,20 +69,24 @@ def test_patch_geometry_matches_the_measured_export():
 def test_cut_removes_every_opening_and_leaves_the_room():
     geo = _geometry()
     cut = geo.mask_surface
-    area_before = float(np.asarray(geo.room.compute_cell_sizes(area=True)["Area"]).sum())
+    area_before = float(
+        np.asarray(geo.room.compute_cell_sizes(area=True)["Area"]).sum()
+    )
     area_after = float(np.asarray(cut.compute_cell_sizes(area=True)["Area"]).sum())
     # measured 926.18: the eight openings take 30.44 m2 out, and the two closed end panels put
     # 2 x 1.7587 = 3.52 m2 back as flat caps, because they are sealed panes
     assert 924.0 < area_after < 929.0, area_after
     assert abs((area_before - area_after) - 26.92) < 0.3, area_before - area_after
-    assert cut.n_cells > geo.room.n_cells                  # clipping subdivides
+    assert cut.n_cells > geo.room.n_cells  # clipping subdivides
 
     survivors = np.asarray(cut.cell_centers().points)
     for patch in geo.inlets + geo.doors:
         box = patch.box()
         inside = np.ones(len(survivors), dtype=bool)
         for axis in range(3):
-            inside &= (survivors[:, axis] > box[2 * axis]) & (survivors[:, axis] < box[2 * axis + 1])
+            inside &= (survivors[:, axis] > box[2 * axis]) & (
+                survivors[:, axis] < box[2 * axis + 1]
+            )
         assert not inside.any(), patch.name
 
 
@@ -92,7 +100,9 @@ def test_the_closed_end_panels_are_sealed_and_the_inlets_are_not():
     mask = FluidMask(grids.mask, delta_wall=0.12)
 
     def distance_at(patch):
-        features = to_features(patch.centre[None, :], np.zeros((1, 1)), np.full((1, 6), 0.5), scales)
+        features = to_features(
+            patch.centre[None, :], np.zeros((1, 1)), np.full((1, 6), 0.5), scales
+        )
         metres = features[:, :3] * scales.l_ref + np.asarray(scales.centre)
         return float(mask.wall_distance(metres))
 
@@ -111,7 +121,9 @@ def test_distance_grid_matches_the_analytic_distance():
     """
     box = pv.Box(bounds=(0.0, 10.0, 0.0, 10.0, 0.0, 4.0)).triangulate()
     grid = build_distance_grid(box, dims=(48, 48, 24), pad=0.0, smooth_voxels=0.0)
-    axes = [grid.origin[a] + np.arange(grid.dims[a]) * grid.spacing[a] for a in range(3)]
+    axes = [
+        grid.origin[a] + np.arange(grid.dims[a]) * grid.spacing[a] for a in range(3)
+    ]
     x, y, z = np.meshgrid(axes[0], axes[1], axes[2], indexing="ij")
     analytic = np.minimum.reduce([x, 10.0 - x, y, 10.0 - y, z, 4.0 - z])
     assert np.abs(grid.values - analytic).max() < 1e-6
@@ -130,23 +142,41 @@ def test_fluid_volume_is_the_room_and_nothing_else():
     inside = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     bounds = np.asarray(geo.bounds, dtype=float).reshape(3, 2)
     spacing = np.asarray(grids.domain.spacing, dtype=float)
-    coords = np.asarray(grids.domain.origin, dtype=float) + np.argwhere(inside) * spacing
+    coords = (
+        np.asarray(grids.domain.origin, dtype=float) + np.argwhere(inside) * spacing
+    )
 
     for axis in range(3):
-        assert coords[:, axis].min() >= bounds[axis, 0] - 1e-6, (axis, coords[:, axis].min())
-        assert coords[:, axis].max() <= bounds[axis, 1] + 1e-6, (axis, coords[:, axis].max())
+        assert coords[:, axis].min() >= bounds[axis, 0] - 1e-6, (
+            axis,
+            coords[:, axis].min(),
+        )
+        assert coords[:, axis].max() <= bounds[axis, 1] + 1e-6, (
+            axis,
+            coords[:, axis].max(),
+        )
 
     room_volume = float(np.prod(bounds[:, 1] - bounds[:, 0]))
     fluid_volume = float(inside.sum()) * float(spacing.prod())
     assert fluid_volume < room_volume, (fluid_volume, room_volume)
-    assert fluid_volume > 0.75 * room_volume, (fluid_volume, room_volume)   # the room is not vapour
+    assert fluid_volume > 0.75 * room_volume, (
+        fluid_volume,
+        room_volume,
+    )  # the room is not vapour
     # the fill never reaches the bounding box (the pad is 5 % on every side)
-    assert not (inside[0].any() or inside[-1].any() or inside[:, 0].any()
-                or inside[:, -1].any() or inside[:, :, 0].any() or inside[:, :, -1].any())
+    assert not (
+        inside[0].any()
+        or inside[-1].any()
+        or inside[:, 0].any()
+        or inside[:, -1].any()
+        or inside[:, :, 0].any()
+        or inside[:, :, -1].any()
+    )
     # a point 2 m above the ceiling is not in the fluid
     above = np.array([7.7, 4.5, 5.0])
-    index = np.round((above - np.array(grids.domain.origin))
-                     / np.array(grids.domain.spacing)).astype(int)
+    index = np.round(
+        (above - np.array(grids.domain.origin)) / np.array(grids.domain.spacing)
+    ).astype(int)
     index = np.clip(index, 0, np.array(grids.domain.dims) - 1)
     assert not inside[tuple(index)]
 
@@ -173,8 +203,14 @@ def test_the_fill_never_joins_the_air_outside_the_room():
         # the eroded rind is real, so the domain is a little smaller than the room and never larger
         volume = float(room.sum()) * float(spacing.prod())
         assert 0.75 * room_volume < volume < room_volume, (dims, volume, room_volume)
-        assert not (room[0].any() or room[-1].any() or room[:, 0].any()
-                    or room[:, -1].any() or room[:, :, 0].any() or room[:, :, -1].any()), dims
+        assert not (
+            room[0].any()
+            or room[-1].any()
+            or room[:, 0].any()
+            or room[:, -1].any()
+            or room[:, :, 0].any()
+            or room[:, :, -1].any()
+        ), dims
         outside = [[7.7, 9.6, 1.5], [7.7, -0.6, 1.5]]
         for seed in outside:
             with pytest.raises(RuntimeError):
@@ -194,14 +230,19 @@ def test_fluid_volume_reaches_every_inlet():
     inside = fluid_voxels(grid, seeds=seeds)
     assert np.array_equal(inside, fluid_voxels(grid, seeds=seeds[:1]))
     for seed in seeds[1:]:
-        index = np.round((seed - np.array(grid.origin)) / np.array(grid.spacing)).astype(int)
+        index = np.round(
+            (seed - np.array(grid.origin)) / np.array(grid.spacing)
+        ).astype(int)
         index = np.clip(index, 0, np.array(grid.dims) - 1)
         assert inside[tuple(index)]
 
 
 def test_distance_grid_round_trips(tmp_path):
-    grid = DistanceGrid(np.arange(24, dtype=np.float32).reshape(2, 3, 4), (0.0, 0.0, 0.0),
-                        (0.1, 0.2, 0.3))
+    grid = DistanceGrid(
+        np.arange(24, dtype=np.float32).reshape(2, 3, 4),
+        (0.0, 0.0, 0.0),
+        (0.1, 0.2, 0.3),
+    )
     save_grids(Grids(domain=grid, mask=grid), tmp_path / "d.npz")
     back = load_grids(tmp_path / "d.npz")
     assert np.allclose(back.domain.values, grid.values)
@@ -217,7 +258,7 @@ def test_reference_scales_are_the_measured_numbers():
     assert abs(s.re_0 / 6.4085e6 - 1.0) < 2e-3
     assert s.window_edges == WINDOW_EDGES
     assert np.allclose(s.d_tau, (24.257, 97.028, 363.855), atol=5e-2)
-    assert abs(s.tau(0, 7.5) - 0.5) < 1e-9          # halfway through the first window
+    assert abs(s.tau(0, 7.5) - 0.5) < 1e-9  # halfway through the first window
     assert abs(s.tau(2, 300.0) - 1.0) < 1e-9
 
 
@@ -240,8 +281,14 @@ def test_setup_plot_is_written(tmp_path):
 
     geo = _geometry()
     scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=WINDOW_EDGES)
-    interior = np.stack([np.linspace(geo.bounds[0], geo.bounds[1], 500),
-                         np.full(500, 4.5), np.full(500, 1.5)], axis=1)
+    interior = np.stack(
+        [
+            np.linspace(geo.bounds[0], geo.bounds[1], 500),
+            np.full(500, 4.5),
+            np.full(500, 1.5),
+        ],
+        axis=1,
+    )
     grid = build_distance_grid(geo.mask_surface, dims=(96, 64, 32))
     out = tmp_path / "setup.png"
     plot_training_setup(geo, scales, interior, grid, out, step=0)
@@ -260,7 +307,9 @@ def test_startup_artifacts_exist_before_the_first_step(tmp_path):
     grids = build_grids(geo, dims=(96, 64, 32))
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     interior = plan_slice(geo, grids.mask, fluid, step=0.3)
-    paths = write_startup_artifacts(parse_args([]), geo, scales, grids, interior, tmp_path / "run")
+    paths = write_startup_artifacts(
+        parse_args([]), geo, scales, grids, interior, tmp_path / "run"
+    )
     assert all(Path(path).exists() for path in paths.values())
     config = json.loads(Path(paths["run_config"]).read_text())
     assert config["progress_every"] == 5_000
@@ -285,8 +334,17 @@ def test_progress_plot_carries_a_prediction_on_one_colour_scale(tmp_path):
     uvw = np.zeros_like(coords)
     uvw[:, 1] = -5.0 * np.clip(coords[:, 1] / geo.bounds[3], 0.0, 1.0)
     out = tmp_path / "progress.png"
-    plot_training_setup(geo, scales, coords, grids.mask, out, coords=coords, uvw=uvw,
-                        step=5000, note="loss 1.0e-03")
+    plot_training_setup(
+        geo,
+        scales,
+        coords,
+        grids.mask,
+        out,
+        coords=coords,
+        uvw=uvw,
+        step=5000,
+        note="loss 1.0e-03",
+    )
     assert out.exists() and out.stat().st_size > 100_000
 
 
@@ -306,7 +364,10 @@ def test_plan_slice_lies_inside_the_room():
     # not about walls -- it failed the moment the domain reached closer to the envelope, as it should.
     from training.rans_train import FluidMask
     import torch
+
     mask = FluidMask(grids.mask, delta_wall=0.12)
     values = mask(torch.as_tensor(coords, dtype=torch.float64)).detach().numpy()
     assert float(values.min()) > 0.0
-    assert float((values > 0.5).mean()) > 0.5, "most of the slice is well away from the walls"
+    assert float((values > 0.5).mean()) > 0.5, (
+        "most of the slice is well away from the walls"
+    )

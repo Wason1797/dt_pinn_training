@@ -5,7 +5,6 @@ from functools import lru_cache
 from typing import Dict
 
 import numpy as np
-import pytest
 import torch
 
 from training.rans_train import (
@@ -15,7 +14,6 @@ from training.rans_train import (
     LossBalancer,
     ModifiedFourierNet,
     SampleConfig,
-    Scales,
     Stage,
     TermValues,
     batch_geometry,
@@ -44,7 +42,7 @@ def _need(value: float) -> torch.Tensor:
 def test_equal_terms_get_equal_weights():
     balancer = LossBalancer(["a", "b", "c"])
     equal = {"a": _need(1e-2), "b": _need(1e-2), "c": _need(1e-2)}
-    balancer.update(equal)                      # first call only records L_init
+    balancer.update(equal)  # first call only records L_init
     weights = balancer.update(equal)
     assert all(abs(weights[key] - 1.0) < 1e-9 for key in "abc"), weights
 
@@ -64,8 +62,9 @@ def test_a_stagnating_term_is_up_weighted():
     decay = 1.0
     for _ in range(50):
         decay *= 0.2
-        weights = balancer.update({"stuck": _need(1e-2), "a": _need(1e-2 * decay),
-                                   "b": _need(1e-2 * decay)})
+        weights = balancer.update(
+            {"stuck": _need(1e-2), "a": _need(1e-2 * decay), "b": _need(1e-2 * decay)}
+        )
     assert weights["stuck"] > 1.4, weights
     assert weights["stuck"] > 1.5 * weights["a"], weights
     assert abs(sum(weights.values()) - 3.0) < 1e-9
@@ -83,19 +82,39 @@ def test_weights_are_scale_invariant():
     one.update({"a": _need(1e-2), "b": _need(3e-2), "c": _need(5e-3)})
     ten.update({"a": _need(1e-1), "b": _need(3e-1), "c": _need(5e-2)})
     for index in range(5):
-        left = one.update({"a": _need(1e-2 * 0.9 ** index), "b": _need(3e-2 * 0.8 ** index),
-                           "c": _need(5e-3 * 0.7 ** index)})
-        right = ten.update({"a": _need(1e-1 * 0.9 ** index), "b": _need(3e-1 * 0.8 ** index),
-                            "c": _need(5e-2 * 0.7 ** index)})
-        assert np.allclose([left[key] for key in "abc"], [right[key] for key in "abc"], atol=1e-9)
+        left = one.update(
+            {
+                "a": _need(1e-2 * 0.9**index),
+                "b": _need(3e-2 * 0.8**index),
+                "c": _need(5e-3 * 0.7**index),
+            }
+        )
+        right = ten.update(
+            {
+                "a": _need(1e-1 * 0.9**index),
+                "b": _need(3e-1 * 0.8**index),
+                "c": _need(5e-2 * 0.7**index),
+            }
+        )
+        assert np.allclose(
+            [left[key] for key in "abc"], [right[key] for key in "abc"], atol=1e-9
+        )
 
 
 def test_weights_sum_to_the_number_of_terms():
     balancer = LossBalancer(["a", "b", "c", "d"])
-    balancer.update({"a": _need(1.0), "b": _need(1.0), "c": _need(1.0), "d": _need(1.0)})
+    balancer.update(
+        {"a": _need(1.0), "b": _need(1.0), "c": _need(1.0), "d": _need(1.0)}
+    )
     for scale in (1.0, 0.5, 2.0, 0.01):
-        weights = balancer.update({"a": _need(scale), "b": _need(scale * 2),
-                                   "c": _need(scale / 3), "d": _need(scale * 5)})
+        weights = balancer.update(
+            {
+                "a": _need(scale),
+                "b": _need(scale * 2),
+                "c": _need(scale / 3),
+                "d": _need(scale * 5),
+            }
+        )
         assert abs(sum(weights.values()) - 4.0) < 1e-9, weights
         assert min(weights.values()) > 0.0
 
@@ -116,27 +135,64 @@ def test_scalar_losses_are_the_norms_they_claim_to_be():
     windows = torch.tensor([[1.0, -1.0, 0.0], [0.0, 2.0, 0.0]], dtype=DTYPE)
     doors = torch.zeros(2, 3, dtype=DTYPE)
     flux = torch.tensor([[0.3], [0.3]], dtype=DTYPE)
-    stage = Stage(label="w1", window=1, iterations=10, lr=1e-3, transient=True,
-                  parameterised=True, points=SampleConfig(1, 1, 1, 1))
-    losses = scalar_losses({"momentum": momentum, "continuity": continuity,
-                                  "windows": windows, "doors": doors, "flux": flux,
-                                  "ic": torch.zeros(2, 3, dtype=DTYPE)}, stage)
-    assert list(losses) == ["momentum_x", "momentum_y", "momentum_z", "continuity",
-                            "windows", "doors", "flux", "ic"]
-    assert abs(float(losses["momentum_x"]) - 1.0) < 1e-12       # mean square of 1, 1
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=10,
+        lr=1e-3,
+        transient=True,
+        parameterised=True,
+        points=SampleConfig(1, 1, 1, 1),
+    )
+    losses = scalar_losses(
+        {
+            "momentum": momentum,
+            "continuity": continuity,
+            "windows": windows,
+            "doors": doors,
+            "flux": flux,
+            "ic": torch.zeros(2, 3, dtype=DTYPE),
+        },
+        stage,
+    )
+    assert list(losses) == [
+        "momentum_x",
+        "momentum_y",
+        "momentum_z",
+        "continuity",
+        "windows",
+        "doors",
+        "flux",
+        "ic",
+    ]
+    assert abs(float(losses["momentum_x"]) - 1.0) < 1e-12  # mean square of 1, 1
     assert abs(float(losses["momentum_y"]) - 4.0) < 1e-12
     assert abs(float(losses["continuity"]) - 0.25) < 1e-12
-    assert abs(float(losses["windows"]) - 2.0) < 1e-12          # mean of |1|+|1|+0 and 0+2+0
+    assert abs(float(losses["windows"]) - 2.0) < 1e-12  # mean of |1|+|1|+0 and 0+2+0
     assert abs(float(losses["flux"]) - 0.09) < 1e-12
 
 
 def test_the_steady_stage_has_no_ic_term():
-    stage = Stage(label="steady", window=0, iterations=10, lr=1e-3, transient=False,
-                  parameterised=True, points=SampleConfig(1, 1, 1, 1))
+    stage = Stage(
+        label="steady",
+        window=0,
+        iterations=10,
+        lr=1e-3,
+        transient=False,
+        parameterised=True,
+        points=SampleConfig(1, 1, 1, 1),
+    )
     zeros = torch.zeros(2, 3, dtype=DTYPE)
-    losses = scalar_losses({"momentum": zeros, "continuity": torch.zeros(2, 1, dtype=DTYPE),
-                                  "windows": zeros, "doors": zeros,
-                                  "flux": torch.zeros(2, 1, dtype=DTYPE)}, stage)
+    losses = scalar_losses(
+        {
+            "momentum": zeros,
+            "continuity": torch.zeros(2, 1, dtype=DTYPE),
+            "windows": zeros,
+            "doors": zeros,
+            "flux": torch.zeros(2, 1, dtype=DTYPE),
+        },
+        stage,
+    )
     assert "ic" not in losses
     assert len(losses) == 7
 
@@ -149,7 +205,9 @@ def _scene():
     geo = load_geometry(GEOMETRY_DIR)
     grids = build_grids(geo, dims=(96, 64, 32))
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
-    scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=(0.0, 15.0, 75.0, 300.0))
+    scales = reference_scales(
+        geo, u_max=5.0, nu=1.51e-5, window_edges=(0.0, 15.0, 75.0, 300.0)
+    )
     return geo, grids, fluid, scales
 
 
@@ -163,20 +221,24 @@ def _batch(batch_mu: int = 2, interior: int = 120) -> Batch:
     sampled = sample_interior(interior, grids.mask, fluid, geo, rng)
     # every parameter vector gets its own copy of the interior points, so rows and mu agree
     interior_points = np.tile(sampled.points, (batch_mu, 1))
-    interior_tau = np.full((batch_mu * interior, 1), 0.2)
-    interior_mu = np.repeat(mu, interior, axis=0)
 
     window_rows, door_rows = [], []
     for patch in geo.inlets:
-        window_rows.append(sample_patch(patch, batch_mu * per_window, rng)
-                           .reshape(batch_mu, per_window, 3))
+        window_rows.append(
+            sample_patch(patch, batch_mu * per_window, rng).reshape(
+                batch_mu, per_window, 3
+            )
+        )
     for patch in geo.doors:
-        door_rows.append(sample_patch(patch, batch_mu * per_door, rng)
-                         .reshape(batch_mu, per_door, 3))
-    window_points = np.stack(window_rows, axis=1)          # (B, 6, M, 3)
-    door_points = np.stack(door_rows, axis=1)              # (B, 2, Q, 3)
+        door_rows.append(
+            sample_patch(patch, batch_mu * per_door, rng).reshape(batch_mu, per_door, 3)
+        )
+    window_points = np.stack(window_rows, axis=1)  # (B, 6, M, 3)
+    door_points = np.stack(door_rows, axis=1)  # (B, 2, Q, 3)
 
-    def features(points_m: np.ndarray, tau_value: float, points_per_mu: int) -> torch.Tensor:
+    def features(
+        points_m: np.ndarray, tau_value: float, points_per_mu: int
+    ) -> torch.Tensor:
         """``points_per_mu`` is how many rows of ``points_m`` share one parameter vector."""
         shape = points_m.shape[:-1]
         flat = points_m.reshape(-1, 3)
@@ -184,8 +246,12 @@ def _batch(batch_mu: int = 2, interior: int = 120) -> Batch:
         mu_rows = np.repeat(mu, points_per_mu, axis=0)
         return to_features(flat, tau, mu_rows, scales).reshape(*shape, 10)
 
-    initial = to_features(sampled.points, np.zeros((len(sampled.points), 1)),
-                          np.repeat(mu[:1], len(sampled.points), axis=0), scales)
+    initial = to_features(
+        sampled.points,
+        np.zeros((len(sampled.points), 1)),
+        np.repeat(mu[:1], len(sampled.points), axis=0),
+        scales,
+    )
     return Batch(
         interior=features(interior_points, 0.2, interior),
         windows=features(window_points, 0.2, 6 * per_window),
@@ -206,12 +272,28 @@ def test_a_few_steps_reduce_the_boundary_loss():
     model = ModifiedFourierNet(n_f=16, width=32, layers=3).to(DTYPE)
     mask = None
     from training.rans_train import FluidMask
+
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
-    stage = Stage(label="w1", window=1, iterations=40, lr=5e-3, transient=True,
-                  parameterised=True, points=SampleConfig(120, 8, 6, 0))
-    weights: TermValues = {"momentum_x": 0.0, "momentum_y": 0.0, "momentum_z": 0.0,
-                           "continuity": 0.0, "windows": 1.0, "doors": 0.0, "flux": 0.0,
-                           "sealed": 0.0, "ic": 0.0}
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=40,
+        lr=5e-3,
+        transient=True,
+        parameterised=True,
+        points=SampleConfig(120, 8, 6, 0),
+    )
+    weights: TermValues = {
+        "momentum_x": 0.0,
+        "momentum_y": 0.0,
+        "momentum_z": 0.0,
+        "continuity": 0.0,
+        "windows": 1.0,
+        "doors": 0.0,
+        "flux": 0.0,
+        "sealed": 0.0,
+        "ic": 0.0,
+    }
     optimiser = torch.optim.Adam(model.parameters(), lr=stage.lr)
     balancer = LossBalancer(list(weights), enabled=False)
 
@@ -230,19 +312,35 @@ def test_the_step_uses_this_windows_dt_tau():
     """Window 1 divides the transient term by 24.26 and window 3 by 363.87 -- never one value."""
     geo, grids, fluid, scales = _scene()
     from training.rans_train import FluidMask
+
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     batch = _batch(batch_mu=1, interior=40)
     model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     # weight the momentum term: the transient coefficient is inside it, and nowhere else
-    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 0.0, "momentum_z": 0.0,
-                           "continuity": 0.0, "windows": 0.0, "doors": 0.0, "flux": 0.0,
-                           "sealed": 0.0, "ic": 0.0}
+    weights: TermValues = {
+        "momentum_x": 1.0,
+        "momentum_y": 0.0,
+        "momentum_z": 0.0,
+        "continuity": 0.0,
+        "windows": 0.0,
+        "doors": 0.0,
+        "flux": 0.0,
+        "sealed": 0.0,
+        "ic": 0.0,
+    }
     balancer = LossBalancer(list(weights), enabled=False)
 
     rows = {}
     for window in (1, 3):
-        stage = Stage(label=f"w{window}", window=window, iterations=1, lr=1e-3, transient=True,
-                      parameterised=True, points=SampleConfig(40, 8, 6, 4))
+        stage = Stage(
+            label=f"w{window}",
+            window=window,
+            iterations=1,
+            lr=1e-3,
+            transient=True,
+            parameterised=True,
+            points=SampleConfig(40, 8, 6, 4),
+        )
         _, row = training_step(model, mask, batch, scales, stage, balancer, weights)
         rows[window] = row
     assert abs(rows[1]["dt_tau"] - 24.257) < 5e-2
@@ -258,11 +356,26 @@ def test_chunked_accumulation_reproduces_the_full_batch_gradient():
     from training.rans_train import FluidMask, accumulate_step, training_step
 
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
-    stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
-                  parameterised=False, points=SampleConfig(60, 8, 6, 4))
-    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 1.0, "momentum_z": 1.0,
-                           "continuity": 1.0, "windows": 1.0, "doors": 1.0, "flux": 1.0,
-                           "sealed": 1.0, "ic": 1.0}
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=1,
+        lr=1e-3,
+        transient=True,
+        parameterised=False,
+        points=SampleConfig(60, 8, 6, 4),
+    )
+    weights: TermValues = {
+        "momentum_x": 1.0,
+        "momentum_y": 1.0,
+        "momentum_z": 1.0,
+        "continuity": 1.0,
+        "windows": 1.0,
+        "doors": 1.0,
+        "flux": 1.0,
+        "sealed": 1.0,
+        "ic": 1.0,
+    }
     batch = _batch(batch_mu=1, interior=60)
 
     def gradients(chunks: int, seed: int) -> Dict[str, torch.Tensor]:
@@ -271,20 +384,28 @@ def test_chunked_accumulation_reproduces_the_full_batch_gradient():
         model.zero_grad(set_to_none=True)
         balancer = LossBalancer(list(weights), enabled=False)
         if chunks == 1:
-            loss, _ = training_step(model, mask, batch, scales, stage, balancer, weights)
+            loss, _ = training_step(
+                model, mask, batch, scales, stage, balancer, weights
+            )
             loss.backward()
         else:
-            accumulate_step(model, mask, batch, scales, stage, balancer, weights, chunks)
-        return {name: parameter.grad.clone() for name, parameter in model.named_parameters()
-                if parameter.grad is not None}
+            accumulate_step(
+                model, mask, batch, scales, stage, balancer, weights, chunks
+            )
+        return {
+            name: parameter.grad.clone()
+            for name, parameter in model.named_parameters()
+            if parameter.grad is not None
+        }
 
     whole = gradients(1, seed=0)
     for chunks in (2, 3, 6):
         split = gradients(chunks, seed=0)
         assert set(whole) == set(split)
         for name in whole:
-            assert torch.allclose(whole[name], split[name], rtol=1e-10, atol=1e-12), \
+            assert torch.allclose(whole[name], split[name], rtol=1e-10, atol=1e-12), (
                 f"{chunks} chunks changed the gradient of {name}"
+            )
 
 
 def test_a_chunked_step_reports_the_full_batch_terms():
@@ -293,24 +414,57 @@ def test_a_chunked_step_reports_the_full_batch_terms():
     from training.rans_train import FluidMask, accumulate_step, training_step
 
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
-    stage = Stage(label="w1", window=1, iterations=1, lr=1e-3, transient=True,
-                  parameterised=False, points=SampleConfig(60, 8, 6, 4))
-    weights: TermValues = {"momentum_x": 1.0, "momentum_y": 1.0, "momentum_z": 1.0,
-                           "continuity": 1.0, "windows": 1.0, "doors": 1.0, "flux": 1.0,
-                           "sealed": 1.0, "ic": 1.0}
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=1,
+        lr=1e-3,
+        transient=True,
+        parameterised=False,
+        points=SampleConfig(60, 8, 6, 4),
+    )
+    weights: TermValues = {
+        "momentum_x": 1.0,
+        "momentum_y": 1.0,
+        "momentum_z": 1.0,
+        "continuity": 1.0,
+        "windows": 1.0,
+        "doors": 1.0,
+        "flux": 1.0,
+        "sealed": 1.0,
+        "ic": 1.0,
+    }
     batch = _batch(batch_mu=1, interior=60)
 
     torch.manual_seed(0)
     model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
-    whole_loss, whole_row = training_step(model, mask, batch, scales, stage,
-                                          LossBalancer(list(weights), enabled=False), weights)
+    whole_loss, whole_row = training_step(
+        model,
+        mask,
+        batch,
+        scales,
+        stage,
+        LossBalancer(list(weights), enabled=False),
+        weights,
+    )
 
     torch.manual_seed(0)
     model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     model.zero_grad(set_to_none=True)
-    total, row, _ = accumulate_step(model, mask, batch, scales, stage,
-                                    LossBalancer(list(weights), enabled=False), weights, 3)
-    assert abs(total - float(whole_loss.detach())) < 1e-9, (total, float(whole_loss.detach()))
+    total, row, _ = accumulate_step(
+        model,
+        mask,
+        batch,
+        scales,
+        stage,
+        LossBalancer(list(weights), enabled=False),
+        weights,
+        3,
+    )
+    assert abs(total - float(whole_loss.detach())) < 1e-9, (
+        total,
+        float(whole_loss.detach()),
+    )
     # compare every term both rows carry, taken from LOSS_KEYS rather than a hardcoded list: "sealed"
     # is absent from this batch (no closed-panel points) and a fixed tuple would KeyError on it
     common = [key for key in LOSS_KEYS if key in whole_row and key in row]
@@ -329,17 +483,28 @@ def test_conservation_floors_bind_from_the_first_step():
 
     from training.rans_train import LossBalancer
 
-    balancer = LossBalancer(["continuity", "flux", "windows"],
-                            generator=torch.Generator().manual_seed(0),
-                            floors={"continuity": 5.0, "flux": 3.0})
-    first = balancer.update({"continuity": torch.tensor(1.0), "flux": torch.tensor(1.0),
-                             "windows": torch.tensor(1.0)})
+    balancer = LossBalancer(
+        ["continuity", "flux", "windows"],
+        generator=torch.Generator().manual_seed(0),
+        floors={"continuity": 5.0, "flux": 3.0},
+    )
+    first = balancer.update(
+        {
+            "continuity": torch.tensor(1.0),
+            "flux": torch.tensor(1.0),
+            "windows": torch.tensor(1.0),
+        }
+    )
     assert first["continuity"] >= 5.0, first
     assert first["flux"] >= 3.0, first
     for step in range(60):
-        weights = balancer.update({"continuity": torch.tensor(1e-6),
-                                   "flux": torch.tensor(1e-6),
-                                   "windows": torch.tensor(1.0 - 1e-7 * step)})
+        weights = balancer.update(
+            {
+                "continuity": torch.tensor(1e-6),
+                "flux": torch.tensor(1e-6),
+                "windows": torch.tensor(1.0 - 1e-7 * step),
+            }
+        )
         assert weights["continuity"] >= 5.0, (step, weights)
 
 
@@ -351,8 +516,9 @@ def test_a_balancer_without_floors_still_sums_to_k():
 
     balancer = LossBalancer(["a", "b", "c"], generator=torch.Generator().manual_seed(0))
     for _ in range(5):
-        weights = balancer.update({"a": torch.tensor(2.0), "b": torch.tensor(1.0),
-                                   "c": torch.tensor(0.5)})
+        weights = balancer.update(
+            {"a": torch.tensor(2.0), "b": torch.tensor(1.0), "c": torch.tensor(0.5)}
+        )
     assert abs(sum(weights.values()) - 3.0) < 1e-9
 
 
@@ -372,7 +538,9 @@ def test_the_coarse_stages_stay_coarse_and_the_chunk_sets_memory():
 
     config = RunConfig()
     coarse, fine, steady = stage_points(config)
-    assert coarse.n_interior == 1_200, "73 % of the steps run coarse to keep the wall clock down"
+    assert coarse.n_interior == 1_200, (
+        "73 % of the steps run coarse to keep the wall clock down"
+    )
     assert fine.n_interior == 6_400
     assert steady.n_interior == 6_400
     assert fine.n_interior // config.interior_chunks == 1_600

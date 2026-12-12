@@ -3,13 +3,10 @@
 from functools import lru_cache
 
 import numpy as np
-import pytest
 
 from training.rans_train import (
     GEOMETRY_DIR,
     FluidMask,
-    Patch,
-    SampleConfig,
     assert_patch_is_open,
     build_grids,
     fluid_seeds,
@@ -33,7 +30,9 @@ def _scene():
 
 
 def _inside(grid, fluid, points) -> np.ndarray:
-    index = np.round((points - np.array(grid.origin)) / np.array(grid.spacing)).astype(int)
+    index = np.round((points - np.array(grid.origin)) / np.array(grid.spacing)).astype(
+        int
+    )
     index = np.clip(index, 0, np.array(grid.dims) - 1)
     return fluid[tuple(index.T)]
 
@@ -81,7 +80,7 @@ def test_frame_weight_vanishes_on_the_perimeter():
     centre = patch.centre.copy()
     edge = centre.copy()
     other = [axis for axis in range(3) if axis != patch.axis][0]
-    edge[other] = low[other]                       # exactly on the aperture perimeter
+    edge[other] = low[other]  # exactly on the aperture perimeter
     weights = frame_weight(np.stack([centre, edge]), patch, delta_frame=0.05)
     assert weights.shape == (2, 1)
     assert float(weights[1, 0]) < 1e-9
@@ -100,16 +99,18 @@ def test_every_patch_is_open_in_the_mask():
     geo, grids, _ = _scene()
     coarse = FluidMask(grids.mask, delta_wall=0.12)
     for patch in list(geo.inlets) + list(geo.doors):
-        numbers = assert_patch_is_open(patch, coarse, delta_wall=0.12,
-                                       spacing=max(grids.mask.spacing))
+        numbers = assert_patch_is_open(
+            patch, coarse, delta_wall=0.12, spacing=max(grids.mask.spacing)
+        )
         assert 0.80 < numbers["centre"] <= 1.0
         assert 0.60 < numbers["core"] <= 1.0
 
     production = build_grids(geo, dims=(192, 128, 64)).mask
     fine = FluidMask(production, delta_wall=0.12)
     for patch in list(geo.inlets) + list(geo.doors):
-        numbers = assert_patch_is_open(patch, fine, delta_wall=0.12,
-                                       spacing=max(production.spacing))
+        numbers = assert_patch_is_open(
+            patch, fine, delta_wall=0.12, spacing=max(production.spacing)
+        )
         assert numbers["centre"] > 0.95
         assert numbers["core"] > 0.85
 
@@ -120,9 +121,9 @@ def test_sample_parameters_follows_the_mix_and_stays_in_the_box():
     assert mu.shape == (2_000, 6)
     assert mu.min() >= 0.0 and mu.max() <= 1.0
     closed = np.all(mu == 0.0, axis=1)
-    assert 0.05 < float(closed.mean()) < 0.15          # 10 % the all-closed anchor
+    assert 0.05 < float(closed.mean()) < 0.15  # 10 % the all-closed anchor
     sparse = (np.count_nonzero(mu, axis=1) <= 3) & ~closed
-    assert float(sparse.mean()) > 0.15                 # the 20 % sparse stratum is in there
+    assert float(sparse.mean()) > 0.15  # the 20 % sparse stratum is in there
 
 
 def test_structured_batch_groups_by_parameter_vector():
@@ -131,7 +132,7 @@ def test_structured_batch_groups_by_parameter_vector():
     assert batch.shape == (2 * 8 * 5, 6)
     assert np.allclose(batch[:40], mu[0])
     assert np.allclose(batch[40:], mu[1])
-    assert np.allclose(batch[9], mu[0])                # patch 1, point 4 -- a non-trivial offset
+    assert np.allclose(batch[9], mu[0])  # patch 1, point 4 -- a non-trivial offset
 
 
 def test_rar_keeps_the_point_count_and_injects_hits():
@@ -141,30 +142,39 @@ def test_rar_keeps_the_point_count_and_injects_hits():
     # a synthetic residual: everything with x > 0.9 is "hard"
     score = lambda points: (points[:, 0] > 0.9).astype(np.float64)  # noqa: E731
     refined = refine_by_residual(score, pool, keep, fraction=0.2, rng=rng)
-    assert refined.shape == keep.shape                 # spatial points only, (N, 3)
+    assert refined.shape == keep.shape  # spatial points only, (N, 3)
     chosen = refined[(refined[:, 0] > 0.9)]
-    assert len(chosen) >= 30                           # 20 % of 200 hits, at least
+    assert len(chosen) >= 30  # 20 % of 200 hits, at least
     assert not np.array_equal(refined, keep)
 
 
 def test_the_slab_plane_is_one_grid_plane_inside_the_room():
     import numpy as np
 
-    from training.rans_train import (RunConfig, build_grids, fluid_seeds, fluid_voxels,
-                                     load_geometry, sample_slab_planes)
+    from training.rans_train import (
+        RunConfig,
+        build_grids,
+        fluid_seeds,
+        fluid_voxels,
+        load_geometry,
+        sample_slab_planes,
+    )
 
     geometry = load_geometry(RunConfig().geometry_dir)
     grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
-    points, areas = sample_slab_planes(fluid, grids.domain, (7.5, 5.5, 3.5, 1.5), 64,
-                                       np.random.default_rng(0))
+    points, areas = sample_slab_planes(
+        fluid, grids.domain, (7.5, 5.5, 3.5, 1.5), 64, np.random.default_rng(0)
+    )
     bounds = np.asarray(geometry.bounds, float).reshape(3, 2)
     assert points.shape == (4, 64, 3)
     assert len(np.unique(np.round(points[0, :, 1], 6))) == 1, "one plane shares one y"
     for axis in range(3):
         assert points[..., axis].min() >= bounds[axis, 0] - 1e-6
         assert points[..., axis].max() <= bounds[axis, 1] + 1e-6
-    assert float(areas.max()) < 48.52, "no x-z section of the room exceeds its bounding box"
+    assert float(areas.max()) < 48.52, (
+        "no x-z section of the room exceeds its bounding box"
+    )
     assert float(areas.min()) > 0.75 * 48.52, "the domain's section is most of the room"
 
 
@@ -182,10 +192,14 @@ def test_the_aperture_taper_factor_is_the_number_the_plan_measured():
 
     geometry = load_geometry(RunConfig().geometry_dir)
     rng = np.random.default_rng(1)
-    values = [float(frame_weight(sample_patch(p, 2000, rng), p, 0.05).mean())
-              for p in geometry.inlets]
+    values = [
+        float(frame_weight(sample_patch(p, 2000, rng), p, 0.05).mean())
+        for p in geometry.inlets
+    ]
     assert abs(float(np.mean(values)) - 0.863) < 0.01, np.mean(values)
-    assert min(values) > 0.5, "a 0.57 m wide aperture with a 0.12 m taper loses a fifth of its drive"
+    assert min(values) > 0.5, (
+        "a 0.57 m wide aperture with a 0.12 m taper loses a fifth of its drive"
+    )
 
 
 def test_half_the_sparse_stratum_opens_exactly_one_window():
@@ -201,4 +215,6 @@ def test_half_the_sparse_stratum_opens_exactly_one_window():
     single = int((active_counts == 1).sum())
     assert single >= 3, (active_counts, single)
     assert single < len(drawn), "the multi-window case must still be represented"
-    assert int((active_counts == 0).sum()) >= 1, "the all-closed anchor survives the shuffle"
+    assert int((active_counts == 0).sum()) >= 1, (
+        "the all-closed anchor survives the shuffle"
+    )
