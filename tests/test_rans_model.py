@@ -13,9 +13,11 @@ def test_defaults_are_the_planned_run():
     # 4 800, not the planned 19 200: measured at the real grid, fifteen backward passes over 2 400
     # interior points peak at 14 GB and 4 800 at 21 GB, so the default batch is the largest that fits
     # a 20-25 GB machine, and interior_chunks splits the graph so even that stays bounded
-    assert cfg.points_interior == 4_800
+    assert cfg.points_interior == 6_400
     assert cfg.interior_chunks == 4
-    assert cfg.points_interior // cfg.interior_chunks == 1_200
+    assert cfg.points_interior // cfg.interior_chunks == 1_600
+    assert cfg.coarse_factor == 0.1875, "the coarse stages must stay at 1 200 points"
+    assert round(cfg.points_interior * cfg.coarse_factor) == 1_200
     assert cfg.audit_every == 10_000, "the audit runs on a cadence, not at every stage end"
 
 

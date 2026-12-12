@@ -61,13 +61,13 @@ class RunConfig:
     fourier_parameter: float = 0.5
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8               # parameter vectors per step
-    points_interior: int = 4800     # cut from 19 200: see interior_chunks
+    points_interior: int = 6_400    # +33 % where A1/A4 fail; the chunk size is what costs memory
     points_per_window: int = 6400   # split over 6 active windows
     points_per_door: int = 3200     # split over 2 doors
     points_ic: int = 3200
     points_per_slab: int = 256       # per step, split over the four planes and the mu vectors
-    coarse_factor: float = 0.25     # stage 1 runs at this fraction (the spec's 8k budget)
-    interior_chunks: int = 4        # interior points per graph = points_interior / this
+    coarse_factor: float = 0.1875   # 6 400 x 0.1875 = 1 200: the coarse stages are UNCHANGED
+    interior_chunks: int = 4        # interior points per graph = points_interior / this = 1 600
     # optimisation
     lr: float = 5e-4
     lr_decay: float = 0.999947

@@ -364,3 +364,15 @@ def test_the_budget_goes_to_the_filling_phases():
     assert [stage.iterations for stage in stages] == [10_000, 6_000, 6_000, 8_000]
     assert sum(stage.iterations for stage in stages) == 30_000
     assert sum(s.iterations for s in stages if s.transient) / 30_000 > 0.70
+
+
+def test_the_coarse_stages_stay_coarse_and_the_chunk_sets_memory():
+    """Peak memory follows points_interior/interior_chunks, so the chunk is the thing to watch."""
+    from training.rans_train import RunConfig, stage_points
+
+    config = RunConfig()
+    coarse, fine, steady = stage_points(config)
+    assert coarse.n_interior == 1_200, "73 % of the steps run coarse to keep the wall clock down"
+    assert fine.n_interior == 6_400
+    assert steady.n_interior == 6_400
+    assert fine.n_interior // config.interior_chunks == 1_600
