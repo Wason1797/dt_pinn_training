@@ -125,7 +125,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--static-weights", action="store_true", help="disable loss balancing")
-    parser.add_argument("--smoke", action="store_true", help="20 iterations, tiny grid and batch")
+    parser.add_argument("--smoke", action="store_true",
+                        help="10 iterations per stage, tiny grid and batch (the cheap contract check)")
     parser.add_argument("--dry-run", action="store_true", help="geometry, plots, mask, then exit")
     parser.add_argument("--no-terminal-images", action="store_true",
                         help="keep the figures on disk instead of drawing them in the terminal")
@@ -149,7 +150,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
             # eroded fill comes back empty at that size (fluid_voxels raises rather than silently
             # returning nothing). 96x64x32 is the coarsest grid measured to hold the room.
-            cfg, max_iters=cfg.max_iters or 20, grid_dims=(96, 64, 32),
+            cfg, max_iters=cfg.max_iters or 10, grid_dims=(96, 64, 32),
             inference_dims=(48, 32, 16), points_interior=600, points_per_window=120,
             points_per_door=60, points_ic=60, batch_mu=2,
             inference_every=20, progress_every=20, plot_every=5, log_every=5, snapshot_every=20,
@@ -1768,6 +1769,8 @@ class AuditNumbers(TypedDict):
     """
 
     A1_flux_ratio: float
+    A1_door0_ratio: float
+    A1_door1_ratio: float
     A2_sealed_mask_mean: float
     A2_sealed_mean_speed_ms: float
     A2_sealed_max_speed_ms: float
@@ -2549,6 +2552,7 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
     # ---- A1 mass balance, and A7 the per-inlet momentum
     inflow = 0.0
     outflow = 0.0
+    door_flux: List[float] = []
     jet_ratios = []
     for patch in list(geometry.inlets) + list(geometry.doors):
         points = sample_patch(patch, samples, rng)
@@ -2558,6 +2562,7 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
         flux = mean_normal * patch.area
         if patch.kind == "outlet":
             outflow += flux
+            door_flux.append(flux)
         else:
             inflow += flux
             # A7 compares the measured mean normal speed with the mean the boundary condition
@@ -2570,6 +2575,12 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
             imposed = 0.5 * (scales.u_max / scales.u_ref) * c_k
             jet_ratios.append(mean_normal / max(imposed, 1e-12))
     numbers["A1_flux_ratio"] = float(outflow / inflow) if inflow else float("nan")
+    # Per door, in the same units. A total of 1.0 can hide one door pushing air out and the other
+    # pulling it back in, and A8's share reads 0.5 in exactly that case -- so the split is what tells
+    # a symmetric exhaust from a door that has reversed.
+    for door_index, door_value in enumerate(door_flux[:2]):
+        numbers["A1_door%d_ratio" % door_index] = (float(door_value / inflow) if inflow
+                                                   else float("nan"))
     numbers["A7_jet_ratio_mean"] = float(np.mean(jet_ratios)) if jet_ratios else float("nan")
     numbers["A7_jet_ratio_min"] = float(np.min(jet_ratios)) if jet_ratios else float("nan")
 
@@ -2646,6 +2657,8 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
     numbers["A8_door1_share"] = float(np.nanmean(shares_array[:, 1]))
     numbers["A8_door_share_spread"] = float(np.nanstd(shares_array[:, 0]))
     return AuditNumbers(A1_flux_ratio=numbers["A1_flux_ratio"],
+                        A1_door0_ratio=numbers["A1_door0_ratio"],
+                        A1_door1_ratio=numbers["A1_door1_ratio"],
                         A2_sealed_mask_mean=numbers["A2_sealed_mask_mean"],
                         A2_sealed_mean_speed_ms=numbers["A2_sealed_mean_speed_ms"],
                         A2_sealed_max_speed_ms=numbers["A2_sealed_max_speed_ms"],
@@ -2683,6 +2696,8 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
     """
     return {
         "A1_flux_ratio": round(numbers["A1_flux_ratio"], 4),
+        "A1_door0_ratio": round(numbers["A1_door0_ratio"], 4),
+        "A1_door1_ratio": round(numbers["A1_door1_ratio"], 4),
         "A2_sealed_mask_mean": round(numbers["A2_sealed_mask_mean"], 4),
         "A2_sealed_mean_speed_ms": round(numbers["A2_sealed_mean_speed_ms"], 6),
         "A2_sealed_max_speed_ms": round(numbers["A2_sealed_max_speed_ms"], 6),

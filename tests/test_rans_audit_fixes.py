@@ -221,3 +221,11 @@ def test_every_audit_is_archived_with_six_digit_iterations(tmp_path):
     assert (tmp_path / "audit_005000.json").exists()
     assert (tmp_path / "audit_010000.json").exists()
     assert json.loads(latest.read_text())["iteration"] == 10_000
+
+
+def test_the_audit_names_which_door_carries_the_flow():
+    """A8 divides door0/(door0+door1) and reads 0.5 even when one door is backflowing."""
+    from training.rans_train import AuditNumbers
+
+    assert "A1_door0_ratio" in AuditNumbers.__annotations__
+    assert "A1_door1_ratio" in AuditNumbers.__annotations__
