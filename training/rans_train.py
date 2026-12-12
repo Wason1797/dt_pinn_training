@@ -77,9 +77,7 @@ class RunConfig:
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
     points_ic: int = 3200
-    points_per_slab: int = (
-        256  # per step, split over the four planes and the mu vectors
-    )
+    points_per_slab: int = 256  # per plane, per mu vector -- see make_batch
     coarse_factor: float = (
         0.1875  # 6 400 x 0.1875 = 1 200: the coarse stages are UNCHANGED
     )
@@ -835,6 +833,16 @@ EDGE_DEPTH = (
 )  # m, how far off the plane -- measured, see the note in `edges`
 
 
+SLAB_POSITIONS_Y: Tuple[float, ...] = (7.5, 5.5, 3.5, 1.5, 0.45)
+"""The interior y-planes the slab-flux residual integrates over, in metres.
+
+Four of them span the room; the fifth sits 0.35 m upstream of the door threshold (the doors themselves
+are at y = -0.003 .. 0.095). Without it the last interior statement is at y = 1.5 m, and the final
+1.4 m would be enforced only by the global flux term, which is unnormalised and therefore about 200x
+smaller than slab_flux under the same weight floor.
+"""
+
+
 @dataclass(frozen=True)
 class SampleConfig:
     """How many of what, per step."""
@@ -848,7 +856,7 @@ class SampleConfig:
     # an interior statement (four y-planes must each carry the inflow), and interior points are not
     # otherwise sampled per plane.
     n_per_slab: int = 0
-    slab_positions_y: Tuple[float, ...] = (7.5, 5.5, 3.5, 1.5)
+    slab_positions_y: Tuple[float, ...] = SLAB_POSITIONS_Y
 
 
 @dataclass(frozen=True)
@@ -1039,17 +1047,20 @@ def sample_slab_planes(
     for position in positions_y:
         index = int(np.argmin(np.abs(ys - float(position))))
         ii, kk = np.nonzero(fluid[:, index, :])
-        if len(ii) < per_plane:
-            raise ValueError(
-                "plane y = %.3f m holds %d fluid nodes, fewer than the %d asked"
-                % (ys[index], len(ii), per_plane)
-            )
-        pick = rng.choice(len(ii), size=per_plane, replace=False)
+        if len(ii) == 0:
+            raise ValueError("plane y = %.3f m holds no fluid nodes" % ys[index])
+        # Sampled WITH replacement when the plane cannot supply the budget. The mean stays unbiased
+        # (the area comes from the plane's node count, not from the sample) and the tensor stays
+        # rectangular. Raising instead made the near-door plane a hard failure on a coarse grid: the
+        # throat holds 1 809 nodes against the 2 048 a stage-4 step asks for, because the section
+        # there is 40 m2 against 47 mid-room.
+        count = int(per_plane)
+        pick = rng.choice(len(ii), size=count, replace=len(ii) < count)
         points.append(
             np.column_stack(
                 [
                     origin[0] + ii[pick] * spacing[0],
-                    np.full(per_plane, ys[index]),
+                    np.full(count, ys[index]),
                     origin[2] + kk[pick] * spacing[2],
                 ]
             )
@@ -3081,7 +3092,10 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig, SampleConf
             n_per_window=max(4, round(cfg.points_per_window * factor)),
             n_per_door=max(4, round(cfg.points_per_door * factor)),
             n_ic=max(4, round(cfg.points_ic * factor)) if with_ic else 0,
-            n_per_slab=max(4, round(cfg.points_per_slab * factor)),
+            # NOT scaled by the stage factor: a slab mean is a Monte Carlo estimate of an area
+            # integral, and its squared loss carries a Var/M floor that flattens jet contrast. The
+            # slab is a forward-only pass, so full resolution is cheap in every stage.
+            n_per_slab=max(4, int(cfg.points_per_slab)),
         )
 
     return scaled(cfg.coarse_factor, True), scaled(1.0, True), scaled(1.0, False)
@@ -3262,7 +3276,11 @@ def make_batch(
     slabs = None
     slab_areas = None
     if config.n_per_slab > 0:
-        per_slab = max(4, round(config.n_per_slab / batch_mu))
+        # Per (plane, mu), NOT per step. Dividing by batch_mu gave 32 nodes per slice in stage 4 --
+        # against a jet that occupies 5-8 % of a 46.72 m2 section, so a slice missed the core about
+        # one draw in nine and the squared loss carried a variance floor that flattened the jets.
+        # 4 x 8 x 256 forward-only points cost tens of milliseconds.
+        per_slab = max(4, int(config.n_per_slab))
         plane_points, plane_areas_m2 = sample_slab_planes(
             fluid, grids.domain, config.slab_positions_y, batch_mu * per_slab, rng
         )
@@ -3630,6 +3648,47 @@ def load_checkpoint(
     return model, mask_module, config, payload
 
 
+def wall_band_indices(
+    grid: DistanceGrid,
+    fluid: np.ndarray,
+    geometry: Geometry,
+    low: float = 0.05,
+    high: float = 0.12,
+) -> np.ndarray:
+    """Nodes in the ``low < |d| < high`` band that are inside the room.
+
+    ``grids.mask`` covers the whole padded bounding box and stores an UNSIGNED ``|d|``, so about half
+    of the nodes in that band sit outside the building -- above the ceiling slab, below the floor,
+    outside the walls -- where the network is never trained. Fitting A5's log-log slope through them
+    measures the padding, not the wall layer.
+
+    ``fluid`` is the interior test: at 192x128x64 its threshold is 0.5*max(spacing) = 0.0446 m, below
+    the 0.05 m band floor, so every interior node in the band is in it. On a coarse grid the threshold
+    exceeds the band and the fallback is the room's bounding box -- which is all a grid that cannot
+    resolve delta_wall can support.
+    """
+    near_wall = (np.abs(grid.values) > low) & (np.abs(grid.values) < high)
+    inside = np.argwhere(near_wall & fluid)
+    if len(inside) >= 25:
+        return inside
+    coarse = np.argwhere(near_wall)
+    if len(coarse) == 0:
+        return coarse
+    points = np.asarray(grid.origin, dtype=float) + coarse * np.asarray(
+        grid.spacing, dtype=float
+    )
+    bounds = np.asarray(geometry.bounds, dtype=float)
+    keep = (
+        (points[:, 0] > bounds[0])
+        & (points[:, 0] < bounds[1])
+        & (points[:, 1] > bounds[2])
+        & (points[:, 1] < bounds[3])
+        & (points[:, 2] > bounds[4])
+        & (points[:, 2] < bounds[5])
+    )
+    return coarse[keep]
+
+
 def audit_field(
     model: nn.Module,
     mask_module: FluidMask,
@@ -3765,9 +3824,7 @@ def audit_field(
     # ---- A5 wall slope. The band is sampled from the DISTANCE GRID, not from the fluid voxels: the
     # eroded fill starts about one voxel inside the wall, so at coarse resolutions it contains no
     # points at all with d < 0.12 m and the fit had nothing to fit (the smoke run reported nan).
-    band_index = np.argwhere(
-        (np.abs(grid.values) > 0.05) & (np.abs(grid.values) < 0.12)
-    )
+    band_index = wall_band_indices(grid, fluid, geometry)
     if len(band_index) == 0:
         slope = float("nan")
     else:
@@ -4261,6 +4318,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         elif stage_index > 0:
             previous_model = copy.deepcopy(model).eval().requires_grad_(False)
 
+    # After the resume block, not before it: these two are what the post-loop save writes, so a
+    # resume interrupted before its first step must report the stage and step it resumed at.
+    active_stage = stage_index
+    completed_step = stage_step
+
     for index, stage in enumerate(stages):
         if index < stage_index:
             continue
@@ -4302,6 +4364,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         stage_started = time.time()
         start_step = stage_step if (cfg.resume and index == stage_index) else 0
+        completed_step = start_step
         if start_step:
             # the scheduler starts at last_epoch = -1, i.e. at stage.lr, so a resumed stage would
             # restart its cosine from the top instead of continuing where it stopped

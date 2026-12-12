@@ -163,11 +163,17 @@ def test_the_slab_plane_is_one_grid_plane_inside_the_room():
     geometry = load_geometry(RunConfig().geometry_dir)
     grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    from training.rans_train import SLAB_POSITIONS_Y
+
+    positions = SLAB_POSITIONS_Y
     points, areas = sample_slab_planes(
-        fluid, grids.domain, (7.5, 5.5, 3.5, 1.5), 64, np.random.default_rng(0)
+        fluid, grids.domain, positions, 64, np.random.default_rng(0)
     )
     bounds = np.asarray(geometry.bounds, float).reshape(3, 2)
-    assert points.shape == (4, 64, 3)
+    # five planes: the fifth sits 0.35 m upstream of the doors, where the last 1.4 m of the room
+    # would otherwise be enforced only by the unnormalised global flux term
+    assert len(positions) == 5 and positions[-1] == 0.45
+    assert points.shape == (5, 64, 3)
     assert len(np.unique(np.round(points[0, :, 1], 6))) == 1, "one plane shares one y"
     for axis in range(3):
         assert points[..., axis].min() >= bounds[axis, 0] - 1e-6
@@ -175,7 +181,13 @@ def test_the_slab_plane_is_one_grid_plane_inside_the_room():
     assert float(areas.max()) < 48.52, (
         "no x-z section of the room exceeds its bounding box"
     )
-    assert float(areas.min()) > 0.75 * 48.52, "the domain's section is most of the room"
+    assert float(areas.min()) > 0.70 * 48.52, (
+        "the domain's sections are most of the room"
+    )
+    # The room narrows toward the door wall -- measured at 192x128x64: 47.0 m2 mid-room, 40.3 m2 at
+    # y = 0.48 -- so the fifth plane sits in the throat where the flow converges. That is the tightest
+    # place to state mass conservation, and each plane's area is measured separately for that reason.
+    assert areas[-1] < areas[0], areas
 
 
 def test_the_aperture_taper_factor_is_the_number_the_plan_measured():
@@ -218,3 +230,47 @@ def test_half_the_sparse_stratum_opens_exactly_one_window():
     assert int((active_counts == 0).sum()) >= 1, (
         "the all-closed anchor survives the shuffle"
     )
+
+
+def test_every_stage_samples_the_full_slab_resolution():
+    """A slab mean over too few nodes is a Monte Carlo estimate with a Var/M floor.
+
+    The slab pass is forward-only, so there is no reason to scale it: 256 points per (plane, mu) in
+    every stage, which is 4 x 8 x 256 in the parametric one.
+    """
+    from training.rans_train import RunConfig, parse_args, stage_points
+
+    config = RunConfig()
+    for sample in stage_points(config):
+        assert sample.n_per_slab == config.points_per_slab
+    assert parse_args(["--smoke"]).points_per_slab == 64
+
+
+def test_the_wall_band_used_by_A5_is_inside_the_room():
+    """grids.mask covers the padded box with an unsigned |d|, so half its band is outside the building.
+
+    A5's slope is fitted over interior nodes only; the padding is never trained on.
+    """
+    import numpy as np
+
+    from training.rans_train import (
+        RunConfig,
+        build_grids,
+        fluid_seeds,
+        fluid_voxels,
+        load_geometry,
+        wall_band_indices,
+    )
+
+    geometry = load_geometry(RunConfig().geometry_dir)
+    grids = build_grids(geometry, dims=(192, 128, 64), pad=0.05, smooth_voxels=1.0)
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    index = wall_band_indices(grids.mask, fluid, geometry)
+    assert len(index) >= 25
+    points = np.asarray(grids.mask.origin, float) + index * np.asarray(
+        grids.mask.spacing, float
+    )
+    bounds = np.asarray(geometry.bounds, float).reshape(3, 2)
+    for axis in range(3):
+        assert points[:, axis].min() >= bounds[axis, 0] - 1e-6, axis
+        assert points[:, axis].max() <= bounds[axis, 1] + 1e-6, axis
