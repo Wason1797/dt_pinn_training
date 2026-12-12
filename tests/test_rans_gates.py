@@ -528,7 +528,7 @@ def test_the_pipeline_takes_a_step_without_exploding():
     net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     voxels = np.argwhere(fluid)
     points = np.array(grids.mask.origin) + voxels[rng.integers(0, len(voxels), 60)] * np.array(
         grids.mask.spacing)

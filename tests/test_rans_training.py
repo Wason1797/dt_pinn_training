@@ -148,7 +148,7 @@ def test_the_steady_stage_has_no_ic_term():
 def _scene():
     geo = load_geometry(GEOMETRY_DIR)
     grids = build_grids(geo, dims=(96, 64, 32))
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=(0.0, 15.0, 75.0, 300.0))
     return geo, grids, fluid, scales
 

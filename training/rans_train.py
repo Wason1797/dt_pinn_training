@@ -441,12 +441,27 @@ def build_distance_grid(surface: pv.PolyData, dims: Tuple[int, int, int] = (192,
     # VTK hands back ImageData point data with x varying fastest, so a flat array of length
     # nx*ny*nz is (nz, ny, nx) in C order. reshape(dims) scrambles the room on all three axes.
     raw = np.abs(raw).reshape((dims[2], dims[1], dims[0])).transpose(2, 1, 0)   # (nx, ny, nz)
-    on_surface = raw < 0.5 * float(np.min(spacing))
+    # Half the LARGEST spacing, not the smallest, and only when the field was blurred.
+    #
+    # A node can sit half a cell from a wall along ANY axis, so a 0.5*min(spacing) threshold leaves
+    # walls whose normal is the coarse axis unclamped. Measured on this export at 192x128x64: the
+    # nearest node to the west and east walls is 0.0284 m away against a 0.0274 m threshold, so it
+    # escaped the clamp, kept a blurred |d| of 0.075 m, and both the flood fill and the wall mask
+    # treated those two walls as 45 % open (ell = tanh(0.075/0.12) = 0.554). The fill walked out of
+    # the building: 494.5 m3 of fluid against a 444.8 m3 bounding box.
+    #
+    # The clamp belongs to the blur. With smooth_voxels = 0 the distance is exact, and zeroing a node
+    # 4 cm from a wall would thicken the no-slip layer for nothing -- the domain grid is exactly that
+    # unsmoothed case (see build_grids).
+    #
+    # Measured, this does not disturb the apertures: assert_patch_is_open returns identical centre and
+    # core numbers under 0.5*min and 0.5*max (window_3 0.951/0.873 under both, doors 0.999/0.921).
     if smooth_voxels > 0.0:
+        on_surface = raw < 0.5 * float(np.max(spacing))
         smoothed = ndimage.gaussian_filter(raw, sigma=float(smooth_voxels), mode="nearest")
+        smoothed[on_surface] = 0.0
     else:
         smoothed = raw
-    smoothed[on_surface] = 0.0
     return DistanceGrid(values=np.asarray(smoothed, dtype=np.float32),
                         origin=tuple(float(v) for v in lo),
                         spacing=tuple(float(v) for v in spacing))
@@ -454,8 +469,15 @@ def build_distance_grid(surface: pv.PolyData, dims: Tuple[int, int, int] = (192,
 
 def build_grids(geometry: Geometry, dims: Tuple[int, int, int] = (192, 128, 64), pad: float = 0.05,
                 smooth_voxels: float = 1.0) -> Grids:
-    """Both grids on the same lattice, so a voxel index means the same place in either one."""
-    domain = build_distance_grid(geometry.room, dims, pad, smooth_voxels)
+    """Both grids on the same lattice, so a voxel index means the same place in either one.
+
+    The domain is **not** smoothed. It answers one question -- is this node free air -- and a blur
+    only makes it answer wrongly, by lifting the kink at a sub-voxel wall above the passable
+    threshold. The mask is a different job: a smooth tanh profile whose second derivative the
+    Laplacian needs, so it keeps the smoothing and the on-surface clamp. ``lattice=`` guarantees both
+    land on the same nodes.
+    """
+    domain = build_distance_grid(geometry.room, dims, pad, smooth_voxels=0.0)
     mask = build_distance_grid(geometry.mask_surface, dims, pad, smooth_voxels,
                                lattice=(domain.origin, domain.spacing))
     return Grids(domain=domain, mask=mask)
@@ -505,28 +527,42 @@ def fluid_voxels(grid: DistanceGrid,
     This replaces any inside/outside test: the export's winding is inconsistent, so an
     orientation-based test answers *outside* for a mid-room point (§2.3).
 
-    **The impassable set is eroded by one voxel before labelling, and that is not cosmetic.** Where a
-    triangle sheet falls between two nodes, both nodes sample a distance of just over half a spacing
-    and the sheet is not sampled at all — a one-node-thick channel through the envelope. Measured on
-    this export, without the erosion the fill escapes and returns the whole box:
+    **The threshold is half the largest spacing, and the fill is 6-connected.** Those two together are
+    what make the domain leak-proof, and the measurement below is why. The impassable set used to be
+    ``> 0.5 * min(spacing)`` followed by a one-voxel erosion: the threshold left pinholes in the two
+    walls whose normal is the coarse axis (the nearest node sat 0.0284 m from a 0.0274 m threshold),
+    the erosion closed them, and because ``binary_erosion`` defaults to ``border_value=0`` it also
+    zeroed the first and last plane on every axis — so the ``touches`` guard below could never fire.
+    Measured on this export with that scheme, the fill walked out of the building: x reached
+    -0.627 m against a west wall at 0.058 m, for 494.5 m3 of fluid against a 444.8 m3 bounding box,
+    i.e. 0.811 of the grid where the room can hold at most 0.730.
 
-        dims          components  passable  room   touches the bbox boundary
-        96, 64, 32    1           0.881     0.881  yes  <- leaked
-        192, 128, 64  1           0.958     0.958  yes  <- leaked
-        eroded, 96, 64, 32    1   0.881     0.634  no
-        eroded, 192, 128, 64  4   0.958     0.811  no
+    With the threshold at ``0.5 * max(spacing)`` and 6-connectivity no erosion is needed and none is
+    applied: 91.8 % -> 96.3 % of the true section at 192x128x64, ``touches`` False at both grids, every
+    seed labelled. Do not restore 27-connectivity: measured at this same threshold it escapes again
+    (575.7 m3, a 57.43 m2 section, ``touches`` True), because the IVT bound holds per axis and a
+    diagonal step can hop a surface between two nodes that are both further than half a cell from it.
 
-    The eroded component is then **kept as it is, not dilated back**. Dilating by one voxel re-crosses
-    the very gap the erosion closed: measured, it merges the room with the 1–2 node air layer inside
-    the envelope, and the "domain" jumps from 0.634 to 0.826 of the box. The 1-voxel rind the erosion
-    costs is a layer the wall mask covers anyway, so the domain is the eroded room and nothing else.
     A domain that still touches the bounding box means the fill escaped, and that raises instead of
     being trained on.
     """
-    structure = np.ones((3, 3, 3), dtype=np.int32)
-    passable = grid.values > 0.5 * float(np.min(grid.spacing))
-    sealed = ndimage.binary_erosion(passable, structure=structure)
-    labels, count = ndimage.label(sealed, structure=structure)
+    # 6-connectivity, not 27, and no erosion on top.
+    #
+    # The IVT argument that makes the threshold exact is per-axis: a surface separating two
+    # 6-adjacent nodes leaves at least one of them within 0.5*spacing[axis] <= 0.5*max(spacing) of it,
+    # so that node is impassable and the fill cannot cross. A diagonal step breaks the argument --
+    # measured with 27-connectivity even at this threshold, the fill escaped: 575.7 m3 of fluid, a
+    # 57.43 m2 section, and `touches` True.
+    #
+    # The old binary_erosion was there to close the pinholes that 0.5*min(spacing) left in the walls,
+    # and it made the `touches` guard below unreachable, because it defaults to border_value=0 and
+    # zeroed the first and last plane on every axis. With 0.5*max(spacing) every wall plane carries an
+    # impassable node, so the erosion only removes a second layer and costs real volume: measured
+    # 44.52 m2 of section with it against 46.72 m2 without (192x128x64), and 39.23 against 43.53
+    # (96x64x32), `touches` False either way and every seed labelled.
+    conn6 = ndimage.generate_binary_structure(3, 1)
+    passable = grid.values > 0.5 * float(np.max(grid.spacing))
+    labels, count = ndimage.label(passable, structure=conn6)
     wanted: set[int] = set()
     dims = np.array(grid.dims)
     for seed in seeds:
@@ -2757,6 +2793,15 @@ def finish_stage(run_dir: Path, model: nn.Module, mask_module: FluidMask, cfg: R
     return frozen
 
 
+GRID_CACHE_VERSION = 2
+"""Bumped when the grid build changes in a way an existing cache would silently defeat.
+
+The cache name used to be the dims alone, so a fix to ``build_distance_grid`` or ``fluid_voxels``
+would have loaded the old leaking grid from disk and looked like a no-op: the pre-fix cache reports a
+0.811 fluid fraction where the room allows at most 0.730.
+"""
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Build everything, write the startup artefacts, train the four stages, audit, exit."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
@@ -2782,7 +2827,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The two distance fields cost seconds of VTK work and depend only on the geometry, the dims, the
     # pad and the smoothing, so a resume should read them. The dims are checked after loading: a cache
     # written by a run with a different grid_dims would otherwise be used silently.
-    cache_path = run_dir / ("distance_grids_%dx%dx%d.npz" % cfg.grid_dims)
+    cache_path = run_dir / ("distance_grids_v%d_%dx%dx%d.npz"
+                            % (GRID_CACHE_VERSION, *cfg.grid_dims))
     if cache_path.exists():
         grids = load_grids(cache_path)
         if tuple(int(v) for v in grids.mask.values.shape) != tuple(cfg.grid_dims):

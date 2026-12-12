@@ -118,15 +118,32 @@ def test_distance_grid_matches_the_analytic_distance():
 
 
 def test_fluid_volume_is_the_room_and_nothing_else():
+    """The fill is the room, and the room is inside its own bounding box.
+
+    Measured with the shipped grid build: the fill reached x = -0.627 m against a room whose west wall
+    is at 0.058 m, i.e. 0.685 m outside the building, for 494.5 m3 of fluid against a 444.8 m3 bbox.
+    The thresholds below are deliberately geometric -- an extent and a volume -- because a fraction of
+    the grid can be calibrated to a leak, and this one was: the old band 0.78-0.84 encoded 0.811.
+    """
     geo = _geometry()
     grids = build_grids(geo, dims=(96, 64, 32))
     inside = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
-    fraction = float(inside.mean())
-    assert 0.60 < fraction < 0.67, fraction          # measured 0.634 after the sealing erosion
-    # the fill is the room, so it never reaches the bounding box (the pad is 5 % on every side)
+    bounds = np.asarray(geo.bounds, dtype=float).reshape(3, 2)
+    spacing = np.asarray(grids.domain.spacing, dtype=float)
+    coords = np.asarray(grids.domain.origin, dtype=float) + np.argwhere(inside) * spacing
+
+    for axis in range(3):
+        assert coords[:, axis].min() >= bounds[axis, 0] - 1e-6, (axis, coords[:, axis].min())
+        assert coords[:, axis].max() <= bounds[axis, 1] + 1e-6, (axis, coords[:, axis].max())
+
+    room_volume = float(np.prod(bounds[:, 1] - bounds[:, 0]))
+    fluid_volume = float(inside.sum()) * float(spacing.prod())
+    assert fluid_volume < room_volume, (fluid_volume, room_volume)
+    assert fluid_volume > 0.75 * room_volume, (fluid_volume, room_volume)   # the room is not vapour
+    # the fill never reaches the bounding box (the pad is 5 % on every side)
     assert not (inside[0].any() or inside[-1].any() or inside[:, 0].any()
                 or inside[:, -1].any() or inside[:, :, 0].any() or inside[:, :, -1].any())
-    # a point 2 m above the ceiling is not in the fluid, at either resolution
+    # a point 2 m above the ceiling is not in the fluid
     above = np.array([7.7, 4.5, 5.0])
     index = np.round((above - np.array(grids.domain.origin))
                      / np.array(grids.domain.spacing)).astype(int)
@@ -143,10 +160,19 @@ def test_the_fill_never_joins_the_air_outside_the_room():
     96x64x32 it is thinner than a voxel; at 192x128x64 the seed sits one node from the room).
     """
     geo = _geometry()
-    for dims, low, high in (((96, 64, 32), 0.60, 0.67), ((192, 128, 64), 0.78, 0.84)):
+    bounds = np.asarray(geo.bounds, dtype=float).reshape(3, 2)
+    room_volume = float(np.prod(bounds[:, 1] - bounds[:, 0]))
+    for dims in ((96, 64, 32), (192, 128, 64)):
         grid = build_grids(geo, dims=dims).domain
         room = fluid_voxels(grid, seeds=fluid_seeds(geo))
-        assert low < float(room.mean()) < high, (dims, float(room.mean()))
+        spacing = np.asarray(grid.spacing, dtype=float)
+        coords = np.asarray(grid.origin, dtype=float) + np.argwhere(room) * spacing
+        for axis in range(3):
+            assert coords[:, axis].min() >= bounds[axis, 0] - 1e-6, (dims, axis)
+            assert coords[:, axis].max() <= bounds[axis, 1] + 1e-6, (dims, axis)
+        # the eroded rind is real, so the domain is a little smaller than the room and never larger
+        volume = float(room.sum()) * float(spacing.prod())
+        assert 0.75 * room_volume < volume < room_volume, (dims, volume, room_volume)
         assert not (room[0].any() or room[-1].any() or room[:, 0].any()
                     or room[:, -1].any() or room[:, :, 0].any() or room[:, :, -1].any()), dims
         outside = [[7.7, 9.6, 1.5], [7.7, -0.6, 1.5]]
@@ -232,7 +258,7 @@ def test_startup_artifacts_exist_before_the_first_step(tmp_path):
     geo = _geometry()
     scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=WINDOW_EDGES)
     grids = build_grids(geo, dims=(96, 64, 32))
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     interior = plan_slice(geo, grids.mask, fluid, step=0.3)
     paths = write_startup_artifacts(parse_args([]), geo, scales, grids, interior, tmp_path / "run")
     assert all(Path(path).exists() for path in paths.values())
@@ -251,7 +277,7 @@ def test_progress_plot_carries_a_prediction_on_one_colour_scale(tmp_path):
     geo = _geometry()
     scales = reference_scales(geo, u_max=5.0, nu=1.51e-5, window_edges=WINDOW_EDGES)
     grids = build_grids(geo, dims=(96, 64, 32))
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     coords = plan_slice(geo, grids.mask, fluid)
     assert coords.shape[1] == 3 and len(coords) > 500
     assert np.allclose(coords[:, 2], 0.5 * (geo.bounds[4] + geo.bounds[5]))
@@ -269,14 +295,18 @@ def test_plan_slice_lies_inside_the_room():
 
     geo = _geometry()
     grids = build_grids(geo, dims=(96, 64, 32))
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     coords = plan_slice(geo, grids.mask, fluid, step=0.4)
     assert coords.shape[1] == 3
     assert coords[:, 0].min() > geo.bounds[0] and coords[:, 0].max() < geo.bounds[1]
     assert coords[:, 1].min() > geo.bounds[2] and coords[:, 1].max() < geo.bounds[3]
-    # nothing in the slice sits inside a wall: the mask is > 0.5 everywhere on it
+    # Nothing in the slice sits *in* a wall: a wall node has mask exactly 0. Fluid inside the no-slip
+    # layer legitimately has mask below 0.5 (ell = tanh(0.05/0.12) = 0.39 at 5 cm from a wall), so the
+    # old "> 0.5 everywhere" assertion was really a statement about the rind the fill used to remove,
+    # not about walls -- it failed the moment the domain reached closer to the envelope, as it should.
     from training.rans_train import FluidMask
     import torch
     mask = FluidMask(grids.mask, delta_wall=0.12)
     values = mask(torch.as_tensor(coords, dtype=torch.float64)).detach().numpy()
-    assert float(values.min()) > 0.5
+    assert float(values.min()) > 0.0
+    assert float((values > 0.5).mean()) > 0.5, "most of the slice is well away from the walls"

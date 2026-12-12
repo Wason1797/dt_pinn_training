@@ -28,7 +28,7 @@ from training.rans_train import (
 def _scene():
     geo = load_geometry(GEOMETRY_DIR)
     grids = build_grids(geo, dims=(96, 64, 32))
-    fluid = fluid_voxels(grids.mask, seeds=fluid_seeds(geo))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
     return geo, grids, fluid
 
 
