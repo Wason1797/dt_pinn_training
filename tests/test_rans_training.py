@@ -317,3 +317,40 @@ def test_a_chunked_step_reports_the_full_batch_terms():
     assert len(common) >= 8, common
     for key in common:
         assert abs(row[key] - whole_row[key]) < 1e-9, key
+
+
+def test_conservation_floors_bind_from_the_first_step():
+    """update() returns early on its first call, before any end-of-update clamp.
+
+    A floor applied only at the end would therefore leave the first step of every stage unfloored --
+    including the first step of window 1, where the interior field is established.
+    """
+    import torch
+
+    from training.rans_train import LossBalancer
+
+    balancer = LossBalancer(["continuity", "flux", "windows"],
+                            generator=torch.Generator().manual_seed(0),
+                            floors={"continuity": 5.0, "flux": 3.0})
+    first = balancer.update({"continuity": torch.tensor(1.0), "flux": torch.tensor(1.0),
+                             "windows": torch.tensor(1.0)})
+    assert first["continuity"] >= 5.0, first
+    assert first["flux"] >= 3.0, first
+    for step in range(60):
+        weights = balancer.update({"continuity": torch.tensor(1e-6),
+                                   "flux": torch.tensor(1e-6),
+                                   "windows": torch.tensor(1.0 - 1e-7 * step)})
+        assert weights["continuity"] >= 5.0, (step, weights)
+
+
+def test_a_balancer_without_floors_still_sums_to_k():
+    """The documented invariant survives: floors default to empty, so nothing existing regresses."""
+    import torch
+
+    from training.rans_train import LossBalancer
+
+    balancer = LossBalancer(["a", "b", "c"], generator=torch.Generator().manual_seed(0))
+    for _ in range(5):
+        weights = balancer.update({"a": torch.tensor(2.0), "b": torch.tensor(1.0),
+                                   "c": torch.tensor(0.5)})
+    assert abs(sum(weights.values()) - 3.0) < 1e-9

@@ -79,6 +79,9 @@ class RunConfig:
     balance_beta: float = 0.99
     balance_temperature: float = 1.0
     balance_enabled: bool = True
+    floor_continuity: float = 5.0    # minimum weight; 0 disables the floor
+    floor_flux: float = 3.0
+    floor_slab_flux: float = 3.0
     # stage schedule (iterations) -- 30 000 in total, the plan's 80/40/50/120 ratio scaled down.
     # Measured at 4.08 s/step on mps at the default batch: 30 000 steps is ~34 h, against 13.7 days
     # for the plan's 290 000. Check the field in ParaView at 10k and 20k before committing to more.
@@ -1936,8 +1939,9 @@ class LossBalancer(Generic[BalancerKey]):
     rho      = 1 with probability beta, else 0  (the random lookback)
     w       <- alpha * (rho*w + (1-rho)*lam_init) + (1-alpha) * lam_prev
 
-    Ratios cancel every scale, so the scheme is scale-invariant by construction and the weights sum to
-    the number of terms. A term sitting flat at its initial value keeps ``r ≈ 1`` while a term that
+    Ratios cancel every scale, so the scheme is scale-invariant by construction and, with no floors,
+    the weights sum to the number of terms. Floors break that sum deliberately: when one binds, the
+    total loss is larger than an unfloored balancer would produce, which is the point of a floor. A term sitting flat at its initial value keeps ``r ≈ 1`` while a term that
     dropped tenfold gets ``r ≈ 0.1``, so the flat term is the one that gets pushed. Weighting by
     ``1/L`` instead -- the obvious thing -- does the opposite: it starves the unsolved term.
     """
@@ -1945,7 +1949,8 @@ class LossBalancer(Generic[BalancerKey]):
     def __init__(self, keys: Sequence[BalancerKey], alpha: float = 0.95,
                  beta: float = 0.99,
                  temperature: float = 1.0, eps: float = 1e-12, enabled: bool = True,
-                 generator: torch.Generator | None = None) -> None:
+                 generator: torch.Generator | None = None,
+                 floors: Mapping[BalancerKey, float] | None = None) -> None:
         self.keys = list(keys)
         self.alpha = float(alpha)
         self.beta = float(beta)
@@ -1953,7 +1958,15 @@ class LossBalancer(Generic[BalancerKey]):
         self.eps = float(eps)
         self.enabled = bool(enabled)
         self.generator = generator
-        self.weights: Dict[BalancerKey, float] = {key: 1.0 for key in self.keys}
+        # A floor overrides the balancer's judgement: relative progress cannot see that a term is flat
+        # because it is being ignored. It has to be in the INITIAL weights as well as in update(),
+        # because update() returns early on its first call -- before the clamp at the end -- so a floor
+        # applied only there would leave the first step of every stage unfloored.
+        # The numbers are not invented: 3.73 is the weight flux was already holding unaided at step
+        # 1 500 of the 20 474-step run, while continuity sat at 0.70.
+        self.floors: Dict[BalancerKey, float] = dict(floors or {})
+        self.weights: Dict[BalancerKey, float] = {
+            key: max(1.0, float(self.floors.get(key, 0.0))) for key in self.keys}
         self.initial: Dict[BalancerKey, float] | None = None
         self.previous: Dict[BalancerKey, float] = {}
 
@@ -1985,6 +1998,9 @@ class LossBalancer(Generic[BalancerKey]):
             self.weights[key] = (self.alpha * (rho * self.weights[key] + (1.0 - rho) * lam_initial[key])
                                  + (1.0 - self.alpha) * lam_previous[key])
         self.previous = values
+        for key, floor in self.floors.items():
+            if key in self.weights:
+                self.weights[key] = max(self.weights[key], float(floor))
         return dict(self.weights)
 
     def _softmax_times_k(self, ratios: Dict[BalancerKey, float]) -> Dict[BalancerKey, float]:
@@ -3083,7 +3099,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # silently mean a different decay.
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
             optimiser, T_max=max(1, stage.iterations), eta_min=stage.lr * 0.05)
+        # Annotated on purpose: a bare dict literal is inferred as dict[str, float], which unifies
+        # BalancerKey to str and degrades the balancer to LossBalancer[str] for every caller below it.
+        floors: Dict[LossKey, float] = {"continuity": cfg.floor_continuity,
+                                        "flux": cfg.floor_flux,
+                                        "slab_flux": cfg.floor_slab_flux}
         balancer = LossBalancer(keys, alpha=cfg.balance_alpha, beta=cfg.balance_beta,
+                                floors=floors,
                                 temperature=cfg.balance_temperature, enabled=cfg.balance_enabled,
                                 generator=torch.Generator().manual_seed(cfg.seed + index))
         weights = balancer.initial_weights()
