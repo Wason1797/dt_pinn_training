@@ -1484,6 +1484,85 @@ def write_startup_artifacts(
     )
 
 
+def plot_domain_and_samples(geometry: Geometry, grids: Grids, fluid: np.ndarray,
+                            sampled: InteriorSample, path: Path, *,
+                            step: int | None = None) -> float:
+    """Two panels on one mid-height plane: the fluid voxels, and the points drawn from them.
+
+    This is the startup sanity picture. The left panel is the domain the residuals will be integrated
+    over -- the mask's distance field with the fluid boundary drawn on it, so a domain that stops short
+    of a wall or spills through one is visible rather than inferred. The right panel is the sample the
+    optimiser will actually see, coloured by stratum, with the openings marked.
+
+    It also returns the fraction of sampled points that land on a fluid voxel. That number is the check
+    the picture exists for: the sampler draws inside ``fluid`` by construction, so anything below 1.0
+    means the point frame and the voxel frame disagree -- a bug no loss curve would show.
+    """
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    spacing = np.asarray(grids.domain.spacing, dtype=float)
+    origin = np.asarray(grids.domain.origin, dtype=float)
+    dims = np.asarray(fluid.shape)
+    bounds = np.asarray(geometry.bounds, dtype=float)
+    xs = origin[0] + np.arange(int(dims[0])) * spacing[0]
+    ys = origin[1] + np.arange(int(dims[1])) * spacing[1]
+    z_plane = 0.5 * (bounds[4] + bounds[5])
+    k = int(np.argmin(np.abs(origin[2] + np.arange(int(dims[2])) * spacing[2] - z_plane)))
+    z_plane = float(origin[2] + k * spacing[2])
+
+    inside = float(fluid.mean())
+    points = np.asarray(sampled.points, dtype=float)
+    index = np.clip(np.round((points - origin) / spacing).astype(int), 0, dims - 1)
+    on_fluid = float(fluid[index[:, 0], index[:, 1], index[:, 2]].mean())
+
+    figure, axes = plt.subplots(1, 2, figsize=(15, 5.6), constrained_layout=True)
+    extent = (xs[0], xs[-1], ys[0], ys[-1])
+
+    left = axes[0]
+    image = left.imshow(grids.mask.values[:, :, k].T, origin="lower", extent=extent,
+                        cmap="viridis", vmin=0.0, vmax=1.0, aspect="equal")
+    left.contour(xs, ys, fluid[:, :, k].T.astype(float), levels=[0.5], colors="white",
+                 linewidths=0.9)
+    figure.colorbar(image, ax=left, shrink=0.85, label="d_wall [m]")
+    left.set_title("fluid voxels at the source, z = %.2f m\n%.1f %% of the grid is fluid"
+                   % (z_plane, 100.0 * inside), fontsize=10)
+
+    right = axes[1]
+    right.contour(xs, ys, fluid[:, :, k].T.astype(float), levels=[0.5], colors="0.6",
+                  linewidths=0.9)
+    band = np.abs(points[:, 2] - z_plane) < 0.15
+    for name, colour in (("bulk", "0.45"), ("jet", "tab:green"), ("door", "tab:blue"),
+                         ("edge", "tab:orange")):
+        selected = band & (np.asarray(sampled.stratum) == name)
+        if selected.any():
+            right.scatter(points[selected, 0], points[selected, 1], s=5, c=colour,
+                          label="%s (%d)" % (name, int(selected.sum())), linewidths=0)
+    for patch in list(geometry.inlets) + list(geometry.doors):
+        centre = np.asarray(patch.centre, dtype=float)
+        colour = "tab:red" if patch.kind == "inlet" else "tab:purple"
+        right.plot(centre[0], centre[1], marker="s", color=colour, markersize=9, fillstyle="none")
+    right.set_xlim(extent[0], extent[1])
+    right.set_ylim(extent[2], extent[3])
+    right.set_aspect("equal")
+    right.legend(fontsize=7, loc="lower left", framealpha=0.85)
+    right.set_title("sampled interior points within 0.15 m of that plane\n"
+                    "%.1f %% of the sample lands on a fluid voxel"
+                    % (100.0 * on_fluid), fontsize=10)
+
+    for axis in axes:
+        axis.set_xlabel("x [m]", fontsize=8)
+        axis.set_ylabel("y [m]", fontsize=8)
+        axis.tick_params(labelsize=7)
+    if step is not None:
+        figure.suptitle("domain and sample, step %d" % step, fontsize=11)
+    figure.savefig(path, dpi=110)
+    plt.close(figure)
+    return on_fluid
+
+
 def plot_training_setup(
     geometry: Geometry,
     scales: Scales,
@@ -4018,6 +4097,21 @@ def main(argv: Sequence[str] | None = None) -> int:
     print(paths["conditions"])
     show_image(
         paths["conditions"],
+        panels=cfg.terminal_panels,
+        enabled=cfg.terminal_images,
+        cfg_protocol=cfg.terminal_protocol,
+    )
+
+    # The domain and the sample, side by side, before a single step is taken: the voxels the residuals
+    # will be integrated over, and the points the optimiser will actually see. A domain that stops
+    # short of a wall, or a sample whose frame disagrees with the voxel frame, is visible here and
+    # invisible in a loss curve.
+    print("[5/7] voxels and points", end=" ", flush=True)
+    domain_path = run_dir / "domain_and_samples.png"
+    on_fluid = plot_domain_and_samples(geometry, grids, fluid, sampled, domain_path, step=0)
+    print("%s (%.1f %% of the sample on a fluid voxel)" % (domain_path, 100.0 * on_fluid))
+    show_image(
+        domain_path,
         panels=cfg.terminal_panels,
         enabled=cfg.terminal_images,
         cfg_protocol=cfg.terminal_protocol,
