@@ -65,6 +65,7 @@ class RunConfig:
     points_per_window: int = 6400   # split over 6 active windows
     points_per_door: int = 3200     # split over 2 doors
     points_ic: int = 3200
+    points_per_slab: int = 256       # per step, split over the four planes and the mu vectors
     coarse_factor: float = 0.25     # stage 1 runs at this fraction (the spec's 8k budget)
     interior_chunks: int = 4        # interior points per graph = points_interior / this
     # optimisation
@@ -152,7 +153,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             # returning nothing). 96x64x32 is the coarsest grid measured to hold the room.
             cfg, max_iters=cfg.max_iters or 10, grid_dims=(96, 64, 32),
             inference_dims=(48, 32, 16), points_interior=600, points_per_window=120,
-            points_per_door=60, points_ic=60, batch_mu=2,
+            points_per_door=60, points_ic=60, points_per_slab=64, batch_mu=2,
             inference_every=20, progress_every=20, plot_every=5, log_every=5, snapshot_every=20,
             rar_every=10, audit_every=40,
             rar_pool=400,
@@ -651,9 +652,12 @@ class SampleConfig:
     n_per_window: int      # per active window, per mu vector
     n_per_door: int        # per door, per mu vector
     n_ic: int
-    # NOTE: there is no separate flux batch. The mass-flux residual is the surface integral of the
-    # velocity already evaluated on the window and door BC points, so those batches carry both
-    # terms -- 12 800 extra points per step saved.
+    # The global flux term reuses the window and door BC points -- the mass-flux residual is their
+    # surface integral, so no separate batch is needed. The SLAB flux does need its own points: it is
+    # an interior statement (four y-planes must each carry the inflow), and interior points are not
+    # otherwise sampled per plane.
+    n_per_slab: int = 0
+    slab_positions_y: Tuple[float, ...] = (7.5, 5.5, 3.5, 1.5)
 
 
 @dataclass(frozen=True)
@@ -797,6 +801,36 @@ def sample_interior(n: int, grid: DistanceGrid, fluid: np.ndarray, geometry: Geo
     stratum = np.concatenate(labels)[:n]
     return InteriorSample(points=points, stratum=stratum,
                           mix={name: float(np.mean(stratum == name)) for name in wanted})
+
+
+def sample_slab_planes(fluid: np.ndarray, grid: "DistanceGrid",
+                       positions_y: Sequence[float], per_plane: int,
+                       rng: np.random.Generator) -> Tuple[np.ndarray, np.ndarray]:
+    """(S,M,3) metres and (S,) section area in m^2: one grid plane per requested position.
+
+    **The plane is snapped to a grid index, never selected by a distance band.** Half a spacing is
+    0.0397 m at 192x128x64 while the nearest node to y = 7.5 m is 0.0304 m away: a band happens to pick
+    one plane here, and at another position picks two -- which doubles the area and halves the velocity
+    the residual then enforces.
+
+    The area is the domain's node count on that plane times the in-plane cell area.
+    """
+    spacing = np.asarray(grid.spacing, dtype=float)
+    origin = np.asarray(grid.origin, dtype=float)
+    ys = origin[1] + np.arange(fluid.shape[1]) * spacing[1]
+    points, areas = [], []
+    for position in positions_y:
+        index = int(np.argmin(np.abs(ys - float(position))))
+        ii, kk = np.nonzero(fluid[:, index, :])
+        if len(ii) < per_plane:
+            raise ValueError("plane y = %.3f m holds %d fluid nodes, fewer than the %d asked"
+                             % (ys[index], len(ii), per_plane))
+        pick = rng.choice(len(ii), size=per_plane, replace=False)
+        points.append(np.column_stack([origin[0] + ii[pick] * spacing[0],
+                                       np.full(per_plane, ys[index]),
+                                       origin[2] + kk[pick] * spacing[2]]))
+        areas.append(float(len(ii)) * spacing[0] * spacing[2])
+    return np.stack(points), np.asarray(areas, dtype=float)
 
 
 def sample_patch(patch: Patch, n: int, rng: np.random.Generator) -> np.ndarray:
@@ -1704,6 +1738,8 @@ class Batch:
     aperture_high: torch.Tensor       # (8, 3)
     in_plane: torch.Tensor            # (8, 3) bool
     closed: torch.Tensor | None = None  # (Nc, 10) the two sealed panes, target velocity zero
+    slabs: torch.Tensor | None = None        # (S, B, M, 10) interior y-planes for the flux residual
+    slab_areas: torch.Tensor | None = None   # (S, 1) each plane's fluid section, in L_ref^2 units
 
 
 @dataclass
@@ -1720,11 +1756,11 @@ class Stage:
 
 
 LossKey = Literal["momentum_x", "momentum_y", "momentum_z", "continuity", "windows", "doors",
-                  "flux", "sealed", "ic"]
+                  "flux", "slab_flux", "sealed", "ic"]
 """The nine term names, as a type: a bare ``str`` key is how a typo becomes a silent 0.0 weight."""
 
 LOSS_KEYS: Tuple[LossKey, ...] = ("momentum_x", "momentum_y", "momentum_z", "continuity",
-                                  "windows", "doors", "flux", "sealed", "ic")
+                                  "windows", "doors", "flux", "slab_flux", "sealed", "ic")
 
 Weights = Mapping[LossKey, float]
 TermValues = Dict[LossKey, float]
@@ -1744,6 +1780,7 @@ class Residuals(TypedDict, total=False):
     windows: "torch.Tensor"           # (N, 3)
     doors: "torch.Tensor"             # (N, 3)
     flux: "torch.Tensor"              # (B,)
+    slab_flux: "torch.Tensor"         # (S, B)
     sealed: "torch.Tensor"            # (Nc, 3)
     ic: "torch.Tensor"                # (Nic, 3)
 
@@ -1758,6 +1795,7 @@ class ScalarLosses(TypedDict, total=False):
     windows: "torch.Tensor"
     doors: "torch.Tensor"
     flux: "torch.Tensor"
+    slab_flux: "torch.Tensor"
     sealed: "torch.Tensor"
     ic: "torch.Tensor"
 
@@ -1834,6 +1872,7 @@ class StepRow(TypedDict, total=False):
     windows: float
     doors: float
     flux: float
+    slab_flux: float
     sealed: float
     ic: float
 
@@ -1876,6 +1915,8 @@ def scalar_losses(residuals: Residuals, stage: Stage) -> TermTensors:
         losses["doors"] = residuals["doors"].abs().sum(dim=1).mean()
     if "flux" in residuals:
         losses["flux"] = residuals["flux"].pow(2).mean()
+    if "slab_flux" in residuals:
+        losses["slab_flux"] = residuals["slab_flux"].pow(2).mean()
     if "sealed" in residuals:
         losses["sealed"] = residuals["sealed"].abs().sum(dim=1).mean()
     if stage.transient and "ic" in residuals:
@@ -1954,6 +1995,26 @@ class LossBalancer(Generic[BalancerKey]):
         probabilities = scaled / scaled.sum()
         return {key: float(probabilities[index]) * len(ratios)
                 for index, key in enumerate(ratios)}
+
+
+def slab_flux_residual(uvw_planes: torch.Tensor, areas_tilde: torch.Tensor,
+                       imposed: torch.Tensor, q_ref: float) -> torch.Tensor:
+    """(S,B): net -y volume flux through each interior plane, less the inflow it must carry.
+
+    ``uvw_planes`` is (S,B,M,3) in x-tilde units, ``areas_tilde`` (S,1) each plane's fluid section in
+    units of ``L_ref^2``, ``imposed`` (B,) that vector's window inflow **including the start-up ramp**,
+    and ``q_ref`` the plug inflow of a fully open window so the residual is O(1).
+
+    The mean of ``-v`` over a plane is the area-weighted net flux *including* recirculation: a
+    counter-flowing cell cancels inside the mean, which is the point -- the room may swirl, it may not
+    swallow air. A single global flux scalar per mu cannot see which plane loses it.
+
+    Measured, the section the domain can offer is 46.72 m2 against the room's 48.52 m2, because the
+    flood fill cannot use the half-cell rind at the walls. That 3.7 % is a bias in a loss term, not a
+    contradiction: the field is asked to carry the inflow through the *sampled* section.
+    """
+    flux = areas_tilde.reshape(-1, 1) * (-uvw_planes[:, :, :, 1]).mean(dim=2)
+    return (flux - imposed.reshape(1, -1)) / float(q_ref)
 
 
 def frame_weight_rows(points_m: torch.Tensor, low: torch.Tensor, high: torch.Tensor,
@@ -2047,6 +2108,24 @@ def boundary_residuals(model: nn.Module, mask_module: FluidMask, batch: Batch, s
         window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
         door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
         batch.areas_m2, batch.inward, batch.outward, scales.l_ref)
+
+    if batch.slabs is not None and batch.slab_areas is not None:
+        n_slabs, _, per_slab, _ = batch.slabs.shape
+        # transient=False: the slab residual uses uvw alone. Passing the stage's transient flag would
+        # spend three autograd.grad(..., tau) passes per step on 4 x 8 x 256 points for nothing.
+        slab_field = evaluate(model, mask_module, batch.slabs.reshape(-1, 10), scales,
+                              False, need_jacobian=False, need_laplacian=False)
+        tau_b = batch.windows[:, 0, 0, 3]
+        ramp_b = torch.tanh(5.0 * tau_b) if stage.window == 1 else torch.ones_like(tau_b)
+        # c_k per window, from the taper already applied to the target: (B, 6)
+        c_k = frame.reshape(batch_mu, n_windows, per_window).mean(dim=2)
+        tilde_inlet = (batch.areas_m2[:6] / scales.l_ref ** 2).reshape(1, 6)
+        q_in = ((scales.u_max / scales.u_ref) * ramp_b.reshape(-1, 1)
+                * (batch.mu * c_k * tilde_inlet)).sum(dim=1)
+        q_ref = float((batch.areas_m2[:6] / scales.l_ref ** 2).sum()) * (scales.u_max
+                                                                        / scales.u_ref)
+        residuals["slab_flux"] = slab_flux_residual(
+            slab_field.uvw.reshape(n_slabs, batch_mu, per_slab, 3), batch.slab_areas, q_in, q_ref)
 
     if batch.closed is not None and len(batch.closed) > 0:
         # the two sealed end panels: zero velocity, no derivatives. transient=False is deliberate:
@@ -2146,6 +2225,7 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig, SampleConf
             n_per_window=max(4, round(cfg.points_per_window * factor)),
             n_per_door=max(4, round(cfg.points_per_door * factor)),
             n_ic=max(4, round(cfg.points_ic * factor)) if with_ic else 0,
+            n_per_slab=max(4, round(cfg.points_per_slab * factor)),
         )
     return scaled(cfg.coarse_factor, True), scaled(1.0, True), scaled(1.0, False)
 
@@ -2281,6 +2361,27 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
         doors_columns.append(to_features(points, taus, rows, scales)
                              .reshape(batch_mu, per_door, 10))
 
+    # The slabs are built the way the window columns are: one mu-major block per parameter vector, and
+    # each block carries that vector's own tau. In window 1 the inflow is ramped, so a slab evaluated
+    # at tau = 1 while the field trains at tau = 0.02 would ask the room to carry more air than enters
+    # -- a contradiction with the initial condition at t = 0.
+    slabs = None
+    slab_areas = None
+    if config.n_per_slab > 0:
+        per_slab = max(4, round(config.n_per_slab / batch_mu))
+        plane_points, plane_areas_m2 = sample_slab_planes(fluid, grids.domain,
+                                                          config.slab_positions_y,
+                                                          batch_mu * per_slab, rng)
+        slab_columns = []
+        for points in plane_points:
+            rows = np.repeat(mu, per_slab, axis=0)
+            taus = np.repeat(tau_window, per_slab, axis=0)
+            slab_columns.append(to_features(points, taus, rows, scales)
+                                .reshape(batch_mu, per_slab, 10))
+        slabs = torch.stack(slab_columns, dim=0).to(device=device, dtype=dtype)
+        slab_areas = (torch.as_tensor(plane_areas_m2, device=device, dtype=dtype)
+                      .reshape(-1, 1) / (scales.l_ref ** 2))
+
     closed_points = np.concatenate([sample_patch(patch, 200, rng)
                                     for patch in geometry.closed_windows])
     # same time and parameter rows as everything else in the step: the panes are walls at every
@@ -2329,6 +2430,8 @@ def make_batch(model: nn.Module, mask_module: FluidMask, geometry: Geometry, gri
         mu=torch.as_tensor(mu, device=device, dtype=dtype),
         point_counts=(per_window, per_door),
         closed=closed,
+        slabs=slabs,
+        slab_areas=slab_areas,
         inward=moved(geometry_arrays["inward"]),
         outward=moved(geometry_arrays["outward"]),
         areas_m2=moved(geometry_arrays["areas_m2"]),
@@ -3035,13 +3138,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # momentum_y, momentum_z, sealed and ic, so four of the nine numbers that make up
                 # the total were invisible while it was being read.
                 log.info("Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
-                         "cont %.1e | win %.1e door %.1e seal %.1e flux %.1e ic %.1e | "
+                         "cont %.1e | win %.1e door %.1e seal %.1e flux %.1e slab %.1e "
+                         "ic %.1e | "
                          "lr %.2e | %.2f s/step | ETA %s",
                          index + 1, stage.label, step + 1, stage.iterations, row["loss"],
                          row.get("momentum_x", 0.0), row.get("momentum_y", 0.0),
                          row.get("momentum_z", 0.0), row.get("continuity", 0.0),
                          row.get("windows", 0.0), row.get("doors", 0.0),
-                         row.get("sealed", 0.0), row.get("flux", 0.0), row.get("ic", 0.0),
+                         row.get("sealed", 0.0), row.get("flux", 0.0),
+                         row.get("slab_flux", 0.0), row.get("ic", 0.0),
                          scheduler.get_last_lr()[0], rate,
                          time.strftime("%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))))
 

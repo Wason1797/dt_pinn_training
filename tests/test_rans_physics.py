@@ -286,3 +286,45 @@ def test_the_gate_barely_touches_a_single_low_flow_window():
     assert float(quiescent_gate(low)) > 0.98
     one = torch.zeros(1, 6); one[0, 2] = 0.5
     assert float(quiescent_gate(one)) > 0.99999
+
+
+def test_slab_flux_residual_is_zero_for_a_field_that_carries_the_inflow():
+    from training.rans_train import slab_flux_residual
+
+    uvw = torch.zeros(2, 3, 4, 3, dtype=DTYPE)
+    areas = torch.full((2, 1), 1.0, dtype=DTYPE)
+    imposed = torch.tensor([0.3, 0.0, 0.6], dtype=DTYPE)
+    # (S,1) area and (B,) inflow broadcast to (S,B,1): v_y = -Q/A on every point of every plane
+    uvw[:, :, :, 1] = -(imposed.reshape(1, -1, 1) / areas.reshape(-1, 1, 1))
+    assert float(slab_flux_residual(uvw, areas, imposed, 1.0).abs().max()) < 1e-9
+
+
+def test_slab_flux_residual_catches_a_dead_field():
+    from training.rans_train import slab_flux_residual
+
+    residual = slab_flux_residual(torch.zeros(1, 1, 4, 3, dtype=DTYPE),
+                                  torch.ones(1, 1, dtype=DTYPE),
+                                  torch.tensor([0.5], dtype=DTYPE), 1.0)
+    assert abs(float(residual[0, 0]) + 0.5) < 1e-9
+
+
+def test_each_slab_point_carries_its_own_mu_and_tau():
+    """The tile is mu-major: block b of B*M rows is mu_b at tau_b, the tau the windows use.
+
+    A point-major tile reshaped to (B, M, 10) mixes all B parameter vectors into every slice, and the
+    residual then enforces an average over mu instead of one equation per mu. It is silent.
+    """
+    batch_mu, per_plane = 8, 5
+    mu = np.arange(batch_mu * 6, dtype=float).reshape(batch_mu, 6) / 100.0
+    tau_window = np.linspace(0.1, 0.8, batch_mu).reshape(-1, 1)
+    plane = np.zeros((per_plane, 3))
+
+    pts = np.tile(plane, (batch_mu, 1))                # (B*M, 3)
+    rows = np.repeat(mu, per_plane, axis=0)            # (B*M, 6)
+    taus = np.repeat(tau_window, per_plane, axis=0)    # (B*M, 1)
+
+    assert len(pts) == len(rows) == len(taus) == batch_mu * per_plane
+    assert np.allclose(rows.reshape(batch_mu, per_plane, 6),
+                       np.repeat(mu[:, None, :], per_plane, axis=1))
+    assert np.allclose(taus.reshape(batch_mu, per_plane),
+                       np.repeat(tau_window, per_plane, axis=1))

@@ -145,3 +145,24 @@ def test_rar_keeps_the_point_count_and_injects_hits():
     chosen = refined[(refined[:, 0] > 0.9)]
     assert len(chosen) >= 30                           # 20 % of 200 hits, at least
     assert not np.array_equal(refined, keep)
+
+
+def test_the_slab_plane_is_one_grid_plane_inside_the_room():
+    import numpy as np
+
+    from training.rans_train import (RunConfig, build_grids, fluid_seeds, fluid_voxels,
+                                     load_geometry, sample_slab_planes)
+
+    geometry = load_geometry(RunConfig().geometry_dir)
+    grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    points, areas = sample_slab_planes(fluid, grids.domain, (7.5, 5.5, 3.5, 1.5), 64,
+                                       np.random.default_rng(0))
+    bounds = np.asarray(geometry.bounds, float).reshape(3, 2)
+    assert points.shape == (4, 64, 3)
+    assert len(np.unique(np.round(points[0, :, 1], 6))) == 1, "one plane shares one y"
+    for axis in range(3):
+        assert points[..., axis].min() >= bounds[axis, 0] - 1e-6
+        assert points[..., axis].max() <= bounds[axis, 1] + 1e-6
+    assert float(areas.max()) < 48.52, "no x-z section of the room exceeds its bounding box"
+    assert float(areas.min()) > 0.75 * 48.52, "the domain's section is most of the room"

@@ -100,8 +100,13 @@ def test_only_the_first_stage_runs_at_the_coarse_budget():
 def test_every_stage_of_the_plan_carries_the_sealed_term():
     for stage in plan_stages(RunConfig()):
         assert "sealed" in stage_keys(stage)
-    assert len(stage_keys(plan_stages(RunConfig())[0])) == len(LOSS_KEYS) == 9
-    assert len(stage_keys(plan_stages(RunConfig())[3])) == 8
+    transient = stage_keys(plan_stages(RunConfig())[0])
+    steady = stage_keys(plan_stages(RunConfig())[3])
+    # ten terms in a transient stage: the nine physics terms plus the interior slab flux
+    assert len(transient) == len(LOSS_KEYS) == 10
+    assert "slab_flux" in transient
+    # the steady stage drops exactly the initial-condition term and nothing else
+    assert len(steady) == len(transient) - 1 and "ic" not in steady
 
 
 def test_smoke_overrides_every_length_and_keeps_a_grid_that_can_hold_the_wall():
