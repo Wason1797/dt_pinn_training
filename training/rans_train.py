@@ -2661,12 +2661,20 @@ def audit_field(model: nn.Module, mask_module: FluidMask, scales: Scales, geomet
                         A8_door_share_spread=numbers["A8_door_share_spread"])
 
 
-def _write_audit(numbers: AuditNumbers, path: Path, tag: str, iteration: int) -> None:
-    """Overwritten on every audit, so the file always describes the newest field."""
-    path.write_text(json.dumps({"run": tag, "iteration": int(iteration), "data_free": True,
-                                "note": "consistency only: no measurement or CFD reference exists "
-                                        "for this room in this repository",
-                                "numbers": numbers}, indent=2) + "\n")
+def _write_audit(numbers: AuditNumbers | Mapping[str, float], path: Path, tag: str,
+                 iteration: int) -> None:
+    """``audit.json`` is the newest field; ``audit_<iteration>.json`` is the run's history.
+
+    The archive is what makes two audits comparable. Without it the 10 000-step audit is gone the
+    moment 20 000 lands -- which is exactly what happened on the 20 474-step stop, so there is no
+    intermediate record of that run to compare a change against.
+    """
+    payload = json.dumps({"run": tag, "iteration": int(iteration), "data_free": True,
+                          "note": "consistency only: no measurement or CFD reference exists "
+                                  "for this room in this repository",
+                          "numbers": dict(numbers)}, indent=2) + "\n"
+    path.write_text(payload)
+    path.with_name("audit_%06d.json" % int(iteration)).write_text(payload)
 
 
 def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:

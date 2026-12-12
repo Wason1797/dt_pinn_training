@@ -203,3 +203,21 @@ def test_the_startup_ramp_belongs_to_window_one_only():
     assert "windows" in first and "windows" in later
     # the windows residual is the deviation from the imposed speed, so a shut inlet is the larger one
     assert first["windows"].abs().mean() != later["windows"].abs().mean()
+
+
+def test_every_audit_is_archived_with_six_digit_iterations(tmp_path):
+    """`%06d` of 5 000 is audit_005000.json -- six characters, matching iter_%06d.png.
+
+    Without the archive the 10 000-step audit is gone the moment 20 000 lands, which is how a
+    regression cannot be told from an improvement: the 20 474-step stop overwrote the only copy.
+    """
+    import json
+
+    from training.rans_train import _write_audit
+
+    latest = tmp_path / "audit.json"
+    _write_audit({"A1_flux_ratio": 0.5}, latest, "unit", 5_000)
+    _write_audit({"A1_flux_ratio": 0.5}, latest, "unit", 10_000)
+    assert (tmp_path / "audit_005000.json").exists()
+    assert (tmp_path / "audit_010000.json").exists()
+    assert json.loads(latest.read_text())["iteration"] == 10_000
