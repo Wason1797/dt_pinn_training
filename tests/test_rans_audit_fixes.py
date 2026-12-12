@@ -229,3 +229,17 @@ def test_the_audit_names_which_door_carries_the_flow():
 
     assert "A1_door0_ratio" in AuditNumbers.__annotations__
     assert "A1_door1_ratio" in AuditNumbers.__annotations__
+
+
+def test_an_interrupted_run_does_not_claim_to_be_final(tmp_path):
+    """A stopped run is resumable, not finished.
+
+    Measured on the 20 474-step stop: model_interrupted.pth and model_final.pth were both written,
+    model_final.pth carried stage_index = 3 (claiming the steady stage), and model_latest.pth was
+    still at 20 000.
+    """
+    from training.rans_train import checkpoint_paths
+
+    assert [p.name for p in checkpoint_paths(tmp_path, stopped=True)] == [
+        "model_interrupted.pth", "model_latest.pth"]
+    assert [p.name for p in checkpoint_paths(tmp_path, stopped=False)] == ["model_final.pth"]

@@ -2962,6 +2962,22 @@ def show_image(path: Path, width: int | None = None, panels: int = 1,
     return True
 
 
+def checkpoint_paths(run_dir: Path, stopped: bool) -> List[Path]:
+    """Which checkpoints the end of ``main`` writes.
+
+    A stopped run is not final. It writes ``model_interrupted.pth`` -- the resumable one -- and also
+    refreshes ``model_latest.pth``, which is otherwise written only on the ``snapshot_every`` cadence,
+    so a reviewer reading ``model_latest`` silently gets a field several thousand steps old. Measured
+    on the 20 474-step stop: ``model_latest.pth`` was at 20 000 while the interrupted weights were in
+    ``model_interrupted.pth``, and ``model_final.pth`` claimed ``stage_index = 3``.
+
+    A completed run writes ``model_final.pth`` alone.
+    """
+    if stopped:
+        return [run_dir / "model_interrupted.pth", run_dir / "model_latest.pth"]
+    return [run_dir / "model_final.pth"]
+
+
 def finish_stage(run_dir: Path, model: nn.Module, mask_module: FluidMask, cfg: RunConfig,
                  scales: Scales, index: int, iteration: int,
                  previous_model: nn.Module | None) -> nn.Module:
@@ -3088,6 +3104,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     stage_index = 0
     previous_model = None
     last_audit = -1
+    # Loop-scoped index/step are not readable after the loop ends, and the post-loop save needs to
+    # know which stage was running and how far it got. These two are the answer, updated as the loop
+    # advances rather than reconstructed from the loop variables.
+    active_stage = stage_index
+    completed_step = 0
     started = time.time()
     snapshots: List[Tuple[float, str]] = []
 
@@ -3114,6 +3135,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     for index, stage in enumerate(stages):
         if index < stage_index:
             continue
+        active_stage = index
         keys = stage_keys(stage)
         optimiser = torch.optim.Adam(model.parameters(), lr=stage.lr, betas=(cfg.beta1, cfg.beta2))
         # cosine to 5 % of the stage's rate. lr_decay = 0.999947 was calibrated for 80 000-step
@@ -3172,6 +3194,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if balancer.enabled:
                 weights = next_weights
             iteration += 1
+            completed_step = step + 1
 
             # The text line and the figures have separate cadences on purpose: the line is cheap and
             # the only sign of life during a 34-hour run (every 10 steps), while each figure costs a
@@ -3260,13 +3283,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         log.info("final audit at %d: %s", iteration, summarise_audit(numbers))
         _write_audit(numbers, run_dir / "audit.json", cfg.tag, iteration)
 
-    if state["stop"]:
-        # the stage actually running, not the one the run was resumed from
-        # `step` is the index of the first step NOT executed (the loop breaks at its top), so that is
-        # exactly the number of steps this stage has completed
-        save_checkpoint(run_dir / "model_interrupted.pth", model, mask_module, cfg, scales,
-                        index, iteration, [], stage_step=step, previous=previous_model)
-    save_checkpoint(run_dir / "model_final.pth", model, mask_module, cfg, scales, 3, iteration, [])
+    for path in checkpoint_paths(run_dir, bool(state["stop"])):
+        if state["stop"]:
+            save_checkpoint(path, model, mask_module, cfg, scales, active_stage, iteration, [],
+                            stage_step=completed_step, previous=previous_model)
+        else:
+            # stage_index = len(stages), not 3: finish_stage already writes model_stage4.pth with
+            # stage_index 4, and a resume skips by `if index < stage_index`, so 3 would silently
+            # re-run the steady stage from step 0.
+            save_checkpoint(path, model, mask_module, cfg, scales, len(stages), iteration, [])
     elapsed = time.time() - started
     print("[7/7] done ........... %d steps, %.1f s, %s" % (iteration, elapsed, run_dir))
     return 0
