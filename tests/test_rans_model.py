@@ -21,7 +21,7 @@ def test_defaults_are_the_planned_run():
 
 def test_smoke_shrinks_everything_but_keeps_the_contract():
     cfg = parse_args(["--smoke"])
-    assert cfg.max_iters == 20
+    assert cfg.max_iters == 10
     # not 48x32x16: at 0.39 m per voxel the eroded fill is empty and fluid_voxels raises, so the
     # smoke grid is the coarsest one measured to still hold the room
     assert cfg.grid_dims == (96, 64, 32)
