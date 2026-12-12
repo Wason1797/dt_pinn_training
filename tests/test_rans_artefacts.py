@@ -597,13 +597,22 @@ def test_the_voxels_and_the_sample_are_drawn_before_the_first_step(tmp_path):
     because the sampler draws inside the domain by construction. A frame mismatch between the points
     and the voxels shows up here and nowhere in a loss curve.
     """
-    from training.rans_train import (RunConfig, build_grids, fluid_seeds, fluid_voxels,
-                                     load_geometry, plot_domain_and_samples, sample_interior)
+    from training.rans_train import (
+        RunConfig,
+        build_grids,
+        fluid_seeds,
+        fluid_voxels,
+        load_geometry,
+        plot_domain_and_samples,
+        sample_interior,
+    )
 
     geometry = load_geometry(RunConfig().geometry_dir)
     grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
-    sampled = sample_interior(800, grids.domain, fluid, geometry, np.random.default_rng(0))
+    sampled = sample_interior(
+        800, grids.domain, fluid, geometry, np.random.default_rng(0)
+    )
     out = tmp_path / "domain_and_samples.png"
     on_fluid = plot_domain_and_samples(geometry, grids, fluid, sampled, out, step=0)
     assert out.exists() and out.stat().st_size > 60_000
