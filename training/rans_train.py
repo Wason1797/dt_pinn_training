@@ -949,8 +949,11 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     sobol = engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 6))
 
     sparse = np.zeros((n_sparse, 6))
+    # Half the sparse rows activate exactly ONE window. A6 measures the response to opening a single
+    # inlet from 0.2 to 1.0, and a draw that only ever opens two or three never shows the network that
+    # basis vector -- measured A6 = 0.684 against a target of 1.0.
     for row in range(n_sparse):
-        active = int(rng.integers(1, 4))
+        active = 1 if row % 2 == 0 else int(rng.integers(2, 4))
         chosen = rng.choice(6, size=active, replace=False)
         sparse[row, chosen] = 0.2 + 0.8 * rng.random(active)
 

@@ -186,3 +186,19 @@ def test_the_aperture_taper_factor_is_the_number_the_plan_measured():
               for p in geometry.inlets]
     assert abs(float(np.mean(values)) - 0.863) < 0.01, np.mean(values)
     assert min(values) > 0.5, "a 0.57 m wide aperture with a 0.12 m taper loses a fifth of its drive"
+
+
+def test_half_the_sparse_stratum_opens_exactly_one_window():
+    """A6 measures the single-window response; a 2-to-3-window draw never shows it a basis vector."""
+    import numpy as np
+
+    from training.rans_train import sample_parameters
+
+    # n = 40 splits into 28 Sobol, 8 sparse and 4 all-closed rows; half the sparse rows are single
+    # window, so 4 of the 40 draws activate exactly one inlet (measured).
+    drawn = sample_parameters(40, np.random.default_rng(0))
+    active_counts = (drawn > 0).sum(axis=1)
+    single = int((active_counts == 1).sum())
+    assert single >= 3, (active_counts, single)
+    assert single < len(drawn), "the multi-window case must still be represented"
+    assert int((active_counts == 0).sum()) >= 1, "the all-closed anchor survives the shuffle"
