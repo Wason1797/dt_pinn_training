@@ -92,6 +92,12 @@ class RunConfig:
     stage1_w2: int = 6_000
     stage2_w3: int = 6_000
     stage3: int = 8_000
+    # Per-stage viscosity floors. All zero: the target equation is the one with 1/Re_0. Raise one only
+    # on a measurement, and expect it to show up in run_config.json.
+    nu_floor_w1: float = 0.0
+    nu_floor_w2: float = 0.0
+    nu_floor_w3: float = 0.0
+    nu_floor_steady: float = 0.0
     # RAR is NOT wired into the loop. refine_by_residual is implemented and tested, but active
     # refinement needs a persistent interior pool that survives steps; the loop re-draws its interior
     # every step, so scoring residuals against a fresh draw refines nothing. These three are reserved
@@ -1759,6 +1765,7 @@ class Stage:
     transient: bool
     parameterised: bool
     points: SampleConfig
+    nu_floor: float = 0.0    # dimensionless floor on the laminar part; 0.0 is the unmodified PDE
 
 
 LossKey = Literal["momentum_x", "momentum_y", "momentum_z", "continuity", "windows", "doors",
@@ -2045,10 +2052,19 @@ def frame_weight_rows(points_m: torch.Tensor, low: torch.Tensor, high: torch.Ten
     return torch.tanh(edge / float(delta_frame)).unsqueeze(1)
 
 
-def _effective_viscosity(field: Field, scales: Scales) -> torch.Tensor:
-    """(N,1) dimensionless: laminar ``1/Re_0`` plus Chen & Xu's ``nu_t``."""
+def _effective_viscosity(field: Field, scales: Scales, nu_floor: float = 0.0) -> torch.Tensor:
+    """(N,1) dimensionless: laminar ``1/Re_0`` plus Chen & Xu's ``nu_t``.
+
+    ``nu_floor`` raises the laminar part for a stage that asks for it -- a continuation device for a
+    stiff start, never a default. It is a change of PDE, not a numerical trick: the first review's
+    2.0e-3 is 12 800x the laminar 1/Re_0 = 1.56e-7, i.e. an effective Reynolds number of about 500
+    in a room whose Re_0 is 6.4e6. Any non-zero value is a measured decision and lands in
+    run_config.json with the rest of the config.
+    """
     turbulence = eddy_viscosity(field.uvw, field.wall_distance, scales.h_room, scales.l_ref)
-    return 1.0 / scales.re_0 + turbulence
+    laminar = torch.clamp(torch.as_tensor(1.0 / scales.re_0, dtype=turbulence.dtype,
+                                          device=turbulence.device), min=float(nu_floor))
+    return laminar + turbulence
 
 
 def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
@@ -2074,7 +2090,8 @@ def interior_residuals(model: nn.Module, mask_module: FluidMask, features: torch
     interior = evaluate(model, mask_module, features, scales, stage.transient)
     return {
         "momentum": momentum_residual(interior.uvw, interior.pressure, interior.coords,
-                                      _effective_viscosity(interior, scales), dt_tau=dt_tau,
+                                      _effective_viscosity(interior, scales, stage.nu_floor),
+                                      dt_tau=dt_tau,
                                       du_dtau=interior.du_dtau, jac=interior.jacobian,
                                       lap=interior.laplacian),
         "continuity": continuity(interior),
@@ -2119,7 +2136,8 @@ def boundary_residuals(model: nn.Module, mask_module: FluidMask, batch: Batch, s
     door_field = evaluate(model, mask_module, batch.doors.reshape(-1, 10), scales, False,
                           need_jacobian=True, need_laplacian=False)
     door_index = torch.arange(n_doors, device=device).repeat_interleave(per_door).repeat(batch_mu)
-    residuals["doors"] = door_residual(door_field, _effective_viscosity(door_field, scales),
+    residuals["doors"] = door_residual(door_field,
+                                       _effective_viscosity(door_field, scales, stage.nu_floor),
                                        door_index, batch.outward[door_index],
                                        scales.delta_backflow)
 
@@ -2264,6 +2282,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
     """
     coarse, fine, steady = stage_points(cfg)
     lengths = [cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3]
+    floors = [cfg.nu_floor_w1, cfg.nu_floor_w2, cfg.nu_floor_w3, cfg.nu_floor_steady]
     if cfg.max_iters > 0:
         lengths = [cfg.max_iters] * 4
     # window 1 starts at twice the base rate; the rest run at it. Deriving the list from cfg.lr is
@@ -2275,7 +2294,8 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
     for index, (label, length, lr, budget) in enumerate(zip(labels, lengths, lrs, points)):
         window = index + 1 if index < 3 else 0
         stages.append(Stage(label=label, window=window, iterations=int(length), lr=float(lr),
-                            transient=index < 3, parameterised=index == 3, points=budget))
+                            transient=index < 3, parameterised=index == 3, points=budget,
+                            nu_floor=float(floors[index])))
     return stages
 
 

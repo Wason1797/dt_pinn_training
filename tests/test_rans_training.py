@@ -376,3 +376,11 @@ def test_the_coarse_stages_stay_coarse_and_the_chunk_sets_memory():
     assert fine.n_interior == 6_400
     assert steady.n_interior == 6_400
     assert fine.n_interior // config.interior_chunks == 1_600
+
+
+def test_only_a_stage_that_asks_for_viscosity_gets_one():
+    """The default is the exact RANS equation: 1/Re_0 with no artificial floor."""
+    from training.rans_train import RunConfig, plan_stages
+
+    stages = plan_stages(RunConfig())
+    assert [stage.nu_floor for stage in stages] == [0.0, 0.0, 0.0, 0.0]
