@@ -101,13 +101,16 @@ class RunConfig:
     )
     floor_door_flux: float = 3.0
     floor_slab_flux: float = 3.0
-    # stage schedule (iterations) -- 30 000 in total, weighted toward the three transient windows
-    # (22 000, 73.3 %). The steady stage inherits their spatial structure and only varies mu, so the
+    # stage schedule (iterations) -- 32 000 in total, weighted toward the three transient windows
+    # (24 000, 75 %). The steady stage inherits their spatial structure and only varies mu, so the
     # filling phase is what limits the parametric sweep; the 20 474-step run gave the transients 57 %
     # of the budget and the field it produced never developed a through-flow.
-    # Measured on mps: stages 1-2 run coarse at 2.25 s/step, stages 3-4 at 4.2 s/step -- 26.3 h in
-    # total, below the 28.5 h the previous schedule took, because the added steps are the cheap ones.
-    stage1_w1: int = 10_000
+    # Window 1 takes +2 000 over v3's 10/6/6/8: 0.8 turnovers of the only genuinely unsteady part of
+    # the run is the least-trained stage, and the steps are the cheap ones (coarse, 2.25 s/step against
+    # 4.2), so 32 000 lands at ~27.6 h instead of 26.3 h. Chosen directly rather than read off
+    # audit_030000's A6: the trade is 1.25 h against waiting 8 h for a decision between two schedules
+    # that both keep stage 4 at 8 000.
+    stage1_w1: int = 12_000
     stage1_w2: int = 6_000
     stage2_w3: int = 6_000
     stage3: int = 8_000
@@ -4175,7 +4178,7 @@ def show_image(
 
     Never raises, and does nothing when stdout is not a terminal: a run started under ``nohup ... >
     training_console.log`` must not fill its log with escape codes, and a missing renderer must never
-    stop a 30 000-step run over a plotting nicety.
+    stop a 32 000-step run over a plotting nicety.
     """
     if not enabled:
         return False

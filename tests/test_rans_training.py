@@ -527,9 +527,9 @@ def test_the_budget_goes_to_the_filling_phases():
     from training.rans_train import RunConfig, plan_stages
 
     stages = plan_stages(RunConfig())
-    assert [stage.iterations for stage in stages] == [10_000, 6_000, 6_000, 8_000]
-    assert sum(stage.iterations for stage in stages) == 30_000
-    assert sum(s.iterations for s in stages if s.transient) / 30_000 > 0.70
+    assert [stage.iterations for stage in stages] == [12_000, 6_000, 6_000, 8_000]
+    assert sum(stage.iterations for stage in stages) == 32_000
+    assert sum(s.iterations for s in stages if s.transient) / 32_000 > 0.70
 
 
 def test_the_coarse_stages_stay_coarse_and_the_chunk_sets_memory():

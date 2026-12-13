@@ -92,17 +92,18 @@ def test_the_plan_is_three_windows_then_one_steady_stage():
     assert [stage.window for stage in stages] == [1, 2, 3, 0]
     assert [stage.transient for stage in stages] == [True, True, True, False]
     assert [stage.parameterised for stage in stages] == [False, False, False, True]
-    assert [stage.iterations for stage in stages] == [10_000, 6_000, 6_000, 8_000]
+    assert [stage.iterations for stage in stages] == [12_000, 6_000, 6_000, 8_000]
     assert [stage.lr for stage in stages] == [1e-3, 5e-4, 5e-4, 5e-4]
-    assert sum(stage.iterations for stage in stages) == 30_000
+    assert sum(stage.iterations for stage in stages) == 32_000
     # Weighted to the filling phases rather than to the plan's original 80/40/50/120 ratio: the
     # steady stage inherits the transients' spatial structure, and the transients run coarse at
-    # 2.25 s/step against 4.2, so the added steps are the affordable ones (26.3 h against 28.5 h).
-    assert [round(stage.iterations / 30_000, 2) for stage in stages] == [
-        0.33,
-        0.20,
-        0.20,
-        0.27,
+    # 2.25 s/step against 4.2, so the added steps are the affordable ones. Window 1 carries the +2 000
+    # over 10/6/6/8 because it is 0.8 turnovers of the only genuinely unsteady part of the run.
+    assert [round(stage.iterations / 32_000, 2) for stage in stages] == [
+        0.38,
+        0.19,
+        0.19,
+        0.25,
     ]
 
 
