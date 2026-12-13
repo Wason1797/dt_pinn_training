@@ -577,6 +577,7 @@ def test_the_audit_reports_every_number_it_promises():
         "A6_sensitivity_min",
         "A7_jet_ratio_mean",
         "A7_jet_ratio_min",
+        "A9_door_throughflow_ratio",
         "A8_door0_share",
         "A8_door1_share",
         "A8_door_share_spread",

@@ -2535,6 +2535,7 @@ class AuditNumbers(TypedDict):
     A6_sensitivity_min: float
     A7_jet_ratio_mean: float
     A7_jet_ratio_min: float
+    A9_door_throughflow_ratio: float
     A8_door0_share: float
     A8_door1_share: float
     A8_door_share_spread: float
@@ -3689,6 +3690,22 @@ def wall_band_indices(
     return coarse[keep]
 
 
+def a4_from_jacobian(jacobian: "torch.Tensor", uvw: "torch.Tensor") -> float:
+    """mean|div u~| / mean|u~|. Both are already dimensionless, so there is no length factor.
+
+    ``evaluate``'s contract is that derivatives are taken with respect to ``x~`` and that it returns
+    ``u~``; so ``jacobian`` is ``du~_i/dx~_j``, its trace is the dimensionless divergence, and the
+    ratio of the two means is the divergence relative to the velocity divided by ``L_ref``. The
+    version this replaces multiplied that ratio by ``scales.l_ref``, which made the result a length:
+    every A4 reported before this fix was ``L_REF`` times too large (31.4 was really 4.06).
+
+    For a field ``u~ = (a*x~, 0, 0)`` the ratio is ``1/mean|x~|`` -- a pure number, as it must be.
+    """
+    divergence = jacobian.diagonal(dim1=1, dim2=2).sum(dim=1).abs().mean()
+    speed = uvw.norm(dim=1).mean()
+    return float((divergence / speed.clamp(min=1e-12)).detach().cpu())
+
+
 def audit_field(
     model: nn.Module,
     mask_module: FluidMask,
@@ -3776,6 +3793,18 @@ def audit_field(
         numbers["A1_door%d_ratio" % door_index] = (
             float(door_value / inflow) if inflow else float("nan")
         )
+    # ---- A9 door throughflow against the inflow the boundary condition IMPOSES. A1 divides by the
+    # measured window flux, so windows and doors under-delivering together would still score 1.0; this
+    # denominator is the condition itself, which is the quantity door_flux holds the loss to.
+    imposed = 0.0
+    for patch in geometry.inlets:
+        points = sample_patch(patch, samples, rng)
+        frame = frame_weight(points, patch, scales.delta_frame).ravel()
+        imposed += patch.area * 0.5 * (scales.u_max / scales.u_ref) * float(frame.mean())
+    numbers["A9_door_throughflow_ratio"] = (
+        float(outflow / imposed) if imposed else float("nan")
+    )
+
     numbers["A7_jet_ratio_mean"] = (
         float(np.mean(jet_ratios)) if jet_ratios else float("nan")
     )
@@ -3811,15 +3840,11 @@ def audit_field(
         float(quiet.uvw.abs().max().detach().cpu()) * scales.u_ref
     )
 
-    # ---- A4 divergence, normalised by U_ref/L_ref
+    # ---- A4 divergence, mean|div u~| / mean|u~| -- dimensionless, no L_ref (see a4_from_jacobian)
     busy = field_at(
         interior_points, np.full((samples, 6), 0.7), 1.0, need_jacobian=True
     )
-    divergence = busy.jacobian.diagonal(dim1=1, dim2=2).sum(dim=1).abs().mean()
-    speed = busy.uvw.norm(dim=1).mean()
-    numbers["A4_divergence_ratio"] = float(
-        (scales.l_ref * divergence / speed.clamp(min=1e-12)).detach().cpu()
-    )
+    numbers["A4_divergence_ratio"] = a4_from_jacobian(busy.jacobian, busy.uvw)
 
     # ---- A5 wall slope. The band is sampled from the DISTANCE GRID, not from the fluid voxels: the
     # eroded fill starts about one voxel inside the wall, so at coarse resolutions it contains no
@@ -3902,6 +3927,7 @@ def audit_field(
         A6_sensitivity_min=numbers["A6_sensitivity_min"],
         A7_jet_ratio_mean=numbers["A7_jet_ratio_mean"],
         A7_jet_ratio_min=numbers["A7_jet_ratio_min"],
+        A9_door_throughflow_ratio=numbers["A9_door_throughflow_ratio"],
         A8_door0_share=numbers["A8_door0_share"],
         A8_door1_share=numbers["A8_door1_share"],
         A8_door_share_spread=numbers["A8_door_share_spread"],
@@ -3953,6 +3979,7 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A6_sensitivity_min": round(numbers["A6_sensitivity_min"], 4),
         "A7_jet_ratio_mean": round(numbers["A7_jet_ratio_mean"], 4),
         "A7_jet_ratio_min": round(numbers["A7_jet_ratio_min"], 4),
+        "A9_door_throughflow_ratio": round(numbers["A9_door_throughflow_ratio"], 4),
         "A8_door0_share": round(numbers["A8_door0_share"], 4),
         "A8_door1_share": round(numbers["A8_door1_share"], 4),
         "A8_door_share_spread": round(numbers["A8_door_share_spread"], 4),

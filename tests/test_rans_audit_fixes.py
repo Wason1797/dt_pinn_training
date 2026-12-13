@@ -275,3 +275,20 @@ def test_an_interrupted_run_does_not_claim_to_be_final(tmp_path):
     assert [p.name for p in checkpoint_paths(tmp_path, stopped=False)] == [
         "model_final.pth"
     ]
+
+
+def test_a4_is_dimensionless_and_has_no_length_factor():
+    """Constant divergence and constant |u~| must read their ratio -- the old code read ratio * L_REF.
+
+    ``evaluate`` differentiates with respect to ``x~`` and returns ``u~``, so ``jacobian`` is already
+    ``du~/dx~`` and the ratio of the two means is the dimensionless divergence. The version this
+    replaces multiplied by ``scales.l_ref``, so every A4 reported before was L_REF times too large.
+    """
+    import torch
+
+    from training.rans_train import a4_from_jacobian
+
+    jacobian = torch.zeros(4, 3, 3)
+    jacobian[:, 0, 0] = 2.0                    # du~/dx~ = 2 everywhere
+    uvw = torch.tensor([[2.0, 0.0, 0.0]] * 4)  # |u~| = 2 everywhere
+    assert abs(a4_from_jacobian(jacobian, uvw) - 1.0) < 1e-9
