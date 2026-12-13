@@ -42,10 +42,12 @@ def test_interior_sample_lies_in_the_fluid_and_is_stratified():
     sample = sample_interior(4_000, grids.mask, fluid, geo, np.random.default_rng(0))
     assert sample.points.shape == (4_000, 3)
     assert _inside(grids.mask, fluid, sample.points).all()
-    assert 0.35 < sample.mix["bulk"] < 0.55
-    assert 0.20 < sample.mix["jet"] < 0.40
-    assert 0.05 < sample.mix["door"] < 0.25
-    assert 0.05 < sample.mix["edge"] < 0.20
+    # 30/35/25/10 against measured volume shares of 45.3/19.9/0.5/49.1 % -- the jet cone now reaches
+    # the far wall, so it covers 45 % of the fluid and its point share cannot stay at 30 %
+    assert 0.25 < sample.mix["bulk"] < 0.35
+    assert 0.30 < sample.mix["jet"] < 0.40
+    assert 0.20 < sample.mix["door"] < 0.30
+    assert 0.05 < sample.mix["edge"] < 0.15
     assert abs(sum(sample.mix.values()) - 1.0) < 1e-9
 
 
@@ -163,17 +165,22 @@ def test_the_slab_plane_is_one_grid_plane_inside_the_room():
     geometry = load_geometry(RunConfig().geometry_dir)
     grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
-    from training.rans_train import SLAB_POSITIONS_Y
+    from training.rans_train import DOOR_PLANE_Y, SLAB_POSITIONS_Y, THROAT_DEPTH
 
     positions = SLAB_POSITIONS_Y
     points, areas = sample_slab_planes(
         fluid, grids.domain, positions, 64, np.random.default_rng(0)
     )
     bounds = np.asarray(geometry.bounds, float).reshape(3, 2)
-    # five planes: the fifth sits 0.35 m upstream of the doors, where the last 1.4 m of the room
-    # would otherwise be enforced only by the unnormalised global flux term
-    assert len(positions) == 5 and positions[-1] == 0.45
-    assert points.shape == (5, 64, 3)
+    # six planes: four across the room, one 0.35 m upstream of the doors, and a sixth inside the
+    # doorway contraction at DOOR_PLANE_Y + THROAT_DEPTH -- the region where 20 % of the inflow was
+    # measured to disappear, downstream of the fifth plane
+    assert len(positions) == 6 and positions[4] == 0.45
+    assert positions[-1] == DOOR_PLANE_Y + THROAT_DEPTH
+    # the door plane is read from the geometry, not carried as a number that a re-export could move;
+    # the constant keeps four decimals, so 1e-4 m is the precision it was recorded at
+    assert abs(DOOR_PLANE_Y - max(float(p.centre[1]) for p in geometry.doors)) < 1e-4
+    assert points.shape == (6, 64, 3)
     assert len(np.unique(np.round(points[0, :, 1], 6))) == 1, "one plane shares one y"
     for axis in range(3):
         assert points[..., axis].min() >= bounds[axis, 0] - 1e-6
@@ -185,8 +192,8 @@ def test_the_slab_plane_is_one_grid_plane_inside_the_room():
         "the domain's sections are most of the room"
     )
     # The room narrows toward the door wall -- measured at 192x128x64: 47.0 m2 mid-room, 40.3 m2 at
-    # y = 0.48 -- so the fifth plane sits in the throat where the flow converges. That is the tightest
-    # place to state mass conservation, and each plane's area is measured separately for that reason.
+    # y = 0.48 -- so the last two planes sit in the throat where the flow converges. That is the
+    # tightest place to state mass conservation, and each plane's area is measured separately.
     assert areas[-1] < areas[0], areas
 
 
@@ -274,3 +281,141 @@ def test_the_wall_band_used_by_A5_is_inside_the_room():
     for axis in range(3):
         assert points[:, axis].min() >= bounds[axis, 0] - 1e-6, axis
         assert points[:, axis].max() <= bounds[axis, 1] + 1e-6, axis
+
+
+def test_the_jet_stratum_reaches_the_door_wall():
+    """A 5 m cone stopped at y = 3.84 m and left the throat -- where 30 % of the mass vanishes -- bare.
+
+    The reach is measured from the inlet plane to the fluid's far wall, so a jet-only draw has to span
+    most of the room's own height. Measuring it from the fluid's span instead (`max_y - min_y`)
+    overshoots the far wall by the gap between the window plane and the bounding box.
+    """
+    geo, grids, fluid = _scene()
+    sample = sample_interior(
+        3_000,
+        grids.mask,
+        fluid,
+        geo,
+        np.random.default_rng(7),
+        mix=(0.0, 1.0, 0.0, 0.0),
+    )
+    assert set(np.unique(sample.stratum)) == {"jet"}
+    ys = np.asarray(grids.domain.origin, float)[1] + np.arange(fluid.shape[1]) * float(
+        grids.domain.spacing[1]
+    )
+    occupied = fluid.any(axis=(0, 2))
+    extent = float(ys[occupied].max() - ys[occupied].min())
+    span = float(sample.points[:, 1].max() - sample.points[:, 1].min())
+    assert span > 0.80 * extent, (span, extent)
+
+
+@lru_cache(maxsize=1)
+def _production_scene():
+    geo = load_geometry(GEOMETRY_DIR)
+    grids = build_grids(geo, dims=(192, 128, 64))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))
+    return geo, grids, fluid
+
+
+def _stratum_volumes(geo, grids, fluid) -> dict:
+    """Each stratum's share of the fluid voxels, from the geometry -- not from the sampler.
+
+    Independent of `sample_interior` on purpose: the point of the ratio is to catch a stratum whose
+    reach or band was silently redefined, and a check that asks the sampler what it covers cannot.
+    """
+    import numpy as np
+
+    from training.rans_train import DOOR_RADIUS, EDGE_BAND, EDGE_DEPTH, JET_HALF_ANGLE
+
+    grid = grids.domain
+    origin = np.asarray(grid.origin, float)
+    spacing = np.asarray(grid.spacing, float)
+    centres = origin + np.argwhere(fluid) * spacing
+    ys = origin[1] + np.arange(fluid.shape[1]) * float(spacing[1])
+    occupied = fluid.any(axis=(0, 2))
+    inlet_y = max(float(patch.centre[1]) for patch in geo.inlets)
+    reach = max(inlet_y - float(ys[occupied].min()), 1.0)
+
+    jet = np.zeros(len(centres), bool)
+    for patch in geo.inlets:
+        relative = centres - patch.centre
+        depth = relative @ patch.inward_normal
+        radial = np.linalg.norm(relative - depth[:, None] * patch.inward_normal, axis=1)
+        jet |= (
+            (depth >= 0.0)
+            & (depth <= reach)
+            & (radial <= depth * np.tan(JET_HALF_ANGLE))
+        )
+
+    door = np.zeros(len(centres), bool)
+    for patch in geo.doors:
+        centre = patch.centre + 0.3 * patch.inward_normal
+        door |= np.linalg.norm(centres - centre, axis=1) <= DOOR_RADIUS
+
+    edge = np.zeros(len(centres), bool)
+    for patch in geo.inlets + geo.doors:
+        off_plane = np.abs(centres[:, patch.axis] - patch.plane)
+        low, high = patch.aperture_low, patch.aperture_high
+        inside = np.ones(len(centres), bool)
+        margin = np.full(len(centres), np.inf)
+        for axis in range(3):
+            if axis == patch.axis:
+                continue
+            inside &= (centres[:, axis] >= low[axis]) & (centres[:, axis] <= high[axis])
+            margin = np.minimum(
+                margin,
+                np.minimum(centres[:, axis] - low[axis], high[axis] - centres[:, axis]),
+            )
+        in_band = (off_plane >= EDGE_DEPTH[0]) & (off_plane <= EDGE_DEPTH[1])
+        edge |= inside & in_band & (margin <= EDGE_BAND)
+
+    total = float(len(centres))
+    return {
+        "jet": float(jet.sum()) / total,
+        "door": float(door.sum()) / total,
+        "edge": float(edge.sum()) / total,
+        # the bulk absorbs what the other two cover: the strata overlap, so 1 - jet is not it
+        "bulk": float((~(jet | door)).sum()) / total,
+    }
+
+
+def test_every_stratum_gets_a_share_of_the_points_near_its_share_of_the_volume():
+    """A reach or a band redefines what a stratum *is*, and the mix then silently under-samples it.
+
+    Measured on this export at 192x128x64 (1 067 194 fluid voxels): jet 45.3 %, door ball 19.9 %,
+    edge band 0.5 %, bulk 49.1 % of the fluid. Against the 30/35/25/10 mix that is 0.77x / 1.26x /
+    21x / 0.61x -- the door ball takes parity plus because the measured defect is inside it, the bulk
+    pays because it is quiescent, and the edge band is deliberately over-sampled.
+    """
+    geo, grids, fluid = _production_scene()
+    shares = _stratum_volumes(geo, grids, fluid)
+    mix = {"bulk": 0.30, "jet": 0.35, "door": 0.25, "edge": 0.10}
+    ratio = {name: mix[name] / shares[name] for name in mix}
+    for name, measured in (("jet", 0.77), ("door", 1.26), ("bulk", 0.61)):
+        assert abs(ratio[name] - measured) < 0.20 * measured, (
+            name,
+            ratio[name],
+            shares,
+        )
+    assert ratio["edge"] > 5.0, ("the band is a sliver of the volume", ratio["edge"])
+
+
+def test_the_time_warp_puts_the_median_where_the_turnover_says():
+    """Window 1 is 0.8 turnovers and stays uniform; window 3 is 12 and warps to p = 3."""
+    import numpy as np
+
+    from training.rans_train import TAU_WARP, tau_power, warped_tau
+
+    for window, median in ((1, 0.5), (2, 0.25), (3, 0.125)):
+        power = tau_power(window)
+        assert power == TAU_WARP[window - 1]
+        draws = warped_tau(np.random.default_rng(window), 40_000, power)
+        assert draws.shape == (40_000, 1)
+        assert draws.min() >= 0.0 and draws.max() <= 1.0
+        assert abs(float(np.median(draws)) - median) < 0.02, (window, np.median(draws))
+    for bad in (0, 4, -1):
+        try:
+            tau_power(bad)
+        except ValueError:
+            continue
+        raise AssertionError("tau_power accepted window %r" % (bad,))

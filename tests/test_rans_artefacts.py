@@ -288,6 +288,52 @@ def test_the_boundary_budget_is_per_step_not_per_parameter_vector():
     ] == pytest.approx(3200, rel=0.02)
 
 
+def test_every_tau_draw_in_a_step_carries_the_window_warp():
+    """Window 3 spans 12 turnovers, so a uniform tau draw mostly supervises a settled field.
+
+    Every draw of a transient step is warped with the same ``p``: the interior rows, the boundary rows
+    and the sealed panes, which are a fourth draw of their own. Leaving the panes uniform while the
+    rest are warped supervises them at instants the rest of the batch never visits.
+    """
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    network = _network()
+
+    def batch_for(window: int):
+        stage = Stage(
+            label="window %d" % window,
+            window=window,
+            iterations=1,
+            lr=5e-4,
+            transient=True,
+            parameterised=False,
+            points=SampleConfig(400, 8, 6, 8),
+        )
+        return make_batch(
+            network,
+            mask,
+            geometry,
+            grids,
+            fluid,
+            scales,
+            stage,
+            np.random.default_rng(3),
+            None,
+        )
+
+    # window 1 is 0.8 turnovers: uniform, so the median draw is 0.5
+    assert 0.45 < float(batch_for(1).interior[:, 3].median()) < 0.55
+    batch = batch_for(3)
+    interior = float(batch.interior[:, 3].median())
+    assert interior < 0.30, interior  # p = 3 puts the median at 0.125
+    closed = batch.closed
+    assert closed is not None
+    assert abs(float(closed[:, 3].median()) - interior) < 0.15, (
+        float(closed[:, 3].median()),
+        interior,
+    )
+
+
 def test_a_float32_network_gets_an_all_float32_batch():
     """The MPS path: one float64 tensor here fails at the first frame_weight_rows subtraction."""
     geometry, scales, grids, fluid = _scene()

@@ -2,7 +2,7 @@
 
 Run:
     .venv/bin/python training/rans_train.py --tag baseline
-    .venv/bin/python training/rans_train.py --smoke           # 20 steps per stage, tiny batch
+    .venv/bin/python training/rans_train.py --smoke           # 10 steps per stage at 96x64x32
 """
 
 from __future__ import annotations
@@ -96,7 +96,9 @@ class RunConfig:
     balance_temperature: float = 1.0
     balance_enabled: bool = True
     floor_continuity: float = 5.0  # minimum weight; 0 disables the floor
-    floor_flux: float = 0.0  # the unnormalised twin of door_flux; the floor lives on that one now
+    floor_flux: float = (
+        0.0  # the unnormalised twin of door_flux; the floor lives on that one now
+    )
     floor_door_flux: float = 3.0
     floor_slab_flux: float = 3.0
     # stage schedule (iterations) -- 30 000 in total, weighted toward the three transient windows
@@ -824,7 +826,6 @@ class FluidMask(nn.Module):
 # Sampling (Phase 4)
 # ---------------------------------------------------------------------------
 
-JET_REACH = 5.0  # m, how far a window jet is resolved
 JET_HALF_ANGLE = np.deg2rad(16.0)  # half angle of the jet cone
 DOOR_RADIUS = 3.0  # m, the ball around a door centre
 EDGE_BAND = 0.15  # m, how far in-plane from an opening's perimeter
@@ -833,15 +834,57 @@ EDGE_DEPTH = (
     0.40,
 )  # m, how far off the plane -- measured, see the note in `edges`
 
+# The jet's reach is not a constant: `sample_interior` measures it from the inlet plane to the
+# fluid's far wall. A 5 m cone stopped at y = 3.84 m and left the four metres in front of the doors
+# -- where 30 % of the mass disappears -- with no jet-stratum points at all.
 
-SLAB_POSITIONS_Y: Tuple[float, ...] = (7.5, 5.5, 3.5, 1.5, 0.45)
+DOOR_PLANE_Y = (
+    0.0946  # m, the plane the two doors sit on (`patch.centre[1]` of this export)
+)
+THROAT_DEPTH = 0.15  # m, how far upstream of it the sixth slab plane sits
+SLAB_POSITIONS_Y: Tuple[float, ...] = (
+    7.5,
+    5.5,
+    3.5,
+    1.5,
+    0.45,
+    DOOR_PLANE_Y + THROAT_DEPTH,
+)
 """The interior y-planes the slab-flux residual integrates over, in metres.
 
-Four of them span the room; the fifth sits 0.35 m upstream of the door threshold (the doors themselves
-are at y = -0.003 .. 0.095). Without it the last interior statement is at y = 1.5 m, and the final
-1.4 m would be enforced only by the global flux term, which is unnormalised and therefore about 200x
-smaller than slab_flux under the same weight floor.
+Four of them span the room and a fifth sits 0.35 m upstream of the door threshold. The sixth is
+inside the doorway contraction, `DOOR_PLANE_Y + THROAT_DEPTH` = 0.2446 m: measured on the 20 000-step
+field, 20 % of the inflow -- 4.55 m3/s -- disappears between y = 0.48 and the door plane, downstream
+of the fifth plane, where only the unnormalised global flux term was left to object.
+
+That value is the physical one, not the snapped one. `sample_slab_planes` takes the nearest grid
+plane: on the production grid (origin_y -0.471, dy 0.0794) it is j = 9 at y = 0.2433; on the smoke
+grid (dy 0.1601) it is j = 4 at y = 0.1690, the lowest plane the eroded fill holds.
 """
+
+# One tau draw for every row of a step, warped by the window's turnover count: window 1 is 0.8
+# turnovers of the only genuinely unsteady part of the run and keeps a uniform draw, window 3 is 12
+# and puts half its points in the first 1/8 of its span. p = 3 is a judgement (the fallback is
+# (1.0, 2.0, 2.0)); the medians are 0.5 / 0.25 / 0.125.
+TAU_WARP: Tuple[float, ...] = (1.0, 2.0, 3.0)
+
+
+def tau_power(window: int) -> float:
+    """Warp exponent for a transient window (1, 2, 3). 1.0 means a uniform draw."""
+    if window < 1 or window > len(TAU_WARP):
+        raise ValueError(
+            "no time window %r: the transient windows are 1..%d"
+            % (window, len(TAU_WARP))
+        )
+    return float(TAU_WARP[window - 1])
+
+
+def warped_tau(rng: np.random.Generator, count: int, power: float) -> np.ndarray:
+    """``count`` draws of tau in [0, 1], density proportional to tau**(1/power - 1).
+
+    power = 2 puts the median draw at tau = 0.25; power = 3 puts it at 0.125.
+    """
+    return rng.random((count, 1)) ** power
 
 
 @dataclass(frozen=True)
@@ -895,18 +938,24 @@ def sample_interior(
     fluid: np.ndarray,
     geometry: Geometry,
     rng: np.random.Generator,
-    mix: Tuple[float, float, float, float] = (0.45, 0.30, 0.15, 0.10),
+    mix: Tuple[float, float, float, float] = (0.30, 0.35, 0.25, 0.10),
 ) -> InteriorSample:
     """(n, 3) metres inside the fluid, stratified as the spec requires.
 
-    45 % uniform over the fluid voxels, 30 % inside the six inlet jet cones (5 m reach, 16 deg half
-    angle), 15 % within 3 m of a door centre on the room side, 10 % within 0.15 m of an inlet or door
-    perimeter **in-plane** and 0.10-0.40 m off its plane. That last band is measured, not chosen: the
-    domain is the eroded fill, so it starts about one voxel inside every wall, and a point 0.05 m
-    below the glass plane is in the rind the erosion removed -- measured, the edge stratum delivered
-    0.4 % of its share instead of 10 % before the normal offset was moved out of the rind. Every stratum is drawn with generous over-sampling and then filtered to the fluid;
-    anything that cannot deliver its share after that is topped up from the uniform pool **and
-    logged**, because silence here is how a run ends up with 100 % bulk points.
+    30 % uniform over the fluid voxels, 35 % inside the six inlet jet cones (16 deg half angle, out to
+    the far wall), 25 % within 3 m of a door centre on the room side, 10 % within 0.15 m of an inlet
+    or door perimeter **in-plane** and 0.10-0.40 m off its plane. The mix follows the measured volumes
+    at full reach on 192x128x64 -- jet 45.3 %, door ball 19.9 %, edge band 0.5 %, bulk 49.1 % -- so
+    jet/door/bulk get 0.77x / 1.26x / 0.61x of their shares. The door ball takes parity **plus**
+    because the measured defect is entirely in y < 3, which is its region; the bulk is quiescent,
+    which is why it is the one that pays.
+
+    That last band is measured, not chosen: the domain is the eroded fill, so it starts about one
+    voxel inside every wall, and a point 0.05 m below the glass plane is in the rind the erosion
+    removed -- measured, the edge stratum delivered 0.4 % of its share instead of 10 % before the
+    normal offset was moved out of the rind. Every stratum is drawn with generous over-sampling and
+    then filtered to the fluid; anything that cannot deliver its share after that is topped up from
+    the uniform pool **and logged**, because silence here is how a run ends up with 100 % bulk points.
     """
     if abs(sum(mix) - 1.0) > 1e-9:
         raise ValueError(f"the stratum mix must sum to 1, got {mix}")
@@ -921,6 +970,14 @@ def sample_interior(
         pick = rng.integers(0, len(voxels), size=count)
         return centres[pick] + (rng.random((count, 3)) - 0.5) * spacing
 
+    # The jet runs to the far wall, measured from the inlet plane rather than from the fluid's own
+    # span: the window plane sits 0.22 m inside the bounding box, so `max_y - min_y` overshoots the
+    # far wall and the points it loses come back as top-ups.
+    ys = origin[1] + np.arange(fluid.shape[1]) * spacing[1]
+    occupied = fluid.any(axis=(0, 2))
+    inlet_y = max(float(patch.centre[1]) for patch in geometry.inlets)
+    reach = max(inlet_y - float(ys[occupied].min()), 1.0)
+
     def jets(count: int) -> np.ndarray:
         # a list, not tuple[ndarray]: indexing a tuple of Patch with an index array would ask Patch
         # to be iterable, which it is not
@@ -928,7 +985,7 @@ def sample_interior(
         patch = [geometry.inlets[int(index)] for index in pick]
         centre = np.stack([item.centre for item in patch])
         inward = np.stack([item.inward_normal for item in patch])
-        depth = JET_REACH * np.sqrt(rng.random(count))
+        depth = reach * np.sqrt(rng.random(count))
         radius = depth * np.tan(JET_HALF_ANGLE) * np.sqrt(rng.random(count))
         angle = rng.random(count) * 2.0 * np.pi
         first = np.stack([_in_plane_basis(item.inward_normal)[0] for item in patch])
@@ -3291,10 +3348,13 @@ def make_batch(
     # tau is a coordinate, not a constant. Pinning the interior to tau = 0.5 supervised the transient
     # PDE at one instant only, while the IC handoff, every snapshot and every audit query tau = 1 --
     # a slice the interior residual never saw. The steady stage has no time variation at all, so it is
-    # trained (and evaluated) at tau = 1, not at random.
+    # trained (and evaluated) at tau = 1, not at random. Within a transient window the draw is warped
+    # by that window's turnover count: window 3 spans 12 turnovers, so a uniform draw spends most of
+    # its points on a field that stopped moving, while window 1 is 0.8 turnovers and stays uniform.
     if stage.transient:
-        tau_interior = rng.random((len(sampled.points), 1))
-        tau_window = rng.random((batch_mu, 1))
+        power = tau_power(stage.window)
+        tau_interior = warped_tau(rng, len(sampled.points), power)
+        tau_window = warped_tau(rng, batch_mu, power)
     else:
         tau_interior = np.ones((len(sampled.points), 1))
         tau_window = np.ones((batch_mu, 1))
@@ -3371,9 +3431,11 @@ def make_batch(
     )
     # same time and parameter rows as everything else in the step: the panes are walls at every
     # instant and at every window speed, so querying them at tau = 0.5 alone left two of the three
-    # transient stages and the whole steady sweep unsupervised on the sealed surfaces
+    # transient stages and the whole steady sweep unsupervised on the sealed surfaces. The warp is the
+    # step's own: leaving these rows uniform while the interior and boundary ones are warped would
+    # supervise the panes at instants the rest of the batch never visits.
     closed_tau = (
-        rng.random((len(closed_points), 1))
+        warped_tau(rng, len(closed_points), tau_power(stage.window))
         if stage.transient
         else np.ones((len(closed_points), 1))
     )
@@ -3869,7 +3931,9 @@ def audit_field(
     for patch in geometry.inlets:
         points = sample_patch(patch, samples, rng)
         frame = frame_weight(points, patch, scales.delta_frame).ravel()
-        imposed += patch.area * 0.5 * (scales.u_max / scales.u_ref) * float(frame.mean())
+        imposed += (
+            patch.area * 0.5 * (scales.u_max / scales.u_ref) * float(frame.mean())
+        )
     numbers["A9_door_throughflow_ratio"] = (
         float(outflow / imposed) if imposed else float("nan")
     )
