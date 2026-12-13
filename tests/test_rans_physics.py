@@ -461,3 +461,88 @@ def test_each_slab_point_carries_its_own_mu_and_tau():
     assert np.allclose(
         taus.reshape(batch_mu, per_plane), np.repeat(tau_window, per_plane, axis=1)
     )
+
+
+def test_door_throughflow_is_zero_when_the_doors_carry_the_inflow():
+    """A door field that passes exactly q_in must give a zero residual, for every mu."""
+    import torch
+
+    from training.rans_train import door_throughflow
+
+    batch_mu, n_doors, per_door = 3, 2, 8
+    areas = torch.tensor([1.0] * 6 + [0.5, 0.5])
+    outward = torch.tensor([[0.0, -1.0, 0.0], [0.0, -1.0, 0.0]])
+    l_ref = 2.0
+    q_in = torch.tensor([0.25, 0.5, 0.75])
+    tilde = areas[-n_doors:] / l_ref**2
+    q_ref = float(tilde.sum())
+    uvw = torch.zeros(batch_mu, n_doors, per_door, 3)
+    uvw[..., 1] = -(q_in / tilde.sum()).reshape(-1, 1, 1)
+    zero = door_throughflow(uvw, outward, areas, l_ref, q_in, q_ref)
+    assert zero.shape == (batch_mu, 1)
+    assert torch.allclose(zero, torch.zeros_like(zero), atol=1e-6), zero
+    # Half the throughflow is a one-signed deficit of half the IMPOSED inflow, which is the statement
+    # the term makes. The expectation is computed from q_in and q_ref, not typed: the plan's "about
+    # -0.5" band assumed one q_in for every mu, and this test's three mu vectors span 0.25 .. 0.75
+    # (a factor of three), so -0.5 / -1.0 / -1.5 is the same arithmetic read correctly.
+    half = door_throughflow(uvw * 0.5, outward, areas, l_ref, q_in, q_ref)
+    expected = -0.5 * q_in.reshape(-1, 1) / float(q_ref)
+    assert torch.allclose(half, expected, atol=1e-6), (half, expected)
+    assert bool((half < 0).all()), "a deficit is one-signed, never an overshoot of the other sign"
+
+
+def test_window_inflow_counts_every_window_and_scales_with_mu():
+    """q_in is the imposed inflow: q_ref is the closed form, and the inflow is linear in mu."""
+    import numpy as np
+    import torch
+    from dataclasses import replace
+
+    from training.rans_train import (
+        FluidMask,
+        ModifiedFourierNet,
+        RunConfig,
+        build_grids,
+        fluid_seeds,
+        fluid_voxels,
+        load_geometry,
+        make_batch,
+        plan_stages,
+        reference_scales,
+        window_inflow,
+    )
+
+    config = RunConfig()
+    geometry = load_geometry(config.geometry_dir)
+    scales = reference_scales(geometry, config.u_max, config.nu, config.window_edges)
+    grids = build_grids(geometry, dims=(96, 64, 32), pad=0.05, smooth_voxels=1.0)
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    stage = plan_stages(config)[3]  # the steady, parameterised stage
+    batch = make_batch(
+        ModifiedFourierNet(width=16, layers=2),
+        FluidMask(grids.mask, 0.12),
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(0),
+        None,
+        batch_mu=4,
+    )
+    # a flat taper, so c_k = 1 and the test reads mu and the areas alone
+    frame = torch.ones(batch.windows.shape[:3]).unsqueeze(-1)
+    ramp = torch.ones(batch.windows.shape[0])
+    q_in, q_ref = window_inflow(batch, scales, frame, ramp)
+    assert q_in.shape == (4,) and q_ref > 0.0
+    # Q_REF has the closed form A_OUT / L_REF**2: U_MAX/U_REF == A_OUT/A_IN identically
+    a_out = sum(patch.area for patch in geometry.doors)
+    assert abs(q_ref - a_out / scales.l_ref**2) < 1e-9, (q_ref, a_out / scales.l_ref**2)
+    # linear in mu: doubling every parameter vector doubles the inflow
+    doubled, same_ref = window_inflow(
+        replace(batch, mu=2.0 * batch.mu), scales, frame, ramp
+    )
+    assert torch.allclose(doubled, 2.0 * q_in), (q_in, doubled)
+    assert abs(same_ref - q_ref) < 1e-12, "q_ref carries no mu, by construction"
+    # and zero at mu = 0, which is the quiescent anchor the audit scores as A3
+    silent, _ = window_inflow(replace(batch, mu=torch.zeros_like(batch.mu)), scales, frame, ramp)
+    assert torch.allclose(silent, torch.zeros_like(silent))

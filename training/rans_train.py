@@ -96,7 +96,8 @@ class RunConfig:
     balance_temperature: float = 1.0
     balance_enabled: bool = True
     floor_continuity: float = 5.0  # minimum weight; 0 disables the floor
-    floor_flux: float = 3.0
+    floor_flux: float = 0.0  # the unnormalised twin of door_flux; the floor lives on that one now
+    floor_door_flux: float = 3.0
     floor_slab_flux: float = 3.0
     # stage schedule (iterations) -- 30 000 in total, weighted toward the three transient windows
     # (22 000, 73.3 %). The steady stage inherits their spatial structure and only varies mu, so the
@@ -2308,6 +2309,35 @@ def flux_residual(
     return inflow - outflow
 
 
+def door_throughflow(
+    uvw_doors: torch.Tensor,
+    outward: torch.Tensor,
+    areas_m2: torch.Tensor,
+    l_ref: float,
+    q_in: torch.Tensor,
+    q_ref: float,
+) -> torch.Tensor:
+    """(B,1): the doors' net outflow less the inflow the windows were told to supply, over q_ref.
+
+    ``uvw_doors`` is (B, 2, Q, 3) -- the rows ``door_residual`` already evaluates -- ``outward`` (2, 3),
+    ``areas_m2`` (8,) in square metres with the doors last, ``q_in`` (B,) from :func:`window_inflow`.
+
+    Why this exists. ``flux`` states the same balance but unnormalised, so its gradient at a residual
+    of 7.7e-3 is 1/q_ref^2 = 201 times weaker than ``slab_flux``'s at the same size: the optimiser
+    keeps the air down to y = 0.45 (the last plain slab) and lets it evaporate in the final 40 cm,
+    where the doors offer only a traction condition. Measured on the 20 000-step field, 20 % of the
+    inflow is lost between y = 0.48 and the door plane and 30 % in the last 2 m.
+
+    Normalised by ``q_ref`` so a stage-start residual is O(1), like ``slab_flux``.
+    """
+    n_doors = uvw_doors.shape[1]
+    tilde = areas_m2[-n_doors:].reshape(1, n_doors) / float(l_ref) ** 2
+    net_out = (
+        tilde * (uvw_doors * outward.reshape(1, n_doors, 1, 3)).sum(-1).mean(dim=2)
+    ).sum(dim=1, keepdim=True)
+    return (net_out - q_in.reshape(-1, 1)) / float(q_ref)
+
+
 def initial_condition(field: Field, previous: torch.Tensor) -> torch.Tensor:
     """``R_IC`` (N,3) = u(tau=0) - u_prev.
 
@@ -2438,10 +2468,11 @@ LossKey = Literal[
     "doors",
     "flux",
     "slab_flux",
+    "door_flux",
     "sealed",
     "ic",
 ]
-"""The nine term names, as a type: a bare ``str`` key is how a typo becomes a silent 0.0 weight."""
+"""The ten term names, as a type: a bare ``str`` key is how a typo becomes a silent 0.0 weight."""
 
 LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_x",
@@ -2452,6 +2483,7 @@ LOSS_KEYS: Tuple[LossKey, ...] = (
     "doors",
     "flux",
     "slab_flux",
+    "door_flux",
     "sealed",
     "ic",
 )
@@ -2475,6 +2507,7 @@ class Residuals(TypedDict, total=False):
     doors: "torch.Tensor"  # (N, 3)
     flux: "torch.Tensor"  # (B,)
     slab_flux: "torch.Tensor"  # (S, B)
+    door_flux: "torch.Tensor"  # (B, 1)
     sealed: "torch.Tensor"  # (Nc, 3)
     ic: "torch.Tensor"  # (Nic, 3)
 
@@ -2490,6 +2523,7 @@ class ScalarLosses(TypedDict, total=False):
     doors: "torch.Tensor"
     flux: "torch.Tensor"
     slab_flux: "torch.Tensor"
+    door_flux: "torch.Tensor"
     sealed: "torch.Tensor"
     ic: "torch.Tensor"
 
@@ -2568,6 +2602,7 @@ class StepRow(TypedDict, total=False):
     doors: float
     flux: float
     slab_flux: float
+    door_flux: float
     sealed: float
     ic: float
 
@@ -2612,6 +2647,8 @@ def scalar_losses(residuals: Residuals, stage: Stage) -> TermTensors:
         losses["windows"] = residuals["windows"].abs().sum(dim=1).mean()
     if "doors" in residuals:
         losses["doors"] = residuals["doors"].abs().sum(dim=1).mean()
+    if "door_flux" in residuals:
+        losses["door_flux"] = residuals["door_flux"].pow(2).mean()
     if "flux" in residuals:
         losses["flux"] = residuals["flux"].pow(2).mean()
     if "slab_flux" in residuals:
@@ -2837,6 +2874,35 @@ def interior_residuals(
     }
 
 
+def window_inflow(
+    batch: Batch, scales: Scales, frame: torch.Tensor, ramp: torch.Tensor
+) -> Tuple[torch.Tensor, float]:
+    """(q_in (B,), q_ref float): the inflow the window boundary condition imposes, per mu vector.
+
+    ``q_in`` is ``sum_k (U_max/U_ref) * ramp * mu_k * c_k * A~_k`` with ``c_k`` the taper the target
+    already carries (the mean of ``frame`` over that window's rows) and ``A~ = A / L_ref^2``. ``q_ref``
+    is the same sum with ``mu_k`` and the ramp at 1, so ``q_in / q_ref`` is O(1) and a residual divided
+    by it has a gradient 1/q_ref^2 = 201 times the unnormalised one.
+
+    One implementation, because two of them drift: the slab term and the door throughflow must state
+    the same inflow or the loss asks the room to carry two different amounts of air.
+    """
+    batch_mu, n_windows, per_window = batch.windows.shape[:3]
+    c_k = frame.reshape(batch_mu, n_windows, per_window).mean(dim=2)
+    tilde_inlet = (batch.areas_m2[:n_windows] / float(scales.l_ref) ** 2).reshape(
+        1, n_windows
+    )
+    q_in = (
+        (scales.u_max / scales.u_ref)
+        * ramp.reshape(-1, 1)
+        * (batch.mu * c_k * tilde_inlet)
+    ).sum(dim=1)
+    q_ref = float((batch.areas_m2[:n_windows] / float(scales.l_ref) ** 2).sum()) * (
+        scales.u_max / scales.u_ref
+    )
+    return q_in, q_ref
+
+
 def boundary_residuals(
     model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales, stage: Stage
 ) -> Residuals:
@@ -2924,6 +2990,24 @@ def boundary_residuals(
         scales.l_ref,
     )
 
+    # The imposed inflow, once, for both mass statements below. ``ramp_b`` is (B,), not the window
+    # rows' (N, 1) ``ramp``: passing that one broadcasts silently into a q_in of the wrong length.
+    tau_b = batch.windows[:, 0, 0, 3]
+    ramp_b = torch.tanh(5.0 * tau_b) if stage.window == 1 else torch.ones_like(tau_b)
+    q_in, q_ref = window_inflow(batch, scales, frame, ramp_b)
+
+    # The doors must pass what the windows were TOLD to supply. ``flux`` balances the two MEASURED
+    # sides, so a field that under-delivers at both ends could satisfy it; this one cannot be evaded
+    # that way, and it is the statement the throat is currently missing.
+    residuals["door_flux"] = door_throughflow(
+        door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
+        batch.outward,
+        batch.areas_m2,
+        scales.l_ref,
+        q_in,
+        q_ref,
+    )
+
     if batch.slabs is not None and batch.slab_areas is not None:
         n_slabs, _, per_slab, _ = batch.slabs.shape
         # transient=False: the slab residual uses uvw alone. Passing the stage's transient flag would
@@ -2936,21 +3020,6 @@ def boundary_residuals(
             False,
             need_jacobian=False,
             need_laplacian=False,
-        )
-        tau_b = batch.windows[:, 0, 0, 3]
-        ramp_b = (
-            torch.tanh(5.0 * tau_b) if stage.window == 1 else torch.ones_like(tau_b)
-        )
-        # c_k per window, from the taper already applied to the target: (B, 6)
-        c_k = frame.reshape(batch_mu, n_windows, per_window).mean(dim=2)
-        tilde_inlet = (batch.areas_m2[:6] / scales.l_ref**2).reshape(1, 6)
-        q_in = (
-            (scales.u_max / scales.u_ref)
-            * ramp_b.reshape(-1, 1)
-            * (batch.mu * c_k * tilde_inlet)
-        ).sum(dim=1)
-        q_ref = float((batch.areas_m2[:6] / scales.l_ref**2).sum()) * (
-            scales.u_max / scales.u_ref
         )
         residuals["slab_flux"] = slab_flux_residual(
             slab_field.uvw.reshape(n_slabs, batch_mu, per_slab, 3),
@@ -4371,6 +4440,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "continuity": cfg.floor_continuity,
             "flux": cfg.floor_flux,
             "slab_flux": cfg.floor_slab_flux,
+            "door_flux": cfg.floor_door_flux,
         }
         balancer = LossBalancer(
             keys,
@@ -4467,7 +4537,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log.info(
                     "Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
                     "cont %.1e | win %.1e door %.1e seal %.1e flux %.1e slab %.1e "
-                    "ic %.1e | "
+                    "dflux %.1e ic %.1e | "
                     "lr %.2e | %.2f s/step | ETA %s",
                     index + 1,
                     stage.label,
@@ -4483,6 +4553,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     row.get("sealed", 0.0),
                     row.get("flux", 0.0),
                     row.get("slab_flux", 0.0),
+                    row.get("door_flux", 0.0),
                     row.get("ic", 0.0),
                     scheduler.get_last_lr()[0],
                     rate,

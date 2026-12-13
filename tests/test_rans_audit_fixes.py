@@ -233,6 +233,26 @@ def test_the_startup_ramp_belongs_to_window_one_only():
     assert first["windows"].abs().mean() != later["windows"].abs().mean()
 
 
+def test_the_door_throughflow_reaches_the_loss():
+    """A residual that exists but never reaches ``scalar_losses`` gets no gradient at all.
+
+    That is the failure mode this term was added to avoid twice over: a key missing from ``LossKey``
+    fails ``ty``, a residual missing from the loss logs as absent and trains nothing.
+    """
+    from training.rans_train import boundary_residuals, scalar_losses
+
+    stage = _stage(1, True, False)  # window 1 is not parameterised, so batch_mu = 1
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    residuals = boundary_residuals(model, mask, _batch(stage), scales, stage)
+    assert residuals["door_flux"].shape == (1, 1)
+    terms = scalar_losses(residuals, stage)
+    assert "door_flux" in terms and terms["door_flux"].requires_grad
+    assert "flux" in terms, "the unnormalised term keeps working; only its floor dropped to 0"
+
+
 def test_every_audit_is_archived_with_six_digit_iterations(tmp_path):
     """`%06d` of 5 000 is audit_005000.json -- six characters, matching iter_%06d.png.
 

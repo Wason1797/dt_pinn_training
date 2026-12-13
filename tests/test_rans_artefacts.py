@@ -121,8 +121,11 @@ def test_every_stage_of_the_plan_carries_the_sealed_term():
         assert "sealed" in stage_keys(stage)
     transient = stage_keys(plan_stages(RunConfig())[0])
     steady = stage_keys(plan_stages(RunConfig())[3])
-    # ten terms in a transient stage: the nine physics terms plus the interior slab flux
-    assert len(transient) == len(LOSS_KEYS) == 10
+    # ten terms in a transient stage: the nine physics terms, the interior slab flux and the door
+    # throughflow. The count is pinned to LOSS_KEYS, so adding a term means editing both -- which is
+    # the point: a key that never reaches the loss trains nothing.
+    assert len(transient) == len(LOSS_KEYS) == 11
+    assert "door_flux" in transient
     assert "slab_flux" in transient
     # the steady stage drops exactly the initial-condition term and nothing else
     assert len(steady) == len(transient) - 1 and "ic" not in steady
