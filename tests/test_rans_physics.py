@@ -488,7 +488,9 @@ def test_door_throughflow_is_zero_when_the_doors_carry_the_inflow():
     half = door_throughflow(uvw * 0.5, outward, areas, l_ref, q_in, q_ref)
     expected = -0.5 * q_in.reshape(-1, 1) / float(q_ref)
     assert torch.allclose(half, expected, atol=1e-6), (half, expected)
-    assert bool((half < 0).all()), "a deficit is one-signed, never an overshoot of the other sign"
+    assert bool((half < 0).all()), (
+        "a deficit is one-signed, never an overshoot of the other sign"
+    )
 
 
 def test_window_inflow_counts_every_window_and_scales_with_mu():
@@ -544,5 +546,7 @@ def test_window_inflow_counts_every_window_and_scales_with_mu():
     assert torch.allclose(doubled, 2.0 * q_in), (q_in, doubled)
     assert abs(same_ref - q_ref) < 1e-12, "q_ref carries no mu, by construction"
     # and zero at mu = 0, which is the quiescent anchor the audit scores as A3
-    silent, _ = window_inflow(replace(batch, mu=torch.zeros_like(batch.mu)), scales, frame, ramp)
+    silent, _ = window_inflow(
+        replace(batch, mu=torch.zeros_like(batch.mu)), scales, frame, ramp
+    )
     assert torch.allclose(silent, torch.zeros_like(silent))

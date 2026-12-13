@@ -250,7 +250,9 @@ def test_the_door_throughflow_reaches_the_loss():
     assert residuals["door_flux"].shape == (1, 1)
     terms = scalar_losses(residuals, stage)
     assert "door_flux" in terms and terms["door_flux"].requires_grad
-    assert "flux" in terms, "the unnormalised term keeps working; only its floor dropped to 0"
+    assert "flux" in terms, (
+        "the unnormalised term keeps working; only its floor dropped to 0"
+    )
 
 
 def test_every_audit_is_archived_with_six_digit_iterations(tmp_path):
@@ -309,6 +311,6 @@ def test_a4_is_dimensionless_and_has_no_length_factor():
     from training.rans_train import a4_from_jacobian
 
     jacobian = torch.zeros(4, 3, 3)
-    jacobian[:, 0, 0] = 2.0                    # du~/dx~ = 2 everywhere
+    jacobian[:, 0, 0] = 2.0  # du~/dx~ = 2 everywhere
     uvw = torch.tensor([[2.0, 0.0, 0.0]] * 4)  # |u~| = 2 everywhere
     assert abs(a4_from_jacobian(jacobian, uvw) - 1.0) < 1e-9
