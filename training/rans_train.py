@@ -61,7 +61,12 @@ class RunConfig:
     # distance grid
     grid_dims: Tuple[int, int, int] = (192, 128, 64)
     grid_pad: float = 0.05
-    grid_smooth_voxels: float = 1.5  # softer voxel-cell derivative jumps near walls
+    # 1.0, not 1.5. Raising it to 1.5 does soften the derivative jumps (smoke A5 0.9745 -> 1.6042)
+    # but it drags the nearest wall into the inlet apertures at the production lattice: the worst
+    # aperture-centre mask goes 0.9508 -> 0.9282 at 192x128x64, and assert_patch_is_open requires
+    # > 0.95, so every production run aborts with "the opening was not cut". The 96x64x32 smoke grid
+    # cannot see it, which is why the change looked safe there.
+    grid_smooth_voxels: float = 1.0  # voxels of Gaussian smoothing on the wall distance
     # network
     n_f: int = 64
     width: int = 256
@@ -4566,8 +4571,10 @@ The cache name used to be the dims alone, so a fix to ``build_distance_grid`` or
 would have loaded the old leaking grid from disk and looked like a no-op: the pre-fix cache reports a
 0.811 fluid fraction where the room allows at most 0.730.
 
-3: ``grid_smooth_voxels`` moved 1.0 -> 1.5, and the cache name carries the dims but not the
-smoothing -- a cache built at 1.0 would be reused and the change would be a no-op.
+3: ``grid_smooth_voxels`` was raised to 1.5 and put back to 1.0 in the same phase, so the *grid
+content* is unchanged from 2 -- but the bump stays. A v2 cache written before the fix reported a
+0.811 fluid fraction where the room allows at most 0.730, and a stale file that is only *probably*
+fine is exactly what this counter exists to rule out. Rebuilding is 7 s.
 """
 
 
