@@ -92,7 +92,9 @@ def test_the_plan_is_three_windows_then_one_steady_stage():
     assert len(stages) == 4
     assert [stage.window for stage in stages] == [1, 2, 3, 0]
     assert [stage.transient for stage in stages] == [True, True, True, False]
-    assert [stage.parameterised for stage in stages] == [False, False, False, True]
+    assert all(stage.parameterised for stage in stages), (
+        "every stage sees mu: 24 000 steps at mu = 0.5 memorised one point and stage 4 unlearned it"
+    )
     assert [stage.iterations for stage in stages] == [12_000, 6_000, 6_000, 8_000]
     assert [stage.lr for stage in stages] == [1e-3, 5e-4, 5e-4, 5e-4]
     assert sum(stage.iterations for stage in stages) == 32_000

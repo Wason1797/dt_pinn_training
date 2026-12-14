@@ -160,6 +160,35 @@ def test_a_transient_stage_still_runs_at_the_half_full_vector():
     assert torch.allclose(batch.interior[:, 4:], torch.full((80, 6), 0.5, dtype=DTYPE))
 
 
+def test_every_stage_samples_the_parameter_box():
+    """Stages 1-3 spent 24 000 steps at mu = 0.5; stage 4 then unlearned it and A6 halved."""
+    from training.rans_train import RunConfig, plan_stages
+
+    stages = plan_stages(RunConfig())
+    assert all(stage.parameterised for stage in stages)
+
+    rng = np.random.default_rng(0)
+    draws = sample_parameters(8, rng)
+    assert (draws.max(axis=1) < 1e-12).any(), "the all-closed anchor"
+    assert (draws.min(axis=1) > 0.80).any(), (
+        "a high-speed corner: 4-5 m/s was never trained"
+    )
+    assert ((draws > 0.05).sum(axis=1) <= 3).any(), "a sparse row"
+    # after the corner row is reserved, the other strata must survive at the default size
+    assert int(np.max((draws > 0.05).sum(axis=1))) == 6, "Sobol rows still fill the box"
+
+
+def test_a_transient_stage_at_the_default_plan_draws_real_parameters():
+    """Window 1 used to run mu = 0.5*1; it now carries the mix like every other stage."""
+    from training.rans_train import RunConfig, plan_stages
+
+    window_one = plan_stages(RunConfig())[0]
+    batch = _batch(window_one, seed=5)
+    interior_mu = batch.interior[:, 4:].detach().cpu().numpy()
+    assert not np.allclose(interior_mu, 0.5), "one parameter vector again"
+    assert float(interior_mu.std()) > 0.05, float(interior_mu.std())
+
+
 # ------------------------------------------------------------------ C-04: the balancer temperature
 
 

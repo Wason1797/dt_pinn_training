@@ -1300,22 +1300,26 @@ def assert_patch_is_open(
 
 
 def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
-    """(n, 6) in [0,1]^6: 70 % Sobol, 20 % sparse (1-3 active inlets), 10 % the all-closed anchor.
+    """(n, 6) in [0,1]^6: Sobol coverage, sparse rows, the all-closed anchor, one high-speed corner.
 
     Sobol for coverage of the six-dimensional box, the sparse stratum because most of the time one
-    or two windows are open, and the all-closed anchor because "no flow" is a state the model has to
-    return exactly zero for (audit A3 depends on it).
+    or two windows are open, the all-closed anchor because "no flow" is a state the model has to
+    return exactly zero for (audit A3 depends on it), and one row near the all-open corner because
+    that is the thinnest part of the box and the part the sweep showed collapsing: Q_win fell from
+    25.24 m3/s at 3 m/s to 3.63 at 5.
     """
     n_sobol = int(round(0.70 * n))
     n_sparse = int(round(0.20 * n))
     n_anchor = n - n_sobol - n_sparse
     # At the default eight vectors the rounding gives 6 + 2 + 0: the anchor stratum vanished
     # entirely, and with it the only examples of "every window closed" -- the state audit A3 exists
-    # to measure. Guarantee one anchor and one sparse row whenever the step has room for them.
+    # to measure. Guarantee one anchor and one sparse row whenever the step has room for them, and
+    # one high-speed corner row out of the Sobol share.
+    n_high = 1 if n >= 4 else 0
     if n >= 3:
-        n_anchor = max(1, n - max(1, n_sparse) - n_sobol)
+        n_anchor = max(1, n_anchor)
         n_sparse = max(1, n_sparse)
-        n_sobol = n - n_sparse - n_anchor
+        n_sobol = max(0, n - n_sparse - n_anchor - n_high)
 
     engine = torch.quasirandom.SobolEngine(
         dimension=6, scramble=True, seed=int(rng.integers(0, 2**31 - 1))
@@ -1334,7 +1338,12 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
         sparse[row, chosen] = 0.2 + 0.8 * rng.random(active)
 
     anchor = np.zeros((n_anchor, 6))
-    out = np.concatenate([sobol, sparse, anchor])[:n]
+    high = (
+        rng.uniform(0.80, 1.00, size=(n_high, 6))
+        if n_high
+        else np.zeros((0, 6), dtype=np.float64)
+    )
+    out = np.concatenate([sobol, sparse, anchor, high])[:n]
     # shuffled, so that a caller truncating the tail cannot drop the anchor -- the strata are drawn
     # by kind, not ordered by kind
     rng.shuffle(out, axis=0)
@@ -3385,7 +3394,9 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
                 iterations=int(length),
                 lr=float(lr),
                 transient=index < 3,
-                parameterised=index == 3,
+                # every stage: sampling mu only in stage 4 is what let stages 1-3 memorise
+                # mu = 0.5 over 24 000 steps, and A6 halved when stage 4 finally moved off it
+                parameterised=True,
                 points=budget,
                 nu_floor=float(floors[index]),
             )
