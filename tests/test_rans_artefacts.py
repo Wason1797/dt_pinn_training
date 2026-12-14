@@ -14,6 +14,7 @@ from torch import nn
 from training.rans_train import (
     GEOMETRY_DIR,
     LOSS_KEYS,
+    MODEL_ARCH,
     FluidMask,
     ModifiedFourierNet,
     AuditNumbers,
@@ -687,7 +688,7 @@ def test_a_checkpoint_naming_another_architecture_is_refused_by_name(tmp_path):
         [],
     )
     payload = torch.load(target, map_location="cpu", weights_only=False)
-    assert payload["model_arch"] == "fourier_all_v1", "today's forward pass, named"
+    assert payload["model_arch"] == MODEL_ARCH, "today's forward pass, named"
     payload["model_arch"] = "some_older_arch"
     torch.save(payload, target)
     with pytest.raises(ValueError, match="some_older_arch"):

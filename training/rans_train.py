@@ -1964,7 +1964,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_all_v1"
+MODEL_ARCH = "split_fourier_v2"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -1975,13 +1975,12 @@ a size mismatch three frames inside torch, and the operator's next move is to gu
 
 
 class ModifiedFourierNet(nn.Module):
-    """Spec 5: a trainable Fourier lift, dual gates, six gated 256-wide layers, split heads.
+    """Spec 5: a trainable Fourier lift on space, linear parameters, dual gates, six 256-wide layers.
 
-    The lift is `sin/cos` of `2*pi * features @ frequencies`, with the frequency rows for the three
-    spatial coordinates scaled by ``fourier_spatial`` and the seven parameter rows by
-    ``fourier_parameter``. Two parallel 256-wide streams are computed once from the encoding, and every
-    hidden layer mixes them through a learned gate -- so the network can choose, per layer and per
-    unit, how much Fourier detail to keep.
+    Only the three spatial coordinates go through `sin/cos` of `2*pi * x~ @ frequencies`; tau and the
+    six window parameters are concatenated raw onto the encoding. Two parallel 256-wide streams are
+    computed once from the encoding, and every hidden layer mixes them through a learned gate -- so
+    the network can choose, per layer and per unit, how much Fourier detail to keep.
     """
 
     def __init__(
@@ -1992,24 +1991,29 @@ class ModifiedFourierNet(nn.Module):
         width: int = 256,
         layers: int = 6,
         fourier_spatial: float = 3.0,
+        # unused by the split lift, kept so an older run_config.json still constructs a RunConfig
+        # and so `main` keeps passing what it always passed
         fourier_parameter: float = 0.5,
         seed: int = 0,
     ) -> None:
         super().__init__()
+        del fourier_parameter
         generator = torch.Generator().manual_seed(int(seed))
-        frequencies = torch.empty(in_features, n_f)
-        frequencies[:3] = (
-            torch.rand(3, n_f, generator=generator) * 2 - 1
+        # Space only. The seven parameter columns (tau, mu_1..mu_6) enter LINEARLY below: a trainable
+        # frequency above 0.25 bends sin(2*pi*f*mu) downward as mu -> 1, which inverts "faster inlet,
+        # more air" -- measured Q_win 25.24 -> 13.96 -> 3.63 m3/s from 3 to 5 m/s.
+        frequencies = (
+            torch.rand(3, n_f, generator=generator) * 2.0 - 1.0
         ) * fourier_spatial
-        frequencies[3:] = (
-            torch.rand(in_features - 3, n_f, generator=generator) * 2 - 1
-        ) * fourier_parameter
         self.frequencies = nn.Parameter(frequencies)
-        self.gate1 = nn.Linear(2 * n_f, width)
-        self.gate2 = nn.Linear(2 * n_f, width)
+        self.spatial_dims = 3
+        self.param_dims = int(in_features) - self.spatial_dims
+        self.encoded_width = 2 * int(n_f) + self.param_dims
+        self.gate1 = nn.Linear(self.encoded_width, width)
+        self.gate2 = nn.Linear(self.encoded_width, width)
         self.activation1 = AdaptiveGELU(width)
         self.activation2 = AdaptiveGELU(width)
-        self.first = nn.Linear(2 * n_f, width)
+        self.first = nn.Linear(self.encoded_width, width)
         self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
         self.gates = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
         self.velocity = nn.Linear(width, 3)
@@ -2020,9 +2024,16 @@ class ModifiedFourierNet(nn.Module):
         self.width = int(width)
         self.layers = int(layers)
 
+    def encode(self, features: torch.Tensor) -> torch.Tensor:
+        """(N, 10) -> (N, 2*n_f + 7): the periodic lift on space, the parameters verbatim."""
+        angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
+        return torch.cat(
+            [torch.sin(angle), torch.cos(angle), features[:, self.spatial_dims :]],
+            dim=-1,
+        )
+
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        angle = 2.0 * math.pi * features @ self.frequencies
-        encoded = torch.cat([torch.sin(angle), torch.cos(angle)], dim=-1)
+        encoded = self.encode(features)
         stream1 = self.activation1(self.gate1(encoded))
         stream2 = self.activation2(self.gate2(encoded))
         projected = self.first(encoded)

@@ -22,12 +22,18 @@ def test_network_shapes_and_parameter_count():
     assert rans_parameter_count(net) == n_parameters
 
 
-def test_fourier_rows_are_split_between_space_and_parameters():
-    net = ModifiedFourierNet(fourier_spatial=3.0, fourier_parameter=0.5)
-    frequencies = net.frequencies.detach()
-    assert frequencies.shape == (10, net.n_f)
-    assert frequencies[:3].abs().max() <= 3.0
-    assert frequencies[3:].abs().max() <= 0.5
+def test_the_parameter_columns_reach_the_network_unwrapped():
+    """Feed mu through sin/cos and a trainable frequency above 0.25 wraps it: Q_win inverted at 4-5 m/s."""
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2)
+    assert net.frequencies.shape == (3, net.n_f), "space only, not all ten columns"
+    assert net.encoded_width == 2 * net.n_f + 7
+    features = torch.rand(4, 10)
+    encoded = net.encode(features)
+    assert encoded.shape == (4, 2 * net.n_f + 7)
+    assert torch.allclose(encoded[:, -7:], features[:, 3:]), (
+        "tau and the six mu columns must arrive linearly"
+    )
+    assert net(features).shape == (4, 4)
 
 
 def test_the_network_is_smooth_enough_to_differentiate_twice():
