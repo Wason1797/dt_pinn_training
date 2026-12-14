@@ -9,7 +9,7 @@ import torch
 from training.rans_train import (
     DOOR_GRAD_SCALE,
     Field,
-    ModifiedFourierNet,
+    FourierMLP,
     Scales,
     continuity,
     door_residual,
@@ -273,7 +273,7 @@ def test_evaluate_honours_the_flags_and_refuses_the_contradiction():
         spacing=(1.0, 1.0, 1.0),
     )
     mask = FluidMask(grid, delta_wall=0.12)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     features = torch.rand(5, 10, dtype=DTYPE) * 2 - 1
 
     field = evaluate(
@@ -315,7 +315,7 @@ def test_evaluate_zeroes_the_field_on_the_wall():
         spacing=(1.0, 1.0, 1.0),
     )
     mask = FluidMask(grid, delta_wall=0.12)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     features = torch.zeros(4, 10, dtype=DTYPE)
     features[:, 3] = 0.5
     field = evaluate(
@@ -341,7 +341,7 @@ def test_transient_time_is_a_leaf():
         spacing=(1.0, 1.0, 1.0),
     )
     mask = FluidMask(grid, delta_wall=0.12)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     features = torch.rand(6, 10, dtype=DTYPE) * 0.5
     field = evaluate(
         net,
@@ -360,7 +360,7 @@ def test_transient_time_is_a_leaf():
 
 def _gate_fixture():
     """A model with non-zero weights over a mask that is 1 everywhere: only the gate can zero it."""
-    from training.rans_train import DistanceGrid, FluidMask, ModifiedFourierNet
+    from training.rans_train import DistanceGrid, FluidMask, FourierMLP
 
     grid = DistanceGrid(
         values=np.full((16, 16, 16), 1.0, dtype=np.float32),
@@ -369,7 +369,7 @@ def _gate_fixture():
     )
     mask = FluidMask(grid, delta_wall=0.12)
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2)
+    model = FourierMLP(n_f=8, width=16, layers=2)
     for parameter in model.parameters():
         torch.nn.init.normal_(parameter, std=0.5)
     # the physics tests differentiate in float64; runs are float32, but this test is about the gate
@@ -508,7 +508,7 @@ def test_window_inflow_counts_every_window_and_scales_with_mu():
 
     from training.rans_train import (
         FluidMask,
-        ModifiedFourierNet,
+        FourierMLP,
         RunConfig,
         build_grids,
         fluid_seeds,
@@ -527,7 +527,7 @@ def test_window_inflow_counts_every_window_and_scales_with_mu():
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
     stage = plan_stages(config)[3]  # the steady, parameterised stage
     batch = make_batch(
-        ModifiedFourierNet(width=16, layers=2),
+        FourierMLP(width=16, layers=2),
         FluidMask(grids.mask, 0.12),
         geometry,
         grids,

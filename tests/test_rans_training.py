@@ -12,7 +12,7 @@ from training.rans_train import (
     GEOMETRY_DIR,
     LOSS_KEYS,
     LossBalancer,
-    ModifiedFourierNet,
+    FourierMLP,
     SampleConfig,
     Stage,
     TermValues,
@@ -289,7 +289,7 @@ def test_a_few_steps_reduce_the_boundary_loss():
     geo, grids, fluid, scales = _scene()
     batch = _batch()
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=16, width=32, layers=3).to(DTYPE)
+    model = FourierMLP(n_f=16, width=32, layers=3).to(DTYPE)
     mask = None
     from training.rans_train import FluidMask
 
@@ -335,7 +335,7 @@ def test_the_step_uses_this_windows_dt_tau():
 
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
     batch = _batch(batch_mu=1, interior=40)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     # weight the momentum term: the transient coefficient is inside it, and nowhere else
     weights: TermValues = {
         "momentum_x": 1.0,
@@ -407,7 +407,7 @@ def test_chunked_accumulation_reproduces_the_full_batch_gradient():
 
     def gradients(chunks: int, seed: int) -> Dict[str, torch.Tensor]:
         torch.manual_seed(seed)
-        model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+        model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
         model.zero_grad(set_to_none=True)
         balancer = LossBalancer(list(weights), enabled=False)
         if chunks == 1:
@@ -464,7 +464,7 @@ def test_a_chunked_step_reports_the_full_batch_terms():
     batch = _batch(batch_mu=1, interior=60)
 
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     whole_loss, whole_row = training_step(
         model,
         mask,
@@ -476,7 +476,7 @@ def test_a_chunked_step_reports_the_full_batch_terms():
     )
 
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     model.zero_grad(set_to_none=True)
     total, row, _ = accumulate_step(
         model,

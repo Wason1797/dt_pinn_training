@@ -16,7 +16,7 @@ from training.rans_train import (
     GEOMETRY_DIR,
     Field,
     FluidMask,
-    ModifiedFourierNet,
+    FourierMLP,
     Patch,
     SampleConfig,
     Stage,
@@ -502,7 +502,7 @@ def test_gate_5_autograd_agrees_with_finite_differences_through_the_mask():
     # seed BEFORE constructing the net: only its Fourier frequencies come from a local generator, so
     # the linear layers otherwise differ on every run and the test fails about one run in six
     torch.manual_seed(0)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     scales = dataclasses.replace(
         reference_scales(
             load_geometry(GEOMETRY_DIR), 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0)
@@ -704,7 +704,7 @@ def test_the_pipeline_takes_a_step_without_exploding():
     grids = build_grids(geo, dims=(96, 64, 32))
     scales = reference_scales(geo, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
     mask = FluidMask(grids.mask, delta_wall=0.12).to(DTYPE)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     torch.manual_seed(0)
     rng = np.random.default_rng(0)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geo))

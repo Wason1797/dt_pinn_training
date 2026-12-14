@@ -16,7 +16,7 @@ from training.rans_train import (
     LOSS_KEYS,
     MODEL_ARCH,
     FluidMask,
-    ModifiedFourierNet,
+    FourierMLP,
     AuditNumbers,
     Residuals,
     RunConfig,
@@ -78,10 +78,10 @@ def _stage(
 
 def _network(
     n_f: int = 8, width: int = 16, layers: int = 2, dtype: torch.dtype = torch.float32
-) -> ModifiedFourierNet:
+) -> FourierMLP:
     """float32 by default: that is what a run uses, so a checkpoint round trip is an exact one."""
     torch.manual_seed(0)
-    return ModifiedFourierNet(n_f=n_f, width=width, layers=layers).to(dtype)
+    return FourierMLP(n_f=n_f, width=width, layers=layers).to(dtype)
 
 
 # --------------------------------------------------------------------------- the stage plan
@@ -343,7 +343,7 @@ def test_a_float32_network_gets_an_all_float32_batch():
     geometry, scales, grids, fluid = _scene()
     mask = FluidMask(grids.mask, 0.12).to(torch.float32)
     torch.manual_seed(0)
-    network = ModifiedFourierNet(n_f=8, width=16, layers=2).to(torch.float32)
+    network = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
     stage = plan_stages(RunConfig(batch_mu=2))[
         2
     ]  # window 3: transient, so it carries an IC

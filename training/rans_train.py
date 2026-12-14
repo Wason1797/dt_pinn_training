@@ -2032,91 +2032,27 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "split_fourier_v2"
+MODEL_ARCH = "fourier_mlp_v3"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
 loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``RuntimeError`` about
 a size mismatch three frames inside torch, and the operator's next move is to guess.
 ``load_checkpoint`` compares this string first and names both architectures.
+
+v3: the dual-stream gated net was deleted and the plain lifted MLP replaces it, so every
+``split_fourier_v2`` / ``fourier_all_v1`` checkpoint is refused -- deliberately; none of them is
+served.
 """
-
-
-class ModifiedFourierNet(nn.Module):
-    """Spec 5: a trainable Fourier lift on space, linear parameters, dual gates, six 256-wide layers.
-
-    Only the three spatial coordinates go through `sin/cos` of `2*pi * x~ @ frequencies`; tau and the
-    six window parameters are concatenated raw onto the encoding. Two parallel 256-wide streams are
-    computed once from the encoding, and every hidden layer mixes them through a learned gate -- so
-    the network can choose, per layer and per unit, how much Fourier detail to keep.
-    """
-
-    def __init__(
-        self,
-        in_features: int = 10,
-        out_features: int = 4,
-        n_f: int = 64,
-        width: int = 256,
-        layers: int = 6,
-        fourier_spatial: float = 3.0,
-        seed: int = 0,
-    ) -> None:
-        super().__init__()
-        generator = torch.Generator().manual_seed(int(seed))
-        # Space only. The seven parameter columns (tau, mu_1..mu_6) enter LINEARLY below: a trainable
-        # frequency above 0.25 bends sin(2*pi*f*mu) downward as mu -> 1, which inverts "faster inlet,
-        # more air" -- measured Q_win 25.24 -> 13.96 -> 3.63 m3/s from 3 to 5 m/s.
-        frequencies = (
-            torch.rand(3, n_f, generator=generator) * 2.0 - 1.0
-        ) * fourier_spatial
-        self.frequencies = nn.Parameter(frequencies)
-        self.spatial_dims = 3
-        self.param_dims = int(in_features) - self.spatial_dims
-        self.encoded_width = 2 * int(n_f) + self.param_dims
-        self.gate1 = nn.Linear(self.encoded_width, width)
-        self.gate2 = nn.Linear(self.encoded_width, width)
-        self.activation1 = AdaptiveGELU(width)
-        self.activation2 = AdaptiveGELU(width)
-        self.first = nn.Linear(self.encoded_width, width)
-        self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
-        self.gates = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
-        self.velocity = nn.Linear(width, 3)
-        self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
-        self.in_features = int(in_features)
-        self.out_features = int(out_features)
-        self.n_f = int(n_f)
-        self.width = int(width)
-        self.layers = int(layers)
-
-    def encode(self, features: torch.Tensor) -> torch.Tensor:
-        """(N, 10) -> (N, 2*n_f + 7): the periodic lift on space, the parameters verbatim."""
-        angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
-        return torch.cat(
-            [torch.sin(angle), torch.cos(angle), features[:, self.spatial_dims :]],
-            dim=-1,
-        )
-
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
-        encoded = self.encode(features)
-        stream1 = self.activation1(self.gate1(encoded))
-        stream2 = self.activation2(self.gate2(encoded))
-        projected = self.first(encoded)
-        hidden = (1.0 - self.gates[0](projected)) * stream1 + self.gates[0](
-            projected
-        ) * stream2
-        for index, linear in enumerate(self.hidden):
-            score = self.gates[index + 1](linear(hidden))
-            hidden = (1.0 - score) * stream1 + score * stream2
-        return torch.cat([self.velocity(hidden), self.pressure(hidden)], dim=-1)
 
 
 class FourierMLP(nn.Module):
     """Spatial-only Fourier lift + one plain dense stack: one matmul per layer, not four.
 
-    Same input contract as ModifiedFourierNet -- (N, 10) -> (N, 4), [u~, v~, w~, p~] -- and the same
+    Same input contract the deleted gated net had -- (N, 10) -> (N, 4), [u~, v~, w~, p~] -- and the same
     split velocity/pressure heads, but no dual streams and no per-layer gate. That is the whole
     difference in cost: measured 2026-12-14 at 6 400 points and twelve derivative passes on MPS,
-    1.032 s for ModifiedFourierNet against 0.206 s for a plain 6x256 MLP. The spatial lift stays
+    1.032 s for the gated net against 0.206 s for a plain 6x256 MLP. The spatial lift stays
     because it is what resolves jets, walls and columns; tau and mu stay linear because a trainable
     frequency above 0.25 inverts the inlet response.
     """
@@ -3987,7 +3923,7 @@ def save_checkpoint(
 
 def load_checkpoint(
     path: Path, device: str = "cpu"
-) -> Tuple[ModifiedFourierNet, FluidMask, RunConfig, Dict]:
+) -> Tuple[FourierMLP, FluidMask, RunConfig, Dict]:
     """Rebuild model and mask from the checkpoint alone; verify in/out features.
 
     The file is always read onto the CPU and moved afterwards. ``map_location=device`` looks equivalent
@@ -4007,7 +3943,7 @@ def load_checkpoint(
     # the run's dtype, not the file's: every run is float32, so a checkpoint is loaded as float32 on
     # whatever device asked for it and there is no second dtype to keep coherent
     run_dtype = dtype_for(device)
-    model = ModifiedFourierNet(
+    model = FourierMLP(
         n_f=shape["n_f"],
         width=shape["width"],
         layers=shape["layers"],
@@ -4789,7 +4725,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     torch.manual_seed(cfg.seed)
-    model = ModifiedFourierNet(
+    model = FourierMLP(
         in_features=10,
         n_f=cfg.n_f,
         width=cfg.width,
@@ -4870,7 +4806,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         # resumed: that model is part-way through the very stage whose initial condition it is
         previous_state = payload.get("previous_state")
         if previous_state is not None:
-            previous_model = ModifiedFourierNet(
+            previous_model = FourierMLP(
                 in_features=model.in_features,
                 n_f=model.n_f,
                 width=model.width,

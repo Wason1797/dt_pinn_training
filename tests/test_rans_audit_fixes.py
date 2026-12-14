@@ -11,7 +11,7 @@ from training.rans_train import (
     GEOMETRY_DIR,
     FluidMask,
     LossBalancer,
-    ModifiedFourierNet,
+    FourierMLP,
     SampleConfig,
     Stage,
     build_grids,
@@ -38,7 +38,7 @@ def _scene():
 def _batch(stage: Stage, seed: int = 0):
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     mask = FluidMask(grids.mask, 0.12).to(DTYPE)
     return make_batch(
         model,
@@ -246,7 +246,7 @@ def test_the_startup_ramp_belongs_to_window_one_only():
 
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     mask = FluidMask(grids.mask, 0.12).to(DTYPE)
 
     # at the very start of each window (tau = 0) the imposed inlet speed is zero for window 1 and
@@ -273,7 +273,7 @@ def test_the_door_throughflow_reaches_the_loss():
     stage = _stage(1, True, False)  # window 1 is not parameterised, so batch_mu = 1
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
-    model = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     mask = FluidMask(grids.mask, 0.12).to(DTYPE)
     residuals = boundary_residuals(model, mask, _batch(stage), scales, stage)
     assert residuals["door_flux"].shape == (1, 1)
@@ -359,7 +359,7 @@ def test_the_flux_statement_is_normalised_by_the_plug_inflow():
 
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
-    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     mask = FluidMask(grids.mask, 0.12).to(DTYPE)
     stage = _stage(window=0, transient=False, parameterised=True)
     batch = _batch(stage)
