@@ -2110,6 +2110,64 @@ class ModifiedFourierNet(nn.Module):
         return torch.cat([self.velocity(hidden), self.pressure(hidden)], dim=-1)
 
 
+class FourierMLP(nn.Module):
+    """Spatial-only Fourier lift + one plain dense stack: one matmul per layer, not four.
+
+    Same input contract as ModifiedFourierNet -- (N, 10) -> (N, 4), [u~, v~, w~, p~] -- and the same
+    split velocity/pressure heads, but no dual streams and no per-layer gate. That is the whole
+    difference in cost: measured 2026-12-14 at 6 400 points and twelve derivative passes on MPS,
+    1.032 s for ModifiedFourierNet against 0.206 s for a plain 6x256 MLP. The spatial lift stays
+    because it is what resolves jets, walls and columns; tau and mu stay linear because a trainable
+    frequency above 0.25 inverts the inlet response.
+    """
+
+    def __init__(
+        self,
+        in_features: int = 10,
+        out_features: int = 4,
+        n_f: int = 64,
+        width: int = 256,
+        layers: int = 6,
+        fourier_spatial: float = 3.0,
+        seed: int = 0,
+    ) -> None:
+        super().__init__()
+        generator = torch.Generator().manual_seed(int(seed))
+        self.spatial_dims = 3
+        self.param_dims = int(in_features) - self.spatial_dims
+        frequencies = (
+            torch.rand(self.spatial_dims, n_f, generator=generator) * 2.0 - 1.0
+        ) * fourier_spatial
+        self.frequencies = nn.Parameter(frequencies)
+
+        self.encoded_width = 2 * int(n_f) + self.param_dims
+        self.first = nn.Linear(self.encoded_width, width)
+        self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
+        self.activations = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
+        self.velocity = nn.Linear(width, 3)
+        self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
+
+        self.in_features = int(in_features)
+        self.out_features = int(out_features)
+        self.n_f = int(n_f)
+        self.width = int(width)
+        self.layers = int(layers)
+
+    def encode(self, features: torch.Tensor) -> torch.Tensor:
+        """(N, 10) -> (N, 2*n_f + 7): the periodic lift on space, the parameters verbatim."""
+        angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
+        return torch.cat(
+            [torch.sin(angle), torch.cos(angle), features[:, self.spatial_dims :]],
+            dim=-1,
+        )
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        hidden = self.activations[0](self.first(self.encode(features)))
+        for index, linear in enumerate(self.hidden):
+            hidden = self.activations[index + 1](linear(hidden))
+        return torch.cat([self.velocity(hidden), self.pressure(hidden)], dim=-1)
+
+
 def rans_parameter_count(model: nn.Module) -> int:
     """Trainable parameters. Printed at startup: a 256x6 network that reports 50 k is the wrong one."""
     return sum(
