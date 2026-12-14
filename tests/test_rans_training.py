@@ -168,8 +168,28 @@ def test_scalar_losses_are_the_norms_they_claim_to_be():
     assert abs(float(losses["momentum_x"]) - 1.0) < 1e-12  # mean square of 1, 1
     assert abs(float(losses["momentum_y"]) - 4.0) < 1e-12
     assert abs(float(losses["continuity"]) - 0.25) < 1e-12
-    assert abs(float(losses["windows"]) - 2.0) < 1e-12  # mean of |1|+|1|+0 and 0+2+0
+    assert abs(float(losses["windows"]) - 3.0) < 1e-12, (
+        "squared row sums 1+1+0 = 2 and 0+4+0 = 4, mean 3; the L1 mean was 2"
+    )
     assert abs(float(losses["flux"]) - 0.09) < 1e-12
+
+
+def test_the_window_term_is_a_squared_error_scaled_to_unit_velocity():
+    """An L1 gradient is +/-1 at 0.05 m/s and at 4.5 m/s, which is why `windows` never moved."""
+    stage = Stage(
+        label="s",
+        window=0,
+        iterations=1,
+        lr=5e-4,
+        transient=False,
+        parameterised=True,
+        points=SampleConfig(8, 8, 6, 0),
+    )
+    residual = torch.tensor([[0.4, 0.0, 0.0], [0.2, 0.0, 0.0]], dtype=DTYPE)
+    plain = scalar_losses({"windows": residual}, stage)
+    scaled = scalar_losses({"windows": residual}, stage, window_scale=6.260)
+    assert abs(float(plain["windows"]) - (0.16 + 0.04) / 2) < 1e-12
+    assert abs(float(scaled["windows"]) - 6.260 * (0.16 + 0.04) / 2) < 1e-12
 
 
 def test_the_steady_stage_has_no_ic_term():

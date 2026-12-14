@@ -2723,7 +2723,9 @@ def _step_row(
     return row
 
 
-def scalar_losses(residuals: Residuals, stage: Stage) -> TermTensors:
+def scalar_losses(
+    residuals: Residuals, stage: Stage, window_scale: float = 1.0
+) -> TermTensors:
     """The eight (or seven) numbers the optimiser sees, with stable keys.
 
     Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
@@ -2745,7 +2747,13 @@ def scalar_losses(residuals: Residuals, stage: Stage) -> TermTensors:
     if "continuity" in residuals:
         losses["continuity"] = residuals["continuity"].pow(2).mean()
     if "windows" in residuals:
-        losses["windows"] = residuals["windows"].abs().sum(dim=1).mean()
+        # Squared, not L1. Measured in stage 4: `windows` fell 1.3x in 2 000 steps while the squared
+        # terms fell 14-21x, because an L1 gradient has magnitude 1 whether an inlet is 0.05 or
+        # 4.5 m/s off. window_scale = (U_ref/u_max)^2 = 6.260 turns the loss at one full window speed
+        # (u = 0.4 in tilde units) into ~1.0, so it is O(1) like continuity and the squared fluxes.
+        losses["windows"] = residuals["windows"].pow(2).sum(dim=1).mean() * float(
+            window_scale
+        )
     if "doors" in residuals:
         # Squared, because the residual is now a gauge (p~) beside a gradient: an L1 norm over a
         # vector whose columns carry different units is not a norm of anything.
@@ -3178,7 +3186,8 @@ def training_step(
         **interior_residuals(model, mask_module, batch.interior, scales, stage),
         **boundary_residuals(model, mask_module, batch, scales, stage),
     }
-    terms = scalar_losses(residuals, stage)
+    window_scale = (scales.u_ref / scales.u_max) ** 2
+    terms = scalar_losses(residuals, stage, window_scale=window_scale)
     total = _weighted_loss(terms, weights)
     dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else 0.0
     values: TermValues = {key: float(value.detach()) for key, value in terms.items()}
@@ -3212,11 +3221,14 @@ def accumulate_step(
     chunk_size = max(1, int(round(total_points / max(1, chunks))))
     terms_total: TermValues = {}
     total = 0.0
+    window_scale = (scales.u_ref / scales.u_max) ** 2
     for start in range(0, total_points, chunk_size):
         piece = batch.interior[start : start + chunk_size]
         share = len(piece) / total_points
         terms = scalar_losses(
-            interior_residuals(model, mask_module, piece, scales, stage), stage
+            interior_residuals(model, mask_module, piece, scales, stage),
+            stage,
+            window_scale=window_scale,
         )
         chunk_loss = _weighted_loss(terms, weights)
         (chunk_loss * share).backward()
@@ -3225,7 +3237,9 @@ def accumulate_step(
             terms_total[key] = terms_total.get(key, 0.0) + float(value.detach()) * share
 
     boundary = scalar_losses(
-        boundary_residuals(model, mask_module, batch, scales, stage), stage
+        boundary_residuals(model, mask_module, batch, scales, stage),
+        stage,
+        window_scale=window_scale,
     )
     boundary_loss = _weighted_loss(boundary, weights)
     boundary_loss.backward()
