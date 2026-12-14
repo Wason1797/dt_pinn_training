@@ -61,7 +61,7 @@ class RunConfig:
     # distance grid
     grid_dims: Tuple[int, int, int] = (192, 128, 64)
     grid_pad: float = 0.05
-    grid_smooth_voxels: float = 1.0
+    grid_smooth_voxels: float = 1.5  # softer voxel-cell derivative jumps near walls
     # network
     n_f: int = 64
     width: int = 256
@@ -806,7 +806,12 @@ class FluidMask(nn.Module):
     123.0 exactly. A symmetric test volume hides this; a room 15.5 x 9.2 x 3.1 m does not.
     """
 
-    def __init__(self, grid: DistanceGrid, delta_wall: float) -> None:
+    def __init__(
+        self,
+        grid: DistanceGrid,
+        delta_wall: float,
+        closed_windows: Sequence[Patch] = (),
+    ) -> None:
         super().__init__()
         volume = torch.as_tensor(grid.values, dtype=torch.float32).permute(
             2, 1, 0
@@ -820,6 +825,29 @@ class FluidMask(nn.Module):
             "dims", torch.tensor(grid.dims, dtype=torch.float32)
         )  # (nx, ny, nz)
         self.delta_wall = float(delta_wall)
+        # The two permanently closed panes, as degenerate boxes: in-plane the aperture, collapsed to
+        # the aperture plane along the normal. A soft tanh mask cannot seal a panel that falls
+        # between two node rows (A2 read 0.0449 at 192x128x64), so the sampled distance is capped by
+        # the exact point-to-rectangle distance instead. Doing it here rather than by shrinking
+        # delta_wall keeps the open inlets untouched: the window recess wall is 0.143 m away, and
+        # any global shift drops the aperture peak under the 0.95 openness floor.
+        if closed_windows:
+            lows = np.stack([patch.aperture_low for patch in closed_windows])
+            highs = np.stack([patch.aperture_high for patch in closed_windows])
+            for row, patch in enumerate(closed_windows):
+                lows[row, patch.axis] = patch.plane
+                highs[row, patch.axis] = patch.plane
+            self.register_buffer(
+                "sealed_low", torch.as_tensor(lows, dtype=torch.float32)
+            )
+            self.register_buffer(
+                "sealed_high", torch.as_tensor(highs, dtype=torch.float32)
+            )
+        else:
+            self.register_buffer("sealed_low", torch.zeros((0, 3), dtype=torch.float32))
+            self.register_buffer(
+                "sealed_high", torch.zeros((0, 3), dtype=torch.float32)
+            )
 
     def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
         """(N, 3) metres in (x, y, z) -> (N, 1) metres. Same axis order as ``dims``/``spacing``."""
@@ -839,8 +867,28 @@ class FluidMask(nn.Module):
         # in a recess whose nearest wall is only 0.143 m away, so the same shift drops their peak
         # mask from 0.975 to 0.949 -- under the 0.95 floor assert_patch_is_open enforces, and the run
         # aborts. Half a voxel is far worse: it costs the inlet mean 22 % at 192 and 58 % at 96.
-        # The panes are sealed instead by the cap quads plus the explicit "sealed" velocity term.
-        return values.reshape(-1, 1).clamp_min(0.0)
+        # The panes are sealed instead by the cap quads, the explicit "sealed" velocity term and the
+        # exact distance below.
+        distance = values.reshape(-1, 1).clamp_min(0.0)
+        sealed_low = _buffer(self, "sealed_low")
+        if sealed_low.shape[0] > 0:
+            low = sealed_low.to(distance.dtype).unsqueeze(0)  # (1, K, 3)
+            high = _buffer(self, "sealed_high").to(distance.dtype).unsqueeze(0)
+            diff = coords.unsqueeze(1) - torch.minimum(
+                torch.maximum(coords.unsqueeze(1), low), high
+            )
+            squared = (diff * diff).sum(dim=-1)  # (N, K)
+            # NOT .norm(dim=-1): on a sealed pane coords == clamped exactly, so squared == 0 and
+            # d/dx ||0|| is 0/0 -> NaN in backward. The pane the term exists to silence is the one
+            # point where the naive norm's gradient is undefined, and a NaN there poisons the step.
+            # torch.where keeps 0.0 forward and a finite 0.0 derivative backward.
+            each = torch.where(
+                squared > 0.0,
+                squared.clamp_min(1e-24).sqrt(),
+                torch.zeros_like(squared),
+            )
+            distance = torch.minimum(distance, each.min(dim=1, keepdim=True).values)
+        return distance
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.wall_distance(coords) / self.delta_wall)
@@ -3780,6 +3828,10 @@ def save_checkpoint(
                 "spacing": _buffer(mask_module, "spacing").detach().cpu(),
                 "dims": _buffer(mask_module, "dims").detach().cpu(),
                 "delta_wall": float(mask_module.delta_wall),
+                # the sealed panes are part of the mask: without them a resumed run has the panes
+                # the grid cannot resolve again, and A2 drifts back to 0.0449
+                "sealed_low": _buffer(mask_module, "sealed_low").detach().cpu(),
+                "sealed_high": _buffer(mask_module, "sealed_high").detach().cpu(),
             },
             "config": {
                 key: (str(value) if isinstance(value, Path) else value)
@@ -3856,6 +3908,10 @@ def load_checkpoint(
     mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
         device=device, dtype=run_dtype
     )
+    sealed_low = mask_data.get("sealed_low")
+    if sealed_low is not None and sealed_low.numel():
+        mask_module.sealed_low = sealed_low.to(dtype=torch.float32)
+        mask_module.sealed_high = mask_data["sealed_high"].to(dtype=torch.float32)
     config_values = dict(payload["config"])
     config_values["geometry_dir"] = Path(config_values["geometry_dir"])
     config_values["window_edges"] = tuple(config_values["window_edges"])
@@ -4350,12 +4406,15 @@ def finish_stage(
     return frozen
 
 
-GRID_CACHE_VERSION = 2
+GRID_CACHE_VERSION = 3
 """Bumped when the grid build changes in a way an existing cache would silently defeat.
 
 The cache name used to be the dims alone, so a fix to ``build_distance_grid`` or ``fluid_voxels``
 would have loaded the old leaking grid from disk and looked like a no-op: the pre-fix cache reports a
 0.811 fluid fraction where the room allows at most 0.730.
+
+3: ``grid_smooth_voxels`` moved 1.0 -> 1.5, and the cache name carries the dims but not the
+smoothing -- a cache built at 1.0 would be reused and the change would be a no-op.
 """
 
 
@@ -4500,7 +4559,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         seed=cfg.seed,
     )
     model = model.to(device=device, dtype=dtype)
-    mask_module = FluidMask(grids.mask, cfg.delta_wall).to(device=device, dtype=dtype)
+    mask_module = FluidMask(
+        grids.mask, cfg.delta_wall, closed_windows=geometry.closed_windows
+    ).to(device=device, dtype=dtype)
     log.info(
         "network: %d parameters (%d layers x %d wide, n_f %d)",
         rans_parameter_count(model),
