@@ -124,12 +124,15 @@ class RunConfig:
     nu_floor_w2: float = 0.0
     nu_floor_w3: float = 0.0
     nu_floor_steady: float = 0.0
-    # RAR is NOT wired into the loop. refine_by_residual is implemented and tested, but active
-    # refinement needs a persistent interior pool that survives steps; the loop re-draws its interior
-    # every step, so scoring residuals against a fresh draw refines nothing. These three are reserved
-    # for that work and are read by nothing today -- do not describe this run as using RAR.
-    rar_every: int = 20_000
-    rar_pool: int = 100_000
+    # RAR: wired into stages 3 and 4 (see `score_points` in `main`). 1 000 on the stage-local step
+    # gives 6 + 8 = 14 refreshes across those two stages -- `range(0, 6000)` runs 0..5999, so stage 3
+    # fires at 0..5 000 and stage 4 at 0..7 000. The old 20 000 with a steady-stage guard fired zero
+    # times in a 32 000-step run: every multiple of 20 000 lands inside a transient stage.
+    rar_every: int = 1_000
+    # 16 000, not 100 000: the interior residual engine holds fifteen backward passes, measured at
+    # ~2.8 GB per 1 000 points in float32, so a 100 000-point pool in one graph is 280 GB. Scored in
+    # chunks of n_interior // interior_chunks this peaks at ~4.5 GB, the graph a step already holds.
+    rar_pool: int = 16_000
     rar_fraction: float = 0.15
     # artefacts
     inference_every: int = 10_000
@@ -3459,6 +3462,7 @@ def make_batch(
     rng: np.random.Generator,
     previous_model: nn.Module | None,
     batch_mu: int = 8,
+    anchors: np.ndarray | None = None,
 ) -> Batch:
     """Assemble one step's batch from the samplers.
 
@@ -3473,7 +3477,21 @@ def make_batch(
     # the configured number of parameter vectors, not a hardcoded 8: --smoke asks for 2 and used to
     # get 8 anyway, so the cheap path ran four times the batch it declared
     batch_mu = int(batch_mu) if stage.parameterised else 1
-    sampled = sample_interior(config.n_interior, grids.mask, fluid, geometry, rng)
+    extra = len(anchors) if anchors is not None else 0
+    # The anchors come out of the fresh draw's budget, so the interior point count stays what the
+    # stage asked for; `sampled.stratum` therefore describes the fresh rows only, not the batch.
+    fresh = max(4, int(config.n_interior) - extra)
+    sampled = sample_interior(fresh, grids.mask, fluid, geometry, rng)
+    if extra > 0 and anchors is not None:
+        points = np.concatenate([sampled.points, anchors], axis=0)[
+            : int(config.n_interior)
+        ]
+        # shuffled so the anchors spread across every interior chunk of accumulate_step: a block of
+        # anchors at the end of the batch lands entirely in the last chunk, which then dominates
+        # that chunk's share of the gradient
+        rng.shuffle(points, axis=0)
+    else:
+        points = sampled.points
 
     # tau is a coordinate, not a constant. Pinning the interior to tau = 0.5 supervised the transient
     # PDE at one instant only, while the IC handoff, every snapshot and every audit query tau = 1 --
@@ -3483,10 +3501,10 @@ def make_batch(
     # its points on a field that stopped moving, while window 1 is 0.8 turnovers and stays uniform.
     if stage.transient:
         power = tau_power(stage.window)
-        tau_interior = warped_tau(rng, len(sampled.points), power)
+        tau_interior = warped_tau(rng, len(points), power)
         tau_window = warped_tau(rng, batch_mu, power)
     else:
-        tau_interior = np.ones((len(sampled.points), 1))
+        tau_interior = np.ones((len(points), 1))
         tau_window = np.ones((batch_mu, 1))
 
     # mu comes from the planned 70/20/10 mix, not from a uniform draw: in six dimensions a uniform
@@ -3498,11 +3516,11 @@ def make_batch(
         else np.full((batch_mu, 6), 0.5)
     )
     mu_interior = (
-        _tile_mu(mu, len(sampled.points))
+        _tile_mu(mu, len(points))
         if stage.parameterised
-        else np.full((len(sampled.points), 6), 0.5)
+        else np.full((len(points), 6), 0.5)
     )
-    interior = to_features(sampled.points, tau_interior, mu_interior, scales).to(
+    interior = to_features(points, tau_interior, mu_interior, scales).to(
         device=device, dtype=dtype
     )
     # The budgets in RunConfig are per STEP, not per parameter vector: 6 400 points over the six
@@ -4796,12 +4814,51 @@ def main(argv: Sequence[str] | None = None) -> int:
     # in scope for the end-of-run save even when a resume skips every stage (`weights` is otherwise
     # only bound inside the loop body)
     weights: TermValues = {}
+    # The RAR anchors persist across steps and across the two stages that use them; a fresh draw
+    # every step would refine nothing, which is why the sampler alone could never provide this.
+    rar_anchors: np.ndarray | None = None
 
     for index, stage in enumerate(stages):
         if index < stage_index:
             continue
         active_stage = index
         keys = stage_keys(stage)
+
+        def score_points(points: np.ndarray) -> np.ndarray:
+            """Mean (|R_cont| + sum_i |R_mom,i|) over mu in (0.3, 0.9) at tau = 1, per (N, 3) point.
+
+            Chunked at the training step's own graph size: `interior_residuals` holds fifteen
+            backward passes, so a 16 000-point pool in one call is 45-90 GB. Two parameter vectors
+            because a pool carrying one mu bakes one inlet into the refinement, and the mesh then
+            becomes a one-inlet mesh -- the failure A10 exists to catch.
+            """
+            chunk = max(200, stage.points.n_interior // max(1, cfg.interior_chunks))
+            scores = np.zeros(len(points), dtype=np.float64)
+            for level in (0.3, 0.9):
+                for start in range(0, len(points), chunk):
+                    sub = points[start : start + chunk]
+                    block = to_features(
+                        sub,
+                        np.ones((len(sub), 1)),
+                        np.full((len(sub), 6), level),
+                        scales,
+                    ).to(device=device, dtype=dtype)
+                    residuals = interior_residuals(
+                        model, mask_module, block, scales, stage
+                    )
+                    # .detach() before .cpu().numpy() is mandatory, not stylistic: `continuity` is
+                    # the trace of a Jacobian built with create_graph=True, so it carries
+                    # requires_grad and numpy() raises "Can't call numpy() on Tensor that requires
+                    # grad" without it.
+                    scores[start : start + len(sub)] += 0.5 * (
+                        residuals["continuity"].detach().abs().reshape(-1).cpu().numpy()
+                        + residuals["momentum"].detach().abs().sum(dim=1).cpu().numpy()
+                    )
+                    # Free this chunk's graph before the next is allocated; on MPS the cache does
+                    # not release it on scope exit alone.
+                    del residuals, block
+            return scores
+
         for group in optimiser.param_groups:
             group["lr"] = stage.lr
         # cosine to 5 % of the stage's rate. lr_decay = 0.999947 was calibrated for 80 000-step
@@ -4870,6 +4927,25 @@ def main(argv: Sequence[str] | None = None) -> int:
         for step in range(start_step, stage.iterations):
             if state["stop"]:
                 break
+
+            if index >= 2 and cfg.rar_every > 0 and step % cfg.rar_every == 0:
+                # No `step > 0` guard: --smoke runs step = 0..9 with rar_every = 10, so excluding 0
+                # removes the only multiple in the stage and the verification line never prints.
+                n_keep = max(1, int(round(cfg.rar_fraction * stage.points.n_interior)))
+                candidates = sample_interior(
+                    cfg.rar_pool, grids.mask, fluid, geometry, rng
+                ).points
+                if rar_anchors is None or len(rar_anchors) != n_keep:
+                    rar_anchors = sample_interior(
+                        n_keep, grids.mask, fluid, geometry, rng
+                    ).points
+                # fraction, not 1.0: refine_by_residual replaces that share of the kept set with the
+                # pool's worst offenders, so the anchors persist and turn over about twice across
+                # the run. 1.0 would redraw the whole set and give rar_fraction two meanings.
+                rar_anchors = refine_by_residual(
+                    score_points, candidates, rar_anchors, cfg.rar_fraction, rng
+                )
+                log.info("RAR refresh at %d: %d anchors", iteration, len(rar_anchors))
             # previous_model is the frozen field at the end of the PREVIOUS window, or None for
             # window 1. It must be the frozen copy, never the live model: an IC target that moves
             # with training shrinks the join loss without making the two windows continuous.
@@ -4884,6 +4960,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rng,
                 previous_model,
                 cfg.batch_mu,
+                rar_anchors,
             )
             optimiser.zero_grad(set_to_none=True)
             if cfg.interior_chunks > 1:

@@ -579,3 +579,27 @@ def test_only_a_stage_that_asks_for_viscosity_gets_one():
 
     stages = plan_stages(RunConfig())
     assert [stage.nu_floor for stage in stages] == [0.0, 0.0, 0.0, 0.0]
+
+
+def test_the_rar_pool_is_scored_over_parameters_and_kept_spatial():
+    """A pool carrying one mu bakes one inlet into the refinement: the mesh becomes a one-inlet mesh."""
+    from training.rans_train import refine_by_residual
+
+    rng = np.random.default_rng(0)
+    pool = np.random.default_rng(1).random((500, 3))
+    keep = np.random.default_rng(2).random((100, 3))
+
+    def score(points):
+        # a point's residual depends on mu as much as on x: the trainer's closure scores each point
+        # at two parameter vectors and averages, so the stand-in here is a plain spatial function
+        return 0.5 * (points[:, 0] ** 2 + 0.5 * points[:, 1] ** 2)
+
+    refined = refine_by_residual(score, pool, keep, 0.15, rng)
+    assert refined.shape == keep.shape, "spatial points: (N, 3) in, (N, 3) out"
+    assert refined.shape[1] == 3
+    replaced = int((refined != keep).any(axis=1).sum())
+    assert replaced == round(0.15 * len(keep)), replaced
+    # every replaced row must be one of the pool's highest-scoring members
+    best = pool[np.argsort(score(pool))[::-1][:replaced]]
+    for row in refined[(refined != keep).any(axis=1)]:
+        assert (best == row).all(axis=1).any(), row
