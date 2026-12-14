@@ -3301,8 +3301,11 @@ def accumulate_step(
     """
     total_points = int(len(batch.interior))
     chunk_size = max(1, int(round(total_points / max(1, chunks))))
-    terms_total: TermValues = {}
-    total = 0.0
+    totals: Dict[str, torch.Tensor] = {}
+    # Tensors, not floats, until the end of the step: `float(tensor)` is a synchronisation, and the
+    # 27 of them this function used to do (9 terms x 3 chunks) were 27 Metal queue flushes with the
+    # GPU idle between each one. 18.2 % of a production step was this bucket, measured in T3.1.
+    total = torch.zeros((), dtype=batch.interior.dtype, device=batch.interior.device)
     window_scale = (scales.u_ref / scales.u_max) ** 2
     for start in range(0, total_points, chunk_size):
         piece = batch.interior[start : start + chunk_size]
@@ -3314,9 +3317,10 @@ def accumulate_step(
         )
         chunk_loss = _weighted_loss(terms, weights)
         (chunk_loss * share).backward()
-        total += float(chunk_loss.detach()) * share
+        total = total + chunk_loss.detach() * share
         for key, value in terms.items():
-            terms_total[key] = terms_total.get(key, 0.0) + float(value.detach()) * share
+            part = value.detach() * share
+            totals[key] = totals.get(key, torch.zeros_like(part)) + part
 
     boundary = scalar_losses(
         boundary_residuals(model, mask_module, batch, scales, stage),
@@ -3325,15 +3329,32 @@ def accumulate_step(
     )
     boundary_loss = _weighted_loss(boundary, weights)
     boundary_loss.backward()
-    total += float(boundary_loss.detach())
+    total = total + boundary_loss.detach()
     for key, value in boundary.items():
-        terms_total[key] = float(value.detach())
+        part = value.detach()
+        totals[key] = totals.get(key, torch.zeros_like(part)) + part
 
+    # ONE host transfer per step, not one per term per chunk. Iterating LOSS_KEYS rather than the
+    # dict keeps the keys typed as LossKey, which is what TermValues wants.
+    present: list[LossKey] = []
+    parts: list[torch.Tensor] = []
+    for name in LOSS_KEYS:
+        if name in totals:
+            present.append(name)
+            parts.append(totals[name].reshape(()))
+    values = torch.stack(parts).cpu().tolist()
+    terms_total: TermValues = {}
+    for name, value in zip(present, values):
+        terms_total[name] = float(value)
     dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else 0.0
     next_weights = balancer.update(
         {key: torch.tensor(value) for key, value in terms_total.items()}
     )
-    return total, _step_row(total, dt_tau, terms_total, next_weights), next_weights
+    return (
+        float(total),
+        _step_row(float(total), dt_tau, terms_total, next_weights),
+        next_weights,
+    )
 
 
 # ---------------------------------------------------------------------------
