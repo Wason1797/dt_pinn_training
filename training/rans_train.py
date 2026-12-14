@@ -2279,7 +2279,14 @@ def momentum_residual(
     if lap is None:
         lap = laplacian_from_jacobian(jac, coords)
 
-    advection = (jac * uvw.unsqueeze(1)).sum(dim=-1)  # u_j du_i/dx_j
+    divergence = jac.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
+    # Skew-symmetric advection: C_skew(u) = (u.grad)u + 0.5 u (div u). Identical to (u.grad)u
+    # wherever the field is divergence-free -- which is every converged answer -- and its volume
+    # integral satisfies int(u . C_skew) dV = oint(0.5 |u|^2 (u.n)) dA, i.e. it creates no interior
+    # kinetic energy even while div u != 0 mid-training. The plain form injects
+    # -0.5 |u|^2 div u in every converging region, and the throat ahead of door_0 is one
+    # (docs/RANS_EVAL_i25996.md section 4): that energy appeared as the 13.17 m/s jet.
+    advection = (jac * uvw.unsqueeze(1)).sum(dim=-1) + 0.5 * uvw * divergence
     # (N,3): the x component alone would drop dp/dy and dp/dz from the momentum equation
     pressure_gradient = torch.autograd.grad(
         p.sum(), coords, create_graph=True, retain_graph=True
@@ -2295,7 +2302,6 @@ def momentum_residual(
         # says nothing about the physics.
         nu_gradient = torch.zeros_like(coords)
     product_rule = -2.0 * (strain * nu_gradient.unsqueeze(1)).sum(dim=-1)
-    divergence = jac.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
     if keep_divergence:
         if divergence.requires_grad:
             divergence_gradient = torch.autograd.grad(

@@ -94,8 +94,9 @@ def test_the_divergence_term_is_present_and_priced():
     dropped = momentum_residual(
         uvw, pressure, x, nu_eff, jac=jac, lap=lap, keep_divergence=False
     )
-    # the advection is u_x du_x/dx = (x**2/2)*x = x**3/2 and does NOT vanish for this field
-    advection = 0.5 * x[:, 0] ** 3
+    # the advection is (u.grad)u + u*div/2 = x**3/2 + x**3/4: the skew-symmetric form, not the
+    # textbook one, and it does NOT vanish for this field
+    advection = 0.75 * x[:, 0] ** 3
     assert torch.allclose(kept[:, 0], advection + 0.5 - 2.0 * nu, atol=1e-10)
     assert torch.allclose(dropped[:, 0], advection + 0.5 - nu, atol=1e-10)
     difference = (kept - dropped).abs()
@@ -550,3 +551,29 @@ def test_window_inflow_counts_every_window_and_scales_with_mu():
         replace(batch, mu=torch.zeros_like(batch.mu)), scales, frame, ramp
     )
     assert torch.allclose(silent, torch.zeros_like(silent))
+
+
+def test_the_advection_is_skew_symmetric_when_the_field_is_not_divergence_free():
+    """u = (x^2/2, 0, 0): div u = x, so the skew form is (u.grad)u + u*div/2 = 3x^3/4, not x^3/2.
+
+    The plain (u.grad)u injects -0.5|u|^2 div u of kinetic energy wherever the flow converges, which
+    is exactly the throat ahead of door_0; on a divergence-free field the two forms are identical,
+    which is why every other gate in the suite cannot see the difference.
+    """
+    points = torch.rand(40, 3, dtype=DTYPE) * 2.0 - 1.0
+    x = points.detach().clone().requires_grad_(True)
+    zeros = torch.zeros(points.shape[0], dtype=DTYPE)
+    uvw = torch.stack([0.5 * x[:, 0] ** 2, zeros, zeros], dim=1)
+    jac = jacobian(uvw, x)
+    # p must carry a gradient: `momentum_residual` differentiates it, and a constant tensor makes
+    # that call raise "element 0 of tensors does not require grad". dp/dx = 0.5 is added below.
+    residual = momentum_residual(
+        uvw,
+        x[:, 0:1] * 0.5,
+        x,
+        torch.zeros(points.shape[0], 1, dtype=DTYPE),
+        jac=jac,
+        lap=torch.zeros_like(uvw),
+    )
+    assert torch.allclose(residual[:, 0], 0.75 * x[:, 0] ** 3 + 0.5, atol=1e-9)
+    assert float(residual[:, 1:].abs().max()) < 1e-9

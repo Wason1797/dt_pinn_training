@@ -104,6 +104,7 @@ def _sympy_momentum(field: str = "trig"):
         1,
         lambda i, _: (
             sum(u[j] * jac[i, j] for j in range(3))
+            + sp.Rational(1, 2) * u[i] * divergence
             + sp.diff(p, c[i])
             - sum(sp.diff(2 * nu * strain[i, j], c[j]) for j in range(3))
         ),
