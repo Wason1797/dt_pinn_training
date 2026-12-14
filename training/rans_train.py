@@ -162,6 +162,17 @@ class RunConfig:
     )
 
 
+def resolve_run_date(given: str, saved: str = "") -> str:
+    """``--run-date`` wins, then the checkpoint's own date, then today.
+
+    Resuming past midnight used to write ``outputs/<tomorrow>/<tag>``: a second loss history, a
+    second launch.log and a second set of stage checkpoints, with nothing on disk saying the two
+    directories are one run. Resolved in ``main``, not in ``parse_args``, because the inheritance
+    needs a checkpoint that has already been opened.
+    """
+    return given or saved or time.strftime("%Y-%m-%d")
+
+
 def parse_args(argv: Sequence[str]) -> RunConfig:
     """Command line -> RunConfig. ``--smoke`` is the documented cheap path."""
     parser = argparse.ArgumentParser(description=__doc__)
@@ -173,6 +184,11 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         "--max-iters", type=int, default=0, help="override every stage length"
     )
     parser.add_argument("--resume", default="", help="checkpoint to resume from")
+    parser.add_argument(
+        "--run-date",
+        default="",
+        help="outputs/<run-date>/<tag>; a resume inherits the checkpoint's date unless given",
+    )
     parser.add_argument("--lr", type=float, default=None)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -213,6 +229,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         resume=args.resume,
         seed=args.seed,
         dry_run=args.dry_run,
+        run_date=args.run_date,
         balance_enabled=not args.static_weights,
         terminal_images=not args.no_terminal_images,
         terminal_panels=int(args.terminal_panels),
@@ -248,7 +265,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             stage2_w3=20,
             stage3=20,
         )
-    return replace(cfg, run_date=cfg.run_date or time.strftime("%Y-%m-%d"))
+    return cfg
 
 
 # ---------------------------------------------------------------------------
@@ -4307,6 +4324,17 @@ would have loaded the old leaking grid from disk and looked like a no-op: the pr
 def main(argv: Sequence[str] | None = None) -> int:
     """Build everything, write the startup artefacts, train the four stages, audit, exit."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
+    saved_date = ""
+    if cfg.resume and Path(cfg.resume).exists():
+        # Only the config block is needed here, and the weights are loaded again a few lines below;
+        # the alternative is resolving the date after run_dir has already been created. A missing
+        # checkpoint is left for load_checkpoint to report, with its own message.
+        saved_date = str(
+            torch.load(Path(cfg.resume), map_location="cpu", weights_only=False)
+            .get("config", {})
+            .get("run_date", "")
+        )
+    cfg = replace(cfg, run_date=resolve_run_date(cfg.run_date, saved_date))
     device = resolve_device(cfg.device)
     dtype = dtype_for(device)
     run_dir = OUTPUT_ROOT / cfg.run_date / cfg.tag

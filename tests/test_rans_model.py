@@ -1,6 +1,8 @@
 """The run contract: what one run depends on, and what the command line may change."""
 
-from training.rans_train import RunConfig, parse_args
+import time
+
+from training.rans_train import RunConfig, parse_args, resolve_run_date
 
 
 def test_defaults_are_the_planned_run():
@@ -32,3 +34,14 @@ def test_smoke_shrinks_everything_but_keeps_the_contract():
     assert cfg.points_interior == 600
     assert cfg.inference_every == 20
     assert (cfg.layers, cfg.width, cfg.n_f) == (6, 256, 64)
+
+
+def test_the_run_date_is_a_flag_and_a_resume_inherits_it():
+    """A resume after midnight wrote a second directory; the run is one run."""
+    assert parse_args([]).run_date == "", (
+        "the date is resolved in main, not in the parser"
+    )
+    assert parse_args(["--run-date", "2026-12-13"]).run_date == "2026-12-13"
+    assert resolve_run_date("", "2026-12-13") == "2026-12-13"
+    assert resolve_run_date("2026-12-14", "2026-12-13") == "2026-12-14"
+    assert resolve_run_date("", "") == time.strftime("%Y-%m-%d")
