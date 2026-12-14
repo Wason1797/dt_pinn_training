@@ -314,3 +314,84 @@ def test_a4_is_dimensionless_and_has_no_length_factor():
     jacobian[:, 0, 0] = 2.0  # du~/dx~ = 2 everywhere
     uvw = torch.tensor([[2.0, 0.0, 0.0]] * 4)  # |u~| = 2 everywhere
     assert abs(a4_from_jacobian(jacobian, uvw) - 1.0) < 1e-9
+
+
+# ------------------------------------------------------------------ the mass statements
+
+
+def test_the_flux_statement_is_normalised_by_the_plug_inflow():
+    """Unnormalised, its gradient was 1/q_ref^2 = 201x weaker than slab_flux at the same residual."""
+    from training.rans_train import (
+        boundary_residuals,
+        evaluate,
+        frame_weight_rows,
+        window_inflow,
+    )
+
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    net = ModifiedFourierNet(n_f=8, width=16, layers=2).to(DTYPE)
+    mask = FluidMask(grids.mask, 0.12).to(DTYPE)
+    stage = _stage(window=0, transient=False, parameterised=True)
+    batch = _batch(stage)
+    residuals = boundary_residuals(net, mask, batch, scales, stage)
+
+    centre = torch.as_tensor(scales.centre, dtype=DTYPE)
+    window_field = evaluate(
+        net,
+        mask,
+        batch.windows.reshape(-1, 10),
+        scales,
+        False,
+        need_jacobian=False,
+        need_laplacian=False,
+    )
+    door_field = evaluate(
+        net,
+        mask,
+        batch.doors.reshape(-1, 10),
+        scales,
+        False,
+        need_jacobian=False,
+        need_laplacian=False,
+    )
+    batch_mu, n_windows, per_window = batch.windows.shape[:3]
+    index = (
+        torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu).long()
+    )
+    frame = frame_weight_rows(
+        window_field.coords * scales.l_ref + centre,
+        batch.aperture_low[index],
+        batch.aperture_high[index],
+        batch.in_plane[index],
+        scales.delta_frame,
+    )
+    tau_b = batch.windows[:, 0, 0, 3]
+    _, q_ref = window_inflow(batch, scales, frame, torch.ones_like(tau_b))
+
+    # the definition, spelled out rather than called: area-weighted mean normal flux over the six
+    # inlets less the two doors, divided by the plug inflow of six fully open windows
+    tilde = batch.areas_m2 / scales.l_ref**2
+    inflow = (
+        tilde[:n_windows]
+        * (
+            window_field.uvw.reshape(batch_mu, n_windows, per_window, 3)
+            * batch.inward.view(1, n_windows, 1, 3)
+        )
+        .sum(-1)
+        .mean(-1)
+    ).sum(-1, keepdim=True)
+    per_door = batch.doors.shape[2]
+    outflow = (
+        tilde[n_windows:]
+        * (
+            door_field.uvw.reshape(batch_mu, 2, per_door, 3)
+            * batch.outward.view(1, 2, 1, 3)
+        )
+        .sum(-1)
+        .mean(-1)
+    ).sum(-1, keepdim=True)
+    assert torch.allclose(residuals["flux"], (inflow - outflow) / q_ref, atol=1e-6)
+    # and the normalisation is what makes the floor meaningful: q_ref is O(0.1), so an unnormalised
+    # imbalance of the same size was ~14x larger than the statement the floor binds to
+    assert 0.05 < q_ref < 0.15, q_ref

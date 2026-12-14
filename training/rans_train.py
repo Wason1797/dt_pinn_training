@@ -94,10 +94,16 @@ class RunConfig:
     balance_temperature: float = 1.0
     balance_enabled: bool = True
     floor_continuity: float = 5.0  # minimum weight; 0 disables the floor
-    floor_flux: float = (
-        0.0  # the unnormalised twin of door_flux; the floor lives on that one now
+    floor_windows: float = (
+        8.0  # ABOVE door_flux: the inlets must deliver before the doors may pass air
     )
-    floor_door_flux: float = 3.0
+    floor_momentum: float = 2.0  # momentum held 4.6 % of the total with no floor at all
+    floor_flux: float = (
+        3.0  # on the q_ref-normalised statement; 0.0 was a floor on a dead term
+    )
+    floor_door_flux: float = (
+        1.0  # was 3.0 against an imposed inflow the windows could not deliver
+    )
     floor_slab_flux: float = 3.0
     # stage schedule (iterations) -- 32 000 in total, weighted toward the three transient windows
     # (24 000, 75 %). The steady stage inherits their spatial structure and only varies mu, so the
@@ -2389,6 +2395,7 @@ def flux_residual(
     inward: torch.Tensor,
     outward: torch.Tensor,
     l_ref: float,
+    q_ref: float,
 ) -> torch.Tensor:
     """``R_flux`` (B,1), computed from the boundary batches -- no separate flux points.
 
@@ -2399,6 +2406,10 @@ def flux_residual(
     its terms are ``Ã_k * mean(u.n)`` with ``Ã_k = A_k / L_ref²``. Passing ``A`` in m² multiplies the
     residual by ``L_ref² = 59.8`` and the loss by ``L_ref⁴ = 3581``, which the loss balancer hides but
     the raw total in the log does not.
+
+    **And divide the imbalance by ``q_ref``**, the plug inflow of six fully open windows (0.0705 at
+    this geometry). Unnormalised, its gradient was ``1/q_ref² = 201`` times weaker than
+    ``slab_flux``'s at the same residual, which is why the term sat at 0.1 % of the total.
     """
     tilde_areas = areas_m2 / float(l_ref) ** 2
     inflow = (
@@ -2407,7 +2418,7 @@ def flux_residual(
     outflow = (
         tilde_areas[6:] * (uvw_doors * outward.view(1, 2, 1, 3)).sum(-1).mean(dim=-1)
     ).sum(-1, keepdim=True)
-    return inflow - outflow
+    return (inflow - outflow) / float(q_ref)
 
 
 def door_throughflow(
@@ -3086,6 +3097,15 @@ def boundary_residuals(
     )
     residuals["doors"] = door_residual(door_field, batch.outward[door_index])
 
+    # The imposed inflow, once, for every mass statement below. ``ramp_b`` is (B,), not the window
+    # rows' (N, 1) ``ramp``: passing that one broadcasts silently into a q_in of the wrong length.
+    tau_b = batch.windows[:, 0, 0, 3]
+    ramp_b = torch.tanh(5.0 * tau_b) if stage.window == 1 else torch.ones_like(tau_b)
+    q_in, q_ref = window_inflow(batch, scales, frame, ramp_b)
+
+    # The measured-vs-measured balance, normalised by the plug inflow: O(1) by construction, so the
+    # floor on it means something. Unnormalised, its gradient was 1/q_ref^2 = 201x weaker than
+    # slab_flux at the same residual and the term was dead (0.1 % of the total).
     residuals["flux"] = flux_residual(
         window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
         door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
@@ -3093,13 +3113,8 @@ def boundary_residuals(
         batch.inward,
         batch.outward,
         scales.l_ref,
+        q_ref,
     )
-
-    # The imposed inflow, once, for both mass statements below. ``ramp_b`` is (B,), not the window
-    # rows' (N, 1) ``ramp``: passing that one broadcasts silently into a q_in of the wrong length.
-    tau_b = batch.windows[:, 0, 0, 3]
-    ramp_b = torch.tanh(5.0 * tau_b) if stage.window == 1 else torch.ones_like(tau_b)
-    q_in, q_ref = window_inflow(batch, scales, frame, ramp_b)
 
     # The doors must pass what the windows were TOLD to supply. ``flux`` balances the two MEASURED
     # sides, so a field that under-delivers at both ends could satisfy it; this one cannot be evaded
@@ -4603,7 +4618,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Annotated on purpose: a bare dict literal is inferred as dict[str, float], which unifies
         # BalancerKey to str and degrades the balancer to LossBalancer[str] for every caller below it.
         floors: Dict[LossKey, float] = {
+            "windows": cfg.floor_windows,
             "continuity": cfg.floor_continuity,
+            "momentum_x": cfg.floor_momentum,
+            "momentum_y": cfg.floor_momentum,
+            "momentum_z": cfg.floor_momentum,
             "flux": cfg.floor_flux,
             "slab_flux": cfg.floor_slab_flux,
             "door_flux": cfg.floor_door_flux,

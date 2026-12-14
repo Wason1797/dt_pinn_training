@@ -612,14 +612,17 @@ def test_gate_6_the_surface_partition_is_complete():
     areas = torch.as_tensor(
         [patch.area for patch in list(geo.inlets) + list(geo.doors)], dtype=DTYPE
     )
-    value = float(flux_residual(windows, doors, areas, inward, outward, 7.7355)[0])
+    # q_ref = 1.0 keeps this gate measuring the *area* normalisation alone
+    value = float(flux_residual(windows, doors, areas, inward, outward, 7.7355, 1.0)[0])
     hand = (float(areas[:6].sum()) - float(areas[6:].sum())) / 7.7355**2
     assert abs(value - hand) < 1e-12
 
     # drop one opening from the partition and the number moves by that opening's share
     trimmed = areas.clone()
     trimmed[0] = 0.0
-    partial = float(flux_residual(windows, doors, trimmed, inward, outward, 7.7355)[0])
+    partial = float(
+        flux_residual(windows, doors, trimmed, inward, outward, 7.7355, 1.0)[0]
+    )
     assert abs(partial - value) > 0.02
 
 
@@ -633,12 +636,12 @@ def test_gate_6_a_balanced_field_has_no_net_flux():
     # the door speed that balances the six inlets exactly
     balance = (6 * 1.7587) / (2 * 2.1088)
     doors = torch.full((1, 2, 4, 3), balance, dtype=DTYPE) * outward.reshape(1, 2, 1, 3)
-    value = flux_residual(windows, doors, areas, inward, outward, 7.7355)
+    value = flux_residual(windows, doors, areas, inward, outward, 7.7355, 1.0)
     assert abs(float(value[0])) < 1e-3
 
     flipped = outward.clone()
     flipped[0] = -flipped[0]
-    moved = flux_residual(windows, doors, areas, inward, flipped, 7.7355)
+    moved = flux_residual(windows, doors, areas, inward, flipped, 7.7355, 1.0)
     assert abs(float(moved[0]) - float(value[0])) > 0.1
 
 

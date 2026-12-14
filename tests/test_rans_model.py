@@ -23,6 +23,10 @@ def test_defaults_are_the_planned_run():
     assert cfg.audit_every == 10_000, (
         "the audit runs on a cadence, not at every stage end"
     )
+    assert (cfg.floor_windows, cfg.floor_door_flux) == (8.0, 1.0), (
+        "the hierarchy is the fix for door/win = 5.97: windows first, doors second"
+    )
+    assert (cfg.floor_flux, cfg.floor_momentum) == (3.0, 2.0)
 
 
 def test_smoke_shrinks_everything_but_keeps_the_contract():

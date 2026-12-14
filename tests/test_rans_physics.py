@@ -237,7 +237,10 @@ def test_flux_residual_is_dimensionless_in_the_areas():
     windows = _along(inward, 3, 5, 1.0)
     doors = _along(outward, 3, 4, 1.0)
     areas = torch.tensor([1.7587] * 6 + [2.1088] * 2, dtype=DTYPE)
-    value = flux_residual(windows, doors, areas, inward, outward, l_ref=7.7355)
+    # q_ref = 1.0 here: this test is about the area normalisation, which is 1/L_ref^2
+    value = flux_residual(
+        windows, doors, areas, inward, outward, l_ref=7.7355, q_ref=1.0
+    )
     expected = (6 * 1.7587 - 2 * 2.1088) / 7.7355**2
     assert value.shape == (3, 1)
     assert abs(float(value[0]) - expected) < 1e-9
