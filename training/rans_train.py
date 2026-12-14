@@ -1947,6 +1947,16 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
+MODEL_ARCH = "fourier_all_v1"
+"""Which forward pass a state dict belongs to.
+
+Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
+loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``RuntimeError`` about
+a size mismatch three frames inside torch, and the operator's next move is to guess.
+``load_checkpoint`` compares this string first and names both architectures.
+"""
+
+
 class ModifiedFourierNet(nn.Module):
     """Spec 5: a trainable Fourier lift, dual gates, six gated 256-wide layers, split heads.
 
@@ -3699,6 +3709,7 @@ def save_checkpoint(
     torch.save(
         {
             "model": model.state_dict(),
+            "model_arch": MODEL_ARCH,
             "model_shape": {
                 "n_f": getattr(model, "n_f", cfg.n_f),
                 "width": getattr(model, "width", cfg.width),
@@ -3754,6 +3765,13 @@ def load_checkpoint(
     to explain it.
     """
     payload = torch.load(Path(path), map_location="cpu", weights_only=False)
+    saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
+    if saved_arch != MODEL_ARCH:
+        raise ValueError(
+            f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
+            f"{MODEL_ARCH!r}. The weights are not loadable, and resuming would train a "
+            "different network than the one the run was about. Start a new run with a new --tag."
+        )
     shape = payload["model_shape"]
     # the run's dtype, not the file's: every run is float32, so a checkpoint is loaded as float32 on
     # whatever device asked for it and there is no second dtype to keep coherent

@@ -668,3 +668,27 @@ def test_the_voxels_and_the_sample_are_drawn_before_the_first_step(tmp_path):
     on_fluid = plot_domain_and_samples(geometry, grids, fluid, sampled, out, step=0)
     assert out.exists() and out.stat().st_size > 60_000
     assert on_fluid == 1.0, "every sampled point must land on a fluid voxel"
+
+
+# --------------------------------------------------------------------------- the architecture gate
+
+
+def test_a_checkpoint_naming_another_architecture_is_refused_by_name(tmp_path):
+    """A state dict from another network must fail with a sentence, not a torch size mismatch."""
+    geometry, scales, grids, _ = _scene()
+    target = save_checkpoint(
+        tmp_path / "m.pth",
+        _network(),
+        FluidMask(grids.mask, 0.12),
+        RunConfig(),
+        scales,
+        0,
+        1,
+        [],
+    )
+    payload = torch.load(target, map_location="cpu", weights_only=False)
+    assert payload["model_arch"] == "fourier_all_v1", "today's forward pass, named"
+    payload["model_arch"] = "some_older_arch"
+    torch.save(payload, target)
+    with pytest.raises(ValueError, match="some_older_arch"):
+        load_checkpoint(target)
