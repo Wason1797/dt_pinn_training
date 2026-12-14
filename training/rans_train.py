@@ -56,7 +56,6 @@ class RunConfig:
     nu: float = 1.51e-5  # m^2/s, air at 20 C
     delta_wall: float = 0.12  # m, hard no-slip layer thickness
     delta_frame: float = 0.05  # m, inlet taper at the window frame
-    delta_backflow: float = 0.02  # -, backflow indicator width
     # time horizon: three GEOMETRIC windows (section 2.4), one source of truth for every consumer
     window_edges: Tuple[float, float, float, float] = (0.0, 15.0, 75.0, 300.0)
     # distance grid
@@ -68,7 +67,6 @@ class RunConfig:
     width: int = 256
     layers: int = 6
     fourier_spatial: float = 3.0
-    fourier_parameter: float = 0.5
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8  # parameter vectors per step
     points_interior: int = (
@@ -1347,7 +1345,6 @@ class Scales:
     # compares them to RunConfig so the two cannot drift
     delta_wall: float = 0.12
     delta_frame: float = 0.05
-    delta_backflow: float = 0.02
 
     def tau(self, window: int, t_seconds: float) -> float:
         """Physical time -> this window's local tau in [0, 1]; ``window`` is 0-based."""
@@ -1991,13 +1988,9 @@ class ModifiedFourierNet(nn.Module):
         width: int = 256,
         layers: int = 6,
         fourier_spatial: float = 3.0,
-        # unused by the split lift, kept so an older run_config.json still constructs a RunConfig
-        # and so `main` keeps passing what it always passed
-        fourier_parameter: float = 0.5,
         seed: int = 0,
     ) -> None:
         super().__init__()
-        del fourier_parameter
         generator = torch.Generator().manual_seed(int(seed))
         # Space only. The seven parameter columns (tau, mu_1..mu_6) enter LINEARLY below: a trainable
         # frequency above 0.25 bends sin(2*pi*f*mu) downward as mu -> 1, which inverts "faster inlet,
@@ -2332,9 +2325,16 @@ def momentum_residual(
     return residual
 
 
-def theta0(value: torch.Tensor, width: float) -> torch.Tensor:
-    """Smoothed indicator of ``value < 0``: 1 under backflow, 0 under outflow, tanh across ``width``."""
-    return 0.5 * (1.0 - torch.tanh(value / float(width)))
+DOOR_GRAD_SCALE = 0.05
+"""Dimensionless weight on ``du~/dn~ = 0`` at a door, against ``p~ = 0``.
+
+A stated scale, not a transport coefficient. ``2 * nu_eff`` looked physical and was inert: near the
+doors nu_eff measures 5e-5 (0.05 m from the wall at |u| = 0.5) to 1.4e-3 (1 m away at |u| = 1), so
+under the squared loss its gradient contribution scales as (2 nu_eff)^2 = 4e-9 .. 7e-6 against p^2
+-- five to eight orders weaker, i.e. a row that only prints. 0.05 is 0.39 m of physical relaxation
+length, the order of the doorway's own dimensions (the throat slab sits 0.24 m upstream of the door
+plane), so the row is the same size as the gauge it sits beside.
+"""
 
 
 def window_residual(
@@ -2359,30 +2359,27 @@ def window_residual(
 
 def door_residual(
     field: Field,
-    nu_eff: torch.Tensor,
-    patch_index: torch.Tensor,
     outward: torch.Tensor,
-    delta_backflow: float,
 ) -> torch.Tensor:
-    """``R_door`` (N,3) = -p n + 2 nu_eff S_ik n_k - 0.5 * Theta0(u.n) |u|^2 n.
+    """``R_door`` (N, 4) = [p~, DOOR_GRAD_SCALE * (grad u~) . n_out].
 
-    ``Theta0`` fires on **backflow** (``u.n < 0`` with ``n`` the outward normal, i.e. air entering
-    through an outlet), so the penalty acts only where the door is doing the wrong thing.
+    Two independent statements, one per column block, so neither can pay for the other: the gauge
+    ``p~ = 0`` on the outflow plane (column 0) and the homogeneous Neumann condition
+    ``du~/dn_out = 0`` (columns 1-3). Summing them into one traction let the network spike the local
+    normal gradient inside door_0 and park the bill on p -- that is the 13.17 m/s jet.
+
+    There is **no backflow panel** (decided in review): net throughflow is enforced by ``flux``,
+    ``door_flux`` and the throat ``slab_flux`` plane, and a local "an outlet must not reverse" row
+    was the one that wanted to share a column with p. If a run shows a door pulling air in, add
+    ``theta0(u.n) * |u|^2`` as a fifth column -- never back into column 0.
     """
     if field.jacobian is None:
         raise ValueError(
             "door_residual needs field.jacobian: call evaluate with need_jacobian=True"
         )
     normal = outward.reshape(-1, 3)
-    normal_component = (field.uvw * normal).sum(dim=1, keepdim=True)
-    strain = 0.5 * (field.jacobian + field.jacobian.transpose(1, 2))
-    traction = 2.0 * nu_eff * (strain * normal.unsqueeze(1)).sum(dim=-1)
-    backflow = (
-        0.5
-        * theta0(normal_component, delta_backflow)
-        * (field.uvw**2).sum(dim=1, keepdim=True)
-    )
-    return -field.pressure * normal + traction - backflow * normal
+    du_dn = (field.jacobian * normal.unsqueeze(1)).sum(dim=-1)  # (N, 3)
+    return torch.cat([field.pressure, DOOR_GRAD_SCALE * du_dn], dim=1)
 
 
 def flux_residual(
@@ -2608,7 +2605,7 @@ class Residuals(TypedDict, total=False):
     momentum: "torch.Tensor"  # (N, 3) dimensionless momentum residual
     continuity: "torch.Tensor"  # (N,)
     windows: "torch.Tensor"  # (N, 3)
-    doors: "torch.Tensor"  # (N, 3)
+    doors: "torch.Tensor"  # (N, 4): the gauge then the three normal-gradient rows
     flux: "torch.Tensor"  # (B,)
     slab_flux: "torch.Tensor"  # (S, B)
     door_flux: "torch.Tensor"  # (B, 1)
@@ -2750,7 +2747,9 @@ def scalar_losses(residuals: Residuals, stage: Stage) -> TermTensors:
     if "windows" in residuals:
         losses["windows"] = residuals["windows"].abs().sum(dim=1).mean()
     if "doors" in residuals:
-        losses["doors"] = residuals["doors"].abs().sum(dim=1).mean()
+        # Squared, because the residual is now a gauge (p~) beside a gradient: an L1 norm over a
+        # vector whose columns carry different units is not a norm of anything.
+        losses["doors"] = residuals["doors"].pow(2).sum(dim=1).mean()
     if "door_flux" in residuals:
         losses["door_flux"] = residuals["door_flux"].pow(2).mean()
     if "flux" in residuals:
@@ -3077,13 +3076,7 @@ def boundary_residuals(
         .repeat_interleave(per_door)
         .repeat(batch_mu)
     )
-    residuals["doors"] = door_residual(
-        door_field,
-        _effective_viscosity(door_field, scales, stage.nu_floor),
-        door_index,
-        batch.outward[door_index],
-        scales.delta_backflow,
-    )
+    residuals["doors"] = door_residual(door_field, batch.outward[door_index])
 
     residuals["flux"] = flux_residual(
         window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
@@ -3774,7 +3767,6 @@ def save_checkpoint(
                 "h_room": scales.h_room,
                 "delta_wall": scales.delta_wall,
                 "delta_frame": scales.delta_frame,
-                "delta_backflow": scales.delta_backflow,
             },
             "stage_index": int(stage_index),
             "stage_step": int(stage_step),
@@ -4372,7 +4364,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         reference_scales(geometry, cfg.u_max, cfg.nu, cfg.window_edges),
         delta_wall=cfg.delta_wall,
         delta_frame=cfg.delta_frame,
-        delta_backflow=cfg.delta_backflow,
     )
     print(
         "%d inlets, %d closed, %d doors, L_ref %.4f m"
@@ -4477,7 +4468,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         width=cfg.width,
         layers=cfg.layers,
         fourier_spatial=cfg.fourier_spatial,
-        fourier_parameter=cfg.fourier_parameter,
         seed=cfg.seed,
     )
     model = model.to(device=device, dtype=dtype)

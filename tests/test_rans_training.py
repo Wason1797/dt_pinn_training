@@ -133,7 +133,7 @@ def test_scalar_losses_are_the_norms_they_claim_to_be():
     momentum = torch.tensor([[1.0, 2.0, 3.0], [1.0, 2.0, 3.0]], dtype=DTYPE)
     continuity = torch.tensor([[0.5], [0.5]], dtype=DTYPE)
     windows = torch.tensor([[1.0, -1.0, 0.0], [0.0, 2.0, 0.0]], dtype=DTYPE)
-    doors = torch.zeros(2, 3, dtype=DTYPE)
+    doors = torch.zeros(2, 4, dtype=DTYPE)
     flux = torch.tensor([[0.3], [0.3]], dtype=DTYPE)
     stage = Stage(
         label="w1",

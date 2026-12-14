@@ -12,6 +12,7 @@ import pytest
 import torch
 
 from training.rans_train import (
+    DOOR_GRAD_SCALE,
     GEOMETRY_DIR,
     Field,
     FluidMask,
@@ -278,11 +279,19 @@ def test_gate_2_the_pressure_gauge_does_not_move_the_momentum_residual():
         mask=torch.ones(64, 1, dtype=DTYPE),
         wall_distance=torch.ones(64, 1, dtype=DTYPE),
     )
-    index = torch.zeros(64, dtype=torch.long)
-    door_plain = door_residual(field_plain, nu_eff, index, normal, 0.02)
-    door_shifted = door_residual(field_shifted, nu_eff, index, normal, 0.02)
-    expected = -shift * normal
-    assert float((door_shifted - door_plain - expected).abs().max()) < 1e-12
+    # two arguments: the gate and the gradient need neither nu_eff nor a patch index
+    door_plain = door_residual(field_plain, normal)
+    door_shifted = door_residual(field_shifted, normal)
+    difference = door_shifted - door_plain
+    assert difference.shape == (64, 4), (
+        "gauge block first, then the three gradient rows"
+    )
+    # p enters column 0 positively now (it is the gauge itself, not -p n), and the gradient rows do
+    # not see a pressure shift at all -- which is the whole point of the split.
+    assert torch.allclose(
+        difference[:, 0], torch.full((64,), shift, dtype=DTYPE), atol=1e-12
+    )
+    assert float(difference[:, 1:].abs().max()) < 1e-12
 
 
 # --------------------------------------------------------------------------- gate 3
@@ -636,38 +645,46 @@ def test_gate_6_a_balanced_field_has_no_net_flux():
 # --------------------------------------------------------------------------- gate 7
 
 
-def test_gate_7_the_backflow_indicator_has_the_right_sign():
-    """T-35: outflow is clean; backflow carries a traction that points against the outflow."""
-    normal = torch.tensor([[0.0, -1.0, 0.0]], dtype=DTYPE)
-    jac = torch.zeros(1, 3, 3, dtype=DTYPE)
-    pressure = torch.zeros(1, 1, dtype=DTYPE)
+def test_gate_7_the_door_condition_is_a_gauge_plus_a_scaled_normal_gradient():
+    """T-35: p = 0 and 0.05 du/dn = 0 are separate columns, so neither can pay for the other.
 
-    def residual(speed_y: float):
-        uvw = torch.tensor([[0.0, speed_y, 0.0]], dtype=DTYPE)
+    There is no backflow panel (decided in review): net throughflow is enforced by flux, door_flux
+    and the throat slab, and a local "an outlet must not reverse" row was the one that wanted to
+    share a column with p.
+    """
+    normal = torch.tensor([[0.0, -1.0, 0.0]], dtype=DTYPE)
+
+    def residual(speed_y: float, stretch: float = 0.0, p: float = 0.0):
+        jac = torch.tensor(
+            [[[0.0, 0.0, 0.0], [0.0, stretch, 0.0], [0.0, 0.0, 0.0]]], dtype=DTYPE
+        )
         field = Field(
             coords=torch.zeros(1, 3, dtype=DTYPE),
-            uvw=uvw,
-            pressure=pressure,
+            uvw=torch.tensor([[0.0, speed_y, 0.0]], dtype=DTYPE),
+            pressure=torch.full((1, 1), p, dtype=DTYPE),
             jacobian=jac,
             laplacian=torch.zeros(1, 3, dtype=DTYPE),
             mask=torch.ones(1, 1, dtype=DTYPE),
             wall_distance=torch.zeros(1, 1, dtype=DTYPE),
         )
-        return door_residual(
-            field,
-            torch.zeros(1, 1, dtype=DTYPE),
-            torch.zeros(1, dtype=torch.long),
-            normal,
-            0.02,
-        )
+        return door_residual(field, normal)
 
     outflow = residual(-0.8)  # u.n = +0.8, air leaving through the door
-    assert float(outflow.abs().max()) < 1e-10
+    assert outflow.shape == (1, 4)
+    assert float(outflow.abs().max()) < 1e-12, (
+        "linear BC: uniform outflow, p = 0, no gradient"
+    )
 
-    backflow = residual(0.8)  # u.n = -0.8, air coming in through an outlet
-    along_normal = float((backflow * normal).sum())
-    assert abs(along_normal + 0.32) < 1e-3, along_normal
-    assert along_normal < 0.0
+    # the gauge column and a gradient column are independent: p = 3.7 moves column 0 only, and the
+    # stretch moves column 1 only. In one summed traction these two would trade against each other,
+    # which is how the network grew a 13.17 m/s jet inside door_0.
+    stretched = residual(0.8, stretch=-0.5, p=3.7)
+    assert stretched.shape == (1, 4)
+    assert abs(float(stretched[0, 0]) - 3.7) < 1e-12, "p alone"
+    # columns are [p, du/dn_x, du/dn_y, du/dn_z]; with du_y/dy = -0.5 and n_out = (0, -1, 0) the
+    # normal derivative is +0.5, and it must sit in the y column on its own
+    assert abs(float(stretched[0, 2]) - DOOR_GRAD_SCALE * 0.5) < 1e-12
+    assert float(stretched[0, 1]) == 0.0 and float(stretched[0, 3]) == 0.0
 
 
 def test_the_pipeline_takes_a_step_without_exploding():

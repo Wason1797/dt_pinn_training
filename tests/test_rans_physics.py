@@ -7,6 +7,7 @@ import pytest
 import torch
 
 from training.rans_train import (
+    DOOR_GRAD_SCALE,
     Field,
     ModifiedFourierNet,
     Scales,
@@ -191,28 +192,30 @@ def test_window_residual_is_zero_on_the_target_and_minus_it_at_rest():
     )
 
 
-def test_door_residual_penalises_backflow_only():
-    jac = torch.zeros(2, 3, 3, dtype=DTYPE)
-    outward = torch.tensor([[0.0, -1.0, 0.0], [0.0, -1.0, 0.0]], dtype=DTYPE)
-    # row 0 flows out (u.n = -u_y > 0), row 1 flows back in (u.n < 0)
-    uvw = torch.tensor([[0.0, -1.0, 0.0], [0.0, 1.0, 0.0]], dtype=DTYPE)
-    pressure = torch.zeros(2, 1, dtype=DTYPE)
+def test_a_door_is_a_gauge_and_a_normal_gradient_and_nothing_else():
+    """The door condition is linear: p = 0, then 0.05 du/dn = 0. No backflow panel by decision."""
+    outward = torch.tensor([[0.0, -1.0, 0.0]], dtype=DTYPE)
+    jac = torch.tensor(
+        [[[0.0, 0.0, 0.0], [0.0, -0.4, 0.0], [0.0, 0.0, 0.0]]], dtype=DTYPE
+    )
     field = Field(
-        coords=torch.zeros(2, 3, dtype=DTYPE),
-        uvw=uvw,
-        pressure=pressure,
+        coords=torch.zeros(1, 3, dtype=DTYPE),
+        uvw=torch.tensor([[0.0, 0.9, 0.0]], dtype=DTYPE),  # air pushing back in
+        pressure=torch.zeros(1, 1, dtype=DTYPE),
         jacobian=jac,
-        laplacian=torch.zeros(2, 3, dtype=DTYPE),
-        mask=torch.ones(2, 1, dtype=DTYPE),
-        wall_distance=torch.zeros(2, 1, dtype=DTYPE),
+        laplacian=torch.zeros(1, 3, dtype=DTYPE),
+        mask=torch.ones(1, 1, dtype=DTYPE),
+        wall_distance=torch.zeros(1, 1, dtype=DTYPE),
     )
-    nu_eff = torch.zeros(2, 1, dtype=DTYPE)
-    residual = door_residual(
-        field, nu_eff, torch.tensor([0, 1]), outward, delta_backflow=0.02
+    residual = door_residual(field, outward)
+    assert residual.shape == (1, 4)
+    assert float(residual[0, 0]) == 0.0, (
+        "p = 0, and inflow through a door is not penalised"
     )
-    assert torch.allclose(residual[0], torch.zeros(3, dtype=DTYPE), atol=1e-6)
-    # backflow carries -0.5 * |u|^2 * n, and n is (0,-1,0) so the y component is +0.5
-    assert abs(float(residual[1, 1]) - 0.5) < 1e-3
+    # du/dn_out = jac . n_out with n_out = (0, -1, 0): the y row of the jacobian meets n_y, and the
+    # columns of the residual are [p, du/dn_x, du/dn_y, du/dn_z] -- so the stretch lands in column 2
+    assert abs(float(residual[0, 2]) - DOOR_GRAD_SCALE * 0.4) < 1e-12
+    assert float(residual[0, 1]) == 0.0 and float(residual[0, 3]) == 0.0
 
 
 def _along(
