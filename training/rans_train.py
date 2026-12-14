@@ -82,7 +82,9 @@ class RunConfig:
     points_per_door: int = 3200  # split over 2 doors
     points_ic: int = 3200
     points_per_slab: int = 256  # per plane, per mu vector -- see make_batch
-    coarse_factor: float = 0.1875  # 10 000 x 0.1875 = 1 875 coarse points
+    # 6 000 coarse points (10 000 x 0.6): measured 2.57 s/step and 12.6 GB peak, against 1 875 /
+    # 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
+    coarse_factor: float = 0.6
     # one graph per step, not four: the chunking splits the graph, not the loss, so chunks = 1 costs
     # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
     interior_chunks: int = 1

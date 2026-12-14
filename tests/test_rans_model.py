@@ -18,10 +18,10 @@ def test_defaults_are_the_planned_run():
     assert cfg.points_interior == 10_000
     assert cfg.interior_chunks == 1
     assert cfg.points_interior // cfg.interior_chunks == 10_000
-    assert cfg.coarse_factor == 0.1875, (
-        "the coarse stages stay a fixed fraction of points_interior"
+    assert cfg.coarse_factor == 0.6, (
+        "6000/10000: the coarse stages take the memory headroom the 32 GB machine has"
     )
-    assert round(cfg.points_interior * cfg.coarse_factor) == 1_875
+    assert round(cfg.points_interior * cfg.coarse_factor) == 6_000
     assert cfg.audit_every == 10_000, (
         "the audit runs on a cadence, not at every stage end"
     )
