@@ -424,3 +424,29 @@ def test_the_flux_statement_is_normalised_by_the_plug_inflow():
     # and the normalisation is what makes the floor meaningful: q_ref is O(0.1), so an unnormalised
     # imbalance of the same size was ~14x larger than the statement the floor binds to
     assert 0.05 < q_ref < 0.15, q_ref
+
+
+def test_a10_flags_a_passive_parameter_and_passes_a_sloped_one():
+    """A10 is the fitness function for the inlet inversion: Q_win must RISE with mu."""
+    from training.rans_train import a10_monotone
+
+    mu = np.zeros((6, 6))
+    mu[:, 0] = np.linspace(0.0, 1.0, 6)
+
+    sloped = a10_monotone(0.2 + 0.8 * mu[:, 0], mu, spread=0.30, min_range=0.15)
+    assert sloped["passed"], sloped
+    assert sloped["worst_slope"] > 0.5, sloped
+    assert sloped["swept"] == [0], sloped
+
+    flat = a10_monotone(np.full(6, 0.5), mu, spread=0.30, min_range=0.15)
+    assert not flat["passed"] and flat["worst_slope"] == 0.0
+    assert flat["reason"] == "Q_win barely moves", flat
+
+    # a ladder that never moves the parameter is not evidence either way
+    narrow = np.full((6, 6), 0.5)
+    narrow[:, 0] = np.linspace(0.50, 0.55, 6)
+    unswept = a10_monotone(
+        0.2 + 0.8 * np.linspace(0.0, 1.0, 6), narrow, spread=0.30, min_range=0.15
+    )
+    assert not unswept["passed"] and unswept["swept"] == []
+    assert unswept["reason"] == "no parameter was swept", unswept

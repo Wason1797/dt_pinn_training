@@ -2742,6 +2742,8 @@ class AuditNumbers(TypedDict):
     A8_door0_share: float
     A8_door1_share: float
     A8_door_share_spread: float
+    A10_monotone: float  # 1.0 pass, 0.0 fail: Q_win must RISE with every mu
+    A10_worst_slope: float  # nan when no parameter was swept
 
 
 class StartupPaths(TypedDict):
@@ -4198,6 +4200,38 @@ def audit_field(
     numbers["A8_door0_share"] = float(np.nanmean(shares_array[:, 0]))
     numbers["A8_door1_share"] = float(np.nanmean(shares_array[:, 1]))
     numbers["A8_door_share_spread"] = float(np.nanstd(shares_array[:, 0]))
+
+    # ---- A10 monotone window discharge in every parameter
+    # The fitness function for the inlet inversion: Q_win has to RISE with each mu. One ladder per
+    # parameter, the other five held at 0.7, and the discharge is the median over the two doors so
+    # that neither the door split nor a single nozzle decides the verdict.
+    ladder = np.linspace(0.0, 1.0, 5)
+    rows = np.tile(np.full(6, 0.7), (6 * len(ladder), 1))
+    for index in range(6):
+        rows[index * len(ladder) : (index + 1) * len(ladder), index] = ladder
+    door_points = [sample_patch(patch, 200, rng) for patch in geometry.doors]
+    discharge = np.empty(len(rows))
+    for row_index, row in enumerate(rows):
+        per_door = []
+        for points, patch in zip(door_points, geometry.doors):
+            field = field_at(points, np.repeat(row[None, :], len(points), axis=0), 1.0)
+            per_door.append(
+                float(
+                    (field.uvw.detach().cpu().numpy() @ patch.outward_normal).mean()
+                    * patch.area
+                )
+            )
+        discharge[row_index] = float(np.median(per_door))
+    monotone = a10_monotone(discharge, rows)
+    numbers["A10_monotone"] = 1.0 if monotone["passed"] else 0.0
+    # nan when the ladder moved no parameter, because then nothing was measured -- a 0.0 slope
+    # would read as "flat response", which is a different and wrong diagnosis. When the discharge
+    # really is flat, the slope is 0.0 and must stay 0.0.
+    numbers["A10_worst_slope"] = (
+        float("nan")
+        if monotone["reason"] == "no parameter was swept"
+        else monotone["worst_slope"]
+    )
     return AuditNumbers(
         A1_flux_ratio=numbers["A1_flux_ratio"],
         A1_door0_ratio=numbers["A1_door0_ratio"],
@@ -4216,6 +4250,8 @@ def audit_field(
         A8_door0_share=numbers["A8_door0_share"],
         A8_door1_share=numbers["A8_door1_share"],
         A8_door_share_spread=numbers["A8_door_share_spread"],
+        A10_monotone=numbers["A10_monotone"],
+        A10_worst_slope=numbers["A10_worst_slope"],
     )
 
 
@@ -4246,6 +4282,92 @@ def _write_audit(
     path.with_name("audit_%06d.json" % int(iteration)).write_text(payload)
 
 
+class A10Result(TypedDict):
+    """What ``a10_monotone`` decides, and why. ``reason`` is empty only when it swept something.
+
+    The key is ``passed``, not ``pass``: the latter is a keyword and cannot name a TypedDict field.
+    """
+
+    passed: bool
+    worst_slope: float
+    best_slope: float
+    swept: list[int]
+    reason: str
+
+
+def a10_monotone(
+    values: np.ndarray,
+    mu_rows: np.ndarray,
+    spread: float = 0.30,
+    min_range: float = 0.15,
+) -> A10Result:
+    """Is the window discharge monotone in every parameter that was swept?
+
+    ``values`` is one window-discharge scalar per row of ``mu_rows`` (B, 6). A parameter counts as
+    swept when the ladder moved it by at least ``min_range``. The test is
+    ``d(Q_win²) / d(mu_j²) > 0`` rather than a plain difference in mu: the flow should scale with
+    the *pressure* difference, and the audit measures a discharge, so mu² is the comparable scale.
+    A run whose Q_win barely moves at all fails with ``reason`` set, since a flat response passes a
+    monotonicity check for entirely the wrong reason.
+    """
+    values = np.asarray(values, dtype=float).reshape(-1)
+    rows = np.asarray(mu_rows, dtype=float).reshape(len(values), -1)
+    if len(values) < 3:
+        return A10Result(
+            **{
+                "passed": False,
+                "worst_slope": 0.0,
+                "best_slope": 0.0,
+                "swept": [],
+                "reason": "fewer than three samples",
+            }
+        )
+    span = float(values.max() - values.min())
+    if span <= 0.0 or span / max(abs(float(values.mean())), 1e-12) < spread:
+        return A10Result(
+            **{
+                "passed": False,
+                "worst_slope": 0.0,
+                "best_slope": 0.0,
+                "swept": [],
+                "reason": "Q_win barely moves",
+            }
+        )
+    swept: list[int] = []
+    worst = float("inf")
+    best = float("-inf")
+    for index in range(rows.shape[1]):
+        column = rows[:, index]
+        if float(column.max() - column.min()) < min_range:
+            continue
+        # Q_win^2 against mu^2, so a rising discharge gives a POSITIVE slope -- the docstring's
+        # "d(Q_win²)/d(mu_j²) > 0". (The first version fitted -Q_win² and reported -0.93 for a
+        # perfectly good rising ladder: the function was right, its sign was not.)
+        slope = float(np.polyfit(column**2, values**2, 1)[0])
+        swept.append(index)
+        worst = min(worst, slope)
+        best = max(best, slope)
+    if not swept:
+        return A10Result(
+            **{
+                "passed": False,
+                "worst_slope": 0.0,
+                "best_slope": 0.0,
+                "swept": [],
+                "reason": "no parameter was swept",
+            }
+        )
+    return A10Result(
+        **{
+            "passed": worst > 0.0,
+            "worst_slope": worst,
+            "best_slope": best,
+            "swept": swept,
+            "reason": "" if worst > 0.0 else "a swept parameter inverts",
+        }
+    )
+
+
 def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
     """The audit rounded for the log line. Written key by key: ``numbers.items()`` on a TypedDict
     yields ``object`` values, and a comprehension over it will not type-check.
@@ -4268,6 +4390,8 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A8_door0_share": round(numbers["A8_door0_share"], 4),
         "A8_door1_share": round(numbers["A8_door1_share"], 4),
         "A8_door_share_spread": round(numbers["A8_door_share_spread"], 4),
+        "A10_monotone": round(numbers["A10_monotone"], 1),
+        "A10_worst_slope": round(numbers["A10_worst_slope"], 4),
     }
 
 
