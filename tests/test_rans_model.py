@@ -12,14 +12,16 @@ def test_defaults_are_the_planned_run():
     assert (cfg.layers, cfg.width, cfg.n_f) == (6, 256, 64)
     assert cfg.window_edges == (0.0, 15.0, 75.0, 300.0)
     assert cfg.inference_every == 10_000
-    # 4 800, not the planned 19 200: measured at the real grid, fifteen backward passes over 2 400
-    # interior points peak at 14 GB and 4 800 at 21 GB, so the default batch is the largest that fits
-    # a 20-25 GB machine, and interior_chunks splits the graph so even that stays bounded
-    assert cfg.points_interior == 6_400
-    assert cfg.interior_chunks == 4
-    assert cfg.points_interior // cfg.interior_chunks == 1_600
-    assert cfg.coarse_factor == 0.1875, "the coarse stages must stay at 1 200 points"
-    assert round(cfg.points_interior * cfg.coarse_factor) == 1_200
+    # 10 000 points in ONE graph on a 32 GB machine: measured 19.9 GB peak and 3.98 s/step; 12 800
+    # in one graph peaks at 25 GB of the 26.8 GB recommended and thrashes to 9.7 s. Four chunks of
+    # 1 600 at 6 400 points was 3.2 GB and 3.6 s/step.
+    assert cfg.points_interior == 10_000
+    assert cfg.interior_chunks == 1
+    assert cfg.points_interior // cfg.interior_chunks == 10_000
+    assert cfg.coarse_factor == 0.1875, (
+        "the coarse stages stay a fixed fraction of points_interior"
+    )
+    assert round(cfg.points_interior * cfg.coarse_factor) == 1_875
     assert cfg.audit_every == 10_000, (
         "the audit runs on a cadence, not at every stage end"
     )

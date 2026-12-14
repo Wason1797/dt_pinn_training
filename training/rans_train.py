@@ -74,19 +74,18 @@ class RunConfig:
     fourier_spatial: float = 3.0
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8  # parameter vectors per step
-    points_interior: int = (
-        6_400  # +33 % where A1/A4 fail; the chunk size is what costs memory
-    )
+    # 10 000 points in ONE graph: measured 19.9 GB peak and 3.98 s/step on a 32 GB machine
+    # (recommended max 26.8 GB); 12 800 in one graph peaks at 25 GB and thrashes to 9.7 s. The old
+    # 6 400 in 4 chunks of 1 600 was 3.2 GB and 3.6 s/step at half the points.
+    points_interior: int = 10_000
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
     points_ic: int = 3200
     points_per_slab: int = 256  # per plane, per mu vector -- see make_batch
-    coarse_factor: float = (
-        0.1875  # 6 400 x 0.1875 = 1 200: the coarse stages are UNCHANGED
-    )
-    interior_chunks: int = (
-        4  # interior points per graph = points_interior / this = 1 600
-    )
+    coarse_factor: float = 0.1875  # 10 000 x 0.1875 = 1 875 coarse points
+    # one graph per step, not four: the chunking splits the graph, not the loss, so chunks = 1 costs
+    # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
+    interior_chunks: int = 1
     # optimisation
     lr: float = 5e-4
     lr_decay: float = 0.999947
@@ -4872,7 +4871,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             because a pool carrying one mu bakes one inlet into the refinement, and the mesh then
             becomes a one-inlet mesh -- the failure A10 exists to catch.
             """
-            chunk = max(200, stage.points.n_interior // max(1, cfg.interior_chunks))
+            # Capped at 1 600 rows whatever the training chunk is: the scorer has no backward pass
+            # to free its graph, and with interior_chunks = 1 the training size would put a
+            # 10 000-point forward graph on top of the 16 000-candidate pool.
+            chunk = max(
+                200, min(1_600, stage.points.n_interior // max(1, cfg.interior_chunks))
+            )
             scores = np.zeros(len(points), dtype=np.float64)
             for level in (0.3, 0.9):
                 for start in range(0, len(points), chunk):
