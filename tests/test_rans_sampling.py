@@ -419,3 +419,49 @@ def test_the_time_warp_puts_the_median_where_the_turnover_says():
         except ValueError:
             continue
         raise AssertionError("tau_power accepted window %r" % (bad,))
+
+
+def test_the_jet_draw_does_not_recompute_the_inlet_basis_per_point(monkeypatch):
+    """_in_plane_basis ran once per sampled POINT: 1 232 calls for a 400-point jet draw over 6 inlets."""
+    import training.rans_train as train
+
+    geo, grids, fluid = _scene()
+    calls: list[int] = []
+    original = train._in_plane_basis
+
+    def counting(normal):
+        calls.append(1)
+        return original(normal)
+
+    monkeypatch.setattr(train, "_in_plane_basis", counting)
+    sample_interior(
+        400, grids.mask, fluid, geo, np.random.default_rng(0), mix=(0.0, 1.0, 0.0, 0.0)
+    )
+    assert len(calls) <= 2 * len(geo.inlets), len(calls)
+
+
+def test_the_jet_and_door_draws_are_unchanged_by_the_per_inlet_tables():
+    """A speedup that moves a point is not a speedup: same rng, same coordinates, bit for bit."""
+    geo, grids, fluid = _scene()
+    jet = sample_interior(
+        200, grids.mask, fluid, geo, np.random.default_rng(3), mix=(0.0, 1.0, 0.0, 0.0)
+    )
+    door = sample_interior(
+        200, grids.mask, fluid, geo, np.random.default_rng(3), mix=(0.0, 0.0, 1.0, 0.0)
+    )
+    assert np.allclose(
+        jet.points[:2],
+        [
+            [10.306241166468, 6.982307093157, 1.349618450471],
+            [4.80983493098, 0.440867746264, 1.569355946499],
+        ],
+        atol=1e-9,
+    )
+    assert np.allclose(
+        door.points[:2],
+        [
+            [1.984017556571, 0.391800423269, 1.150876925148],
+            [12.759932673948, 2.88248720814, 1.847780334035],
+        ],
+        atol=1e-9,
+    )

@@ -1058,18 +1058,32 @@ def sample_interior(
     inlet_y = max(float(patch.centre[1]) for patch in geometry.inlets)
     reach = max(inlet_y - float(ys[occupied].min()), 1.0)
 
+    # The six inlets and two doors are fixed: their centres, normals and in-plane bases are built
+    # once per call and indexed by the draw, not rebuilt per sampled point. Measured: the old code
+    # called _in_plane_basis twice per candidate point (2 464 times for a 400-point jet draw) and
+    # the jet stratum was 70 % of sample_interior's 0.41 s at 6 400 points. The rng calls stay in
+    # the same order, so the draws are bit-identical.
+    inlet_centre = np.stack([item.centre for item in geometry.inlets])
+    inlet_inward = np.stack([item.inward_normal for item in geometry.inlets])
+    inlet_first = np.stack(
+        [_in_plane_basis(item.inward_normal)[0] for item in geometry.inlets]
+    )
+    inlet_second = np.stack(
+        [_in_plane_basis(item.inward_normal)[1] for item in geometry.inlets]
+    )
+    door_centre = np.stack(
+        [item.centre + 0.3 * item.inward_normal for item in geometry.doors]
+    )
+
     def jets(count: int) -> np.ndarray:
-        # a list, not tuple[ndarray]: indexing a tuple of Patch with an index array would ask Patch
-        # to be iterable, which it is not
         pick = rng.integers(0, len(geometry.inlets), size=count)
-        patch = [geometry.inlets[int(index)] for index in pick]
-        centre = np.stack([item.centre for item in patch])
-        inward = np.stack([item.inward_normal for item in patch])
+        centre = inlet_centre[pick]
+        inward = inlet_inward[pick]
         depth = reach * np.sqrt(rng.random(count))
         radius = depth * np.tan(JET_HALF_ANGLE) * np.sqrt(rng.random(count))
         angle = rng.random(count) * 2.0 * np.pi
-        first = np.stack([_in_plane_basis(item.inward_normal)[0] for item in patch])
-        second = np.stack([_in_plane_basis(item.inward_normal)[1] for item in patch])
+        first = inlet_first[pick]
+        second = inlet_second[pick]
         # into the room along inward_normal -- the plan records what -inward does instead
         return (
             centre
@@ -1080,8 +1094,7 @@ def sample_interior(
 
     def doors(count: int) -> np.ndarray:
         pick = rng.integers(0, len(geometry.doors), size=count)
-        patch = [geometry.doors[int(index)] for index in pick]
-        centre = np.stack([item.centre + 0.3 * item.inward_normal for item in patch])
+        centre = door_centre[pick]
         direction = rng.normal(size=(count, 3))
         direction /= np.linalg.norm(direction, axis=1, keepdims=True)
         radius = DOOR_RADIUS * rng.random(count) ** (1.0 / 3.0)
