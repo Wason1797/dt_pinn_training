@@ -2,6 +2,8 @@
 
 import time
 
+import pytest
+
 from training.rans_train import RunConfig, parse_args, resolve_run_date
 
 
@@ -51,3 +53,14 @@ def test_the_run_date_is_a_flag_and_a_resume_inherits_it():
     assert resolve_run_date("", "2026-12-13") == "2026-12-13"
     assert resolve_run_date("2026-12-14", "2026-12-13") == "2026-12-14"
     assert resolve_run_date("", "") == time.strftime("%Y-%m-%d")
+
+
+def test_warm_start_is_a_flag_of_its_own_and_excludes_resume():
+    """Warm start seeds a new run; resume continues a checkpoint's own stage -- never both."""
+    cfg = parse_args(["--warm-start", "outputs/2026-12-14/rans_ns/model_final.pth"])
+    assert cfg.warm_start == "outputs/2026-12-14/rans_ns/model_final.pth"
+    assert cfg.resume == ""
+    assert parse_args([]).warm_start == ""
+    assert parse_args([]).resume == ""
+    with pytest.raises(SystemExit):
+        parse_args(["--resume", "a.pth", "--warm-start", "b.pth"])

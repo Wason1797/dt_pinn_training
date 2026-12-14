@@ -41,6 +41,7 @@ from training.rans_train import (
     stage_keys,
     stage_points,
     to_features,
+    warm_start_from,
     write_pvd,
 )
 
@@ -745,3 +746,80 @@ def test_a_checkpoint_reloaded_on_a_device_keeps_the_sealed_panes_there(tmp_path
     # the crash site: a coordinate tensor on the device meeting the two sealed buffers
     coords = torch.zeros(3, 3, device="mps", dtype=torch.float32)
     assert loaded.wall_distance(coords).shape == (3, 1)
+
+
+def test_a_warm_start_takes_the_weights_and_ignores_the_position(tmp_path):
+    """A finished run's checkpoint seeds a new run: weights copied, stage/step/optimiser ignored."""
+    geometry, scales, grids, _ = _scene()
+    source = _network()
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
+        torch.float32
+    )
+    optimiser = torch.optim.Adam(source.parameters(), lr=5e-4)
+    source.first.weight.grad = torch.ones_like(source.first.weight)
+    optimiser.step()
+    target = save_checkpoint(
+        tmp_path / "model_final.pth",
+        source,
+        mask,
+        RunConfig(tag="source"),
+        scales,
+        4,
+        32_000,
+        [],
+        optimiser=optimiser,
+        balancer_weights={"windows": 8.0},
+    )
+
+    torch.manual_seed(3)
+    fresh = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    assert any(
+        not torch.equal(left, fresh.state_dict()[name])
+        for name, left in source.state_dict().items()
+    ), (
+        "the fresh network must start from different weights for the test to mean anything"
+    )
+    fresh_mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
+        torch.float32
+    )
+    model, mask_module = warm_start_from(target, fresh, fresh_mask, scales)
+    assert model is fresh and mask_module is fresh_mask
+    for name, value in source.state_dict().items():
+        assert torch.equal(model.state_dict()[name], value), name
+    # the mask already matched this run's grid: verified, not replaced
+    fresh_values = fresh_mask.values
+    kept_values = mask_module.values
+    assert isinstance(fresh_values, torch.Tensor)
+    assert isinstance(kept_values, torch.Tensor)
+    assert torch.equal(kept_values, fresh_values)
+
+
+def test_a_warm_start_refuses_another_room_or_network_shape(tmp_path):
+    geometry, scales, grids, _ = _scene()
+    target = save_checkpoint(
+        tmp_path / "model_final.pth",
+        _network(),
+        FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
+            torch.float32
+        ),
+        RunConfig(),
+        scales,
+        4,
+        32_000,
+        [],
+    )
+
+    other_scales = reference_scales(geometry, 4.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    with pytest.raises(ValueError, match="same room and scales"):
+        warm_start_from(
+            target,
+            _network(),
+            FluidMask(grids.mask, 0.12).to(torch.float32),
+            other_scales,
+        )
+
+    wide = FourierMLP(n_f=8, width=32, layers=2).to(torch.float32)
+    with pytest.raises(ValueError, match="width"):
+        warm_start_from(
+            target, wide, FluidMask(grids.mask, 0.12).to(torch.float32), scales
+        )

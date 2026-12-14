@@ -168,6 +168,9 @@ class RunConfig:
     run_date: str = ""
     max_iters: int = 0  # >0 overrides every stage's length (smoke/ETA runs)
     resume: str = ""  # checkpoint to resume from
+    # a fresh run whose weights start in another run's checkpoint: stage 1, iteration 0, new
+    # optimiser/scheduler/balancer/history. --resume continues that checkpoint's stage instead.
+    warm_start: str = ""
     dry_run: bool = False  # build geometry, plots and the mask, then exit
     # provenance
     data_free: bool = (
@@ -197,6 +200,11 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         "--max-iters", type=int, default=0, help="override every stage length"
     )
     parser.add_argument("--resume", default="", help="checkpoint to resume from")
+    parser.add_argument(
+        "--warm-start",
+        default="",
+        help="checkpoint whose weights seed a new run (stage 1, fresh optimiser; not a resume)",
+    )
     parser.add_argument(
         "--run-date",
         default="",
@@ -234,12 +242,18 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         help="how to draw: a graphics protocol, or ANSI blocks",
     )
     args = parser.parse_args(list(argv))
+    if args.resume and args.warm_start:
+        parser.error(
+            "--resume continues the checkpoint's own stage; --warm-start seeds a new run. "
+            "Pick one."
+        )
 
     cfg = RunConfig(
         tag=args.tag,
         device=args.device,
         max_iters=args.max_iters,
         resume=args.resume,
+        warm_start=args.warm_start,
         seed=args.seed,
         dry_run=args.dry_run,
         run_date=args.run_date,
@@ -3991,6 +4005,85 @@ def load_checkpoint(
     return model, mask_module, config, payload
 
 
+def warm_start_from(
+    path: Path,
+    model: FourierMLP,
+    mask_module: FluidMask,
+    scales: Scales,
+) -> Tuple[FourierMLP, FluidMask]:
+    """Start a new run from another run's weights, refusing a checkpoint from another room or net.
+
+    This is the weights-only half of ``--resume``: the caller keeps its fresh optimiser, scheduler,
+    balancer and history and still begins at stage 1, iteration 0. The checkpoint's position is
+    deliberately ignored -- a finished run's ``model_final.pth`` carries ``stage_index = len(stages)``,
+    which ``--resume`` treats as "nothing left to do" and exits after zero steps.
+
+    The compatibility checks are equations, not cosmetics: the weights live in the dimensionless
+    frame built from ``scales`` (``u_ref``/``l_ref``/``re_0``/``centre``) and are evaluated through
+    the checkpoint's wall mask, so a different room, speed range, viscosity or grid would silently
+    change what the loaded weights mean. The mask buffers are verified too, not copied: a run
+    rebuilds them from its own cached grid, and they must agree.
+    """
+    path = Path(path)
+    _loaded_model, loaded_mask, _, payload = load_checkpoint(path)
+    shape = payload["model_shape"]
+    for name, loaded, wanted in (
+        ("n_f", shape["n_f"], model.n_f),
+        ("width", shape["width"], model.width),
+        ("layers", shape["layers"], model.layers),
+        ("in_features", shape["in_features"], model.in_features),
+    ):
+        if int(loaded) != int(wanted):
+            raise ValueError(
+                f"{path} has {name}={loaded}, this run builds {name}={wanted}; a warm start "
+                "needs the same network shape (change the flag or start this run without "
+                "--warm-start)."
+            )
+    saved = payload["scales"]
+    for name in ("l_ref", "u_ref", "re_0", "u_max", "delta_wall", "delta_frame"):
+        before, now = float(saved[name]), float(getattr(scales, name))
+        if not math.isclose(before, now, rel_tol=1e-4, abs_tol=1e-6):
+            raise ValueError(
+                f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
+                "a warm start must use the same room and scales."
+            )
+    if not np.allclose(
+        np.asarray(saved["centre"], dtype=float),
+        np.asarray(scales.centre, dtype=float),
+        atol=1e-4,
+    ):
+        raise ValueError(
+            f"{path} was written for room centre {np.asarray(saved['centre'])}, this run has "
+            f"{np.asarray(scales.centre)}; a warm start must use the same room."
+        )
+    if list(saved["window_edges"]) != list(scales.window_edges):
+        raise ValueError(
+            f"{path} was written for window_edges {list(saved['window_edges'])}, this run has "
+            f"{list(scales.window_edges)}."
+        )
+    if not np.allclose(
+        np.asarray(saved["d_tau"], dtype=float),
+        np.asarray(scales.d_tau, dtype=float),
+        rtol=1e-4,
+        atol=1e-9,
+    ):
+        raise ValueError(
+            f"{path} was written for d_tau {list(saved['d_tau'])}, this run has "
+            f"{list(scales.d_tau)}."
+        )
+    local_volume = _buffer(mask_module, "values")
+    loaded_volume = _buffer(loaded_mask, "values").to(device=local_volume.device)
+    if tuple(local_volume.shape) != tuple(loaded_volume.shape) or not torch.allclose(
+        local_volume.float(), loaded_volume.float(), atol=1e-4
+    ):
+        raise ValueError(
+            f"{path} carries a wall-distance mask that differs from this run's grid; a warm "
+            "start must use the same grid_dims, grid_pad and grid_smooth_voxels."
+        )
+    model.load_state_dict(payload["model"])
+    return model, mask_module
+
+
 def wall_band_indices(
     grid: DistanceGrid,
     fluid: np.ndarray,
@@ -4629,6 +4722,17 @@ def main(argv: Sequence[str] | None = None) -> int:
     device = resolve_device(cfg.device)
     dtype = dtype_for(device)
     run_dir = OUTPUT_ROOT / cfg.run_date / cfg.tag
+    if cfg.warm_start and (run_dir / "loss_history.csv").exists():
+        # A warm start is a new run and must not write into the directory of the run it may be
+        # starting from: `--tag` defaults to the same name and the date to today, which on the day
+        # the source run finished IS that directory. The "w" history open below would wipe the
+        # finished run's history and its checkpoints would be overwritten.
+        print(
+            "[warm start] %s already holds a run; pass --tag or --run-date for the new run"
+            % run_dir,
+            file=sys.stderr,
+        )
+        return 2
     run_dir.mkdir(parents=True, exist_ok=True)
     logging.basicConfig(
         level=logging.INFO,
@@ -4756,6 +4860,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     mask_module = FluidMask(
         grids.mask, cfg.delta_wall, closed_windows=geometry.closed_windows
     ).to(device=device, dtype=dtype)
+    if cfg.warm_start:
+        model, mask_module = warm_start_from(
+            Path(cfg.warm_start), model, mask_module, scales
+        )
+        log.info(
+            "warm start from %s: stage 1 at iteration 0 with a fresh optimiser, scheduler, "
+            "balancer and history",
+            cfg.warm_start,
+        )
     log.info(
         "network: %d parameters (%d layers x %d wide, n_f %d)",
         rans_parameter_count(model),
