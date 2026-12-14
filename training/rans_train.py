@@ -4834,7 +4834,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     # from v_t = 0 and spent their first hundred steps walking back into the basin.
     first_stage = stages[min(stage_index, len(stages) - 1)]
     optimiser = torch.optim.Adam(
-        model.parameters(), lr=first_stage.lr, betas=(cfg.beta1, cfg.beta2)
+        model.parameters(),
+        lr=first_stage.lr,
+        betas=(cfg.beta1, cfg.beta2),
+        # one fused kernel per parameter group instead of a Python loop per tensor. Measured in this
+        # venv rather than assumed: torch 2.14.0, and both this and clip_grad_norm_ carry `foreach`.
+        foreach=True,
     )
     if resumed_optimiser is not None:
         optimiser.load_state_dict(resumed_optimiser)
@@ -5016,6 +5021,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log.error("non-finite loss at iteration %d; stopping", iteration)
                 state["stop"] = True
                 break
+            # NOT foreach=True: torch 2.14.0 raises "can't use the foreach API on mps tensors" for
+            # clip_grad_norm_, and it raises on the first step of a run, not at construction --
+            # the same failure shape as torch.compile. Measured, not assumed: `Adam(foreach=True)`
+            # is fine on MPS, `clip_grad_norm_(foreach=True)` is not.
             torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.grad_clip)
             optimiser.step()
             if balancer.enabled:
