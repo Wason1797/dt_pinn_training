@@ -3695,6 +3695,8 @@ def save_checkpoint(
     history: Sequence[StepRow],
     stage_step: int = 0,
     previous: nn.Module | None = None,
+    optimiser: torch.optim.Optimizer | None = None,
+    balancer_weights: Mapping[LossKey, float] | None = None,
 ) -> Path:
     """Everything needed to resume: weights, the mask's buffers, the config, the position.
 
@@ -3747,6 +3749,13 @@ def save_checkpoint(
             # condition must target. Without it a mid-stage resume freezes the PARTLY TRAINED model as
             # its own IC and the join silently changes meaning.
             "previous_state": (previous.state_dict() if previous is not None else None),
+            # Both are what makes a resume seamless rather than approximate: without the moments the
+            # first steps after a boundary undo the last ones, and without the weights the balancer
+            # restarts from all-ones at a point where it had spent thousands of steps learning the mix.
+            "optimiser": (optimiser.state_dict() if optimiser is not None else None),
+            "balancer_weights": (
+                dict(balancer_weights) if balancer_weights is not None else None
+            ),
             "history": list(history)[-50:],
         },
         path,
@@ -4256,6 +4265,8 @@ def finish_stage(
     index: int,
     iteration: int,
     previous_model: nn.Module | None,
+    optimiser: torch.optim.Optimizer | None = None,
+    weights: TermValues | None = None,
 ) -> nn.Module:
     """Freeze this stage's field and write the checkpoint that starts the NEXT stage.
 
@@ -4278,6 +4289,8 @@ def finish_stage(
         [],
         stage_step=0,
         previous=frozen,
+        optimiser=optimiser,
+        balancer_weights=weights,
     )
     return frozen
 
@@ -4469,6 +4482,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     snapshots: List[Tuple[float, str]] = []
 
     stage_step = 0
+    resumed_optimiser: Dict | None = None
+    resumed_weights: Dict | None = None
     if cfg.resume:
         model, mask_module, _, payload = load_checkpoint(
             Path(cfg.resume), device=device
@@ -4476,6 +4491,10 @@ def main(argv: Sequence[str] | None = None) -> int:
         iteration = int(payload["iteration"])
         stage_index = int(payload["stage_index"])
         stage_step = int(payload.get("stage_step", 0))
+        # the two halves of a warm resume: the moments and the mix. Both are restored below, on the
+        # objects that are built after this block.
+        resumed_optimiser = payload.get("optimiser")
+        resumed_weights = payload.get("balancer_weights")
         log.info(
             "resumed from %s at stage %d, iteration %d, step %d of that stage",
             cfg.resume,
@@ -4504,14 +4523,27 @@ def main(argv: Sequence[str] | None = None) -> int:
     active_stage = stage_index
     completed_step = stage_step
 
+    # One Adam for the whole run: at a stage boundary only the rate changes. Rebuilding the
+    # optimizer threw away exp_avg and exp_avg_sq, so steps 12 001, 18 001 and 24 001 each started
+    # from v_t = 0 and spent their first hundred steps walking back into the basin.
+    first_stage = stages[min(stage_index, len(stages) - 1)]
+    optimiser = torch.optim.Adam(
+        model.parameters(), lr=first_stage.lr, betas=(cfg.beta1, cfg.beta2)
+    )
+    if resumed_optimiser is not None:
+        optimiser.load_state_dict(resumed_optimiser)
+        log.info("restored the optimizer state from %s", cfg.resume)
+    # in scope for the end-of-run save even when a resume skips every stage (`weights` is otherwise
+    # only bound inside the loop body)
+    weights: TermValues = {}
+
     for index, stage in enumerate(stages):
         if index < stage_index:
             continue
         active_stage = index
         keys = stage_keys(stage)
-        optimiser = torch.optim.Adam(
-            model.parameters(), lr=stage.lr, betas=(cfg.beta1, cfg.beta2)
-        )
+        for group in optimiser.param_groups:
+            group["lr"] = stage.lr
         # cosine to 5 % of the stage's rate. lr_decay = 0.999947 was calibrated for 80 000-step
         # stages: over 8 000 it only reaches 0.65 of the starting rate, so the schedule this run
         # actually uses would have decayed almost not at all, and a different --max-iters would
@@ -4537,8 +4569,20 @@ def main(argv: Sequence[str] | None = None) -> int:
             generator=torch.Generator().manual_seed(cfg.seed + index),
         )
         weights = balancer.initial_weights()
+        if cfg.resume and index == stage_index and isinstance(resumed_weights, dict):
+            # The moments come back above; the mix has to come back too, or a resumed stage
+            # re-learns it from all-ones at a point where the run had spent thousands of steps on
+            # it. The floor is re-applied because a checkpoint written before a floor changed must
+            # not resurrect the weaker bound.
+            for key in keys:
+                if key in resumed_weights:
+                    balancer.weights[key] = max(
+                        float(resumed_weights[key]), float(floors.get(key, 0.0))
+                    )
+            weights = balancer.initial_weights()
+            log.info("restored balancer weights from %s", cfg.resume)
         log.info(
-            "stage %d %s: fresh Adam/scheduler/balancer, lr %.1e, %d keys",
+            "stage %d %s: warm Adam, fresh scheduler/balancer, lr %.1e, %d keys",
             index + 1,
             stage.label,
             stage.lr,
@@ -4737,6 +4781,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     [row],
                     stage_step=step + 1,
                     previous=previous_model,
+                    optimiser=optimiser,
+                    balancer_weights=weights,
                 )
 
             if audit_due(iteration, cfg.audit_every, last_audit):
@@ -4757,7 +4803,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         if state["stop"]:
             break
         previous_model = finish_stage(
-            run_dir, model, mask_module, cfg, scales, index, iteration, previous_model
+            run_dir,
+            model,
+            mask_module,
+            cfg,
+            scales,
+            index,
+            iteration,
+            previous_model,
+            optimiser=optimiser,
+            weights=weights,
         )
 
     # one audit at the end whatever the cadence, so a run shorter than audit_every -- or one stopped
@@ -4782,13 +4837,24 @@ def main(argv: Sequence[str] | None = None) -> int:
                 [],
                 stage_step=completed_step,
                 previous=previous_model,
+                optimiser=optimiser,
+                balancer_weights=weights,
             )
         else:
             # stage_index = len(stages), not 3: finish_stage already writes model_stage4.pth with
             # stage_index 4, and a resume skips by `if index < stage_index`, so 3 would silently
             # re-run the steady stage from step 0.
             save_checkpoint(
-                path, model, mask_module, cfg, scales, len(stages), iteration, []
+                path,
+                model,
+                mask_module,
+                cfg,
+                scales,
+                len(stages),
+                iteration,
+                [],
+                optimiser=optimiser,
+                balancer_weights=weights,
             )
     elapsed = time.time() - started
     print("[7/7] done ........... %d steps, %.1f s, %s" % (iteration, elapsed, run_dir))

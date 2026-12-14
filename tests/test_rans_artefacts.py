@@ -692,3 +692,33 @@ def test_a_checkpoint_naming_another_architecture_is_refused_by_name(tmp_path):
     torch.save(payload, target)
     with pytest.raises(ValueError, match="some_older_arch"):
         load_checkpoint(target)
+
+
+def test_a_checkpoint_carries_the_optimizer_and_the_balancer(tmp_path):
+    """A resume that restarts from v_t = 0 spends its first steps undoing the last ones."""
+    geometry, scales, grids, _ = _scene()
+    model = _network()
+    optimiser = torch.optim.Adam(model.parameters(), lr=5e-4)
+    model.first.weight.grad = torch.ones_like(model.first.weight)
+    optimiser.step()
+    weights = {"windows": 8.0, "momentum_x": 2.0}
+    target = save_checkpoint(
+        tmp_path / "m.pth",
+        model,
+        FluidMask(grids.mask, 0.12),
+        RunConfig(),
+        scales,
+        0,
+        1,
+        [],
+        optimiser=optimiser,
+        balancer_weights=weights,
+    )
+    payload = torch.load(target, map_location="cpu", weights_only=False)
+    assert payload["balancer_weights"] == weights
+    restored = torch.optim.Adam(model.parameters(), lr=1e-6)
+    restored.load_state_dict(payload["optimiser"])
+    for key, value in optimiser.state_dict()["state"].items():
+        assert torch.equal(
+            value["exp_avg"], restored.state_dict()["state"][key]["exp_avg"]
+        )
