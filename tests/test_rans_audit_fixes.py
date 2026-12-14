@@ -450,3 +450,15 @@ def test_a10_flags_a_passive_parameter_and_passes_a_sloped_one():
     )
     assert not unswept["passed"] and unswept["swept"] == []
     assert unswept["reason"] == "no parameter was swept", unswept
+
+
+def test_a10_fails_a_door_that_pulls_harder_in_as_the_parameter_rises():
+    """Squaring the discharge hid the sign: a reversed flow growing with mu read as a positive slope."""
+    from training.rans_train import a10_monotone
+
+    mu = np.zeros((6, 6))
+    mu[:, 0] = np.linspace(0.0, 1.0, 6)
+    reversed_flow = -0.1 - 0.4 * mu[:, 0]
+    result = a10_monotone(reversed_flow, mu, spread=0.30, min_range=0.15)
+    assert not result["passed"], result
+    assert result["worst_slope"] < 0.0, result

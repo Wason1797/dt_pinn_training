@@ -3973,8 +3973,13 @@ def load_checkpoint(
     )
     sealed_low = mask_data.get("sealed_low")
     if sealed_low is not None and sealed_low.numel():
-        mask_module.sealed_low = sealed_low.to(dtype=torch.float32)
-        mask_module.sealed_high = mask_data["sealed_high"].to(dtype=torch.float32)
+        # to the device as well as the dtype: the checkpoint always stores them on the CPU, and a
+        # resume on mps crashed on its first forward inside wall_distance with "Expected all tensors
+        # to be on the same device" -- the mask had been moved, these two had not.
+        mask_module.sealed_low = sealed_low.to(device=device, dtype=run_dtype)
+        mask_module.sealed_high = mask_data["sealed_high"].to(
+            device=device, dtype=run_dtype
+        )
     config_values = dict(payload["config"])
     config_values["geometry_dir"] = Path(config_values["geometry_dir"])
     config_values["window_edges"] = tuple(config_values["window_edges"])
@@ -4354,9 +4359,10 @@ def a10_monotone(
     """Is the window discharge monotone in every parameter that was swept?
 
     ``values`` is one window-discharge scalar per row of ``mu_rows`` (B, 6). A parameter counts as
-    swept when the ladder moved it by at least ``min_range``. The test is
-    ``d(Q_win²) / d(mu_j²) > 0`` rather than a plain difference in mu: the flow should scale with
-    the *pressure* difference, and the audit measures a discharge, so mu² is the comparable scale.
+    swept when the ladder moved it by at least ``min_range``. The test is ``dQ / dmu_j > 0`` on the
+    signed discharge: the inlet boundary condition is linear in mu, so the discharge is linear in mu
+    too. An earlier version fitted Q^2 against mu^2, which was blind to a door that reverses *harder*
+    as mu rises -- -0.1 -> -0.5 squared to 0.01 -> 0.25 and passed as a rising discharge.
     A run whose Q_win barely moves at all fails with ``reason`` set, since a flat response passes a
     monotonicity check for entirely the wrong reason.
     """
@@ -4390,10 +4396,9 @@ def a10_monotone(
         column = rows[:, index]
         if float(column.max() - column.min()) < min_range:
             continue
-        # Q_win^2 against mu^2, so a rising discharge gives a POSITIVE slope -- the docstring's
-        # "d(Q_win²)/d(mu_j²) > 0". (The first version fitted -Q_win² and reported -0.93 for a
-        # perfectly good rising ladder: the function was right, its sign was not.)
-        slope = float(np.polyfit(column**2, values**2, 1)[0])
+        # the signed discharge against mu: Q scales linearly with the imposed inlet velocity, and
+        # squaring it would let a reversing door (-0.1 -> -0.5) pass as a rising one
+        slope = float(np.polyfit(column, values, 1)[0])
         swept.append(index)
         worst = min(worst, slope)
         best = max(best, slope)

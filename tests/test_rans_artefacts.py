@@ -725,3 +725,23 @@ def test_a_checkpoint_carries_the_optimizer_and_the_balancer(tmp_path):
         assert torch.equal(
             value["exp_avg"], restored.state_dict()["state"][key]["exp_avg"]
         )
+
+
+def test_a_checkpoint_reloaded_on_a_device_keeps_the_sealed_panes_there(tmp_path):
+    """The mask moved to the device, then sealed_low/high were overwritten with CPU tensors."""
+    if not torch.backends.mps.is_available():
+        pytest.skip("needs a second device to see the mismatch")
+    geometry, scales, grids, _ = _scene()
+    model = _network()
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
+        torch.float32
+    )
+    target = save_checkpoint(
+        tmp_path / "model.pth", model, mask, RunConfig(tag="sealed"), scales, 1, 7, []
+    )
+    _, loaded, _, _ = load_checkpoint(target, device="mps")
+    assert loaded.sealed_low.device.type == "mps"
+    assert loaded.sealed_high.device.type == "mps"
+    # the crash site: a coordinate tensor on the device meeting the two sealed buffers
+    coords = torch.zeros(3, 3, device="mps", dtype=torch.float32)
+    assert loaded.wall_distance(coords).shape == (3, 1)
