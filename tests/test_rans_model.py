@@ -14,16 +14,15 @@ def test_defaults_are_the_planned_run():
     assert (cfg.layers, cfg.width, cfg.n_f) == (6, 256, 64)
     assert cfg.window_edges == (0.0, 15.0, 75.0, 300.0)
     assert cfg.inference_every == 10_000
-    # 10 000 points in ONE graph on a 32 GB machine: measured 19.9 GB peak and 3.98 s/step; 12 800
-    # in one graph peaks at 25 GB of the 26.8 GB recommended and thrashes to 9.7 s. Four chunks of
-    # 1 600 at 6 400 points was 3.2 GB and 3.6 s/step.
-    assert cfg.points_interior == 10_000
+    # 10 000 points in ONE graph measured 19.9 GB peak and 3.98 s/step on a 32 GB machine; the
+    # 10 250 default adds 250 bulk points (+2.5 %), far short of the 12 800 that peaks at 25 GB.
+    assert cfg.points_interior == 10_250
     assert cfg.interior_chunks == 1
-    assert cfg.points_interior // cfg.interior_chunks == 10_000
+    assert cfg.points_interior // cfg.interior_chunks == 10_250
     assert cfg.coarse_factor == 0.6, (
-        "6000/10000: the coarse stages take the memory headroom the 32 GB machine has"
+        "6150/10250: the coarse stages take the memory headroom the 32 GB machine has"
     )
-    assert round(cfg.points_interior * cfg.coarse_factor) == 6_000
+    assert round(cfg.points_interior * cfg.coarse_factor) == 6_150
     assert cfg.audit_every == 10_000, (
         "the audit runs on a cadence, not at every stage end"
     )

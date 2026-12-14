@@ -6,6 +6,7 @@ import numpy as np
 
 from training.rans_train import (
     GEOMETRY_DIR,
+    INTERIOR_MIX,
     FluidMask,
     assert_patch_is_open,
     build_grids,
@@ -42,8 +43,8 @@ def test_interior_sample_lies_in_the_fluid_and_is_stratified():
     sample = sample_interior(4_000, grids.mask, fluid, geo, np.random.default_rng(0))
     assert sample.points.shape == (4_000, 3)
     assert _inside(grids.mask, fluid, sample.points).all()
-    # 30/35/25/10 against measured volume shares of 45.3/19.9/0.5/49.1 % -- the jet cone now reaches
-    # the far wall, so it covers 45 % of the fluid and its point share cannot stay at 30 %
+    # 31.7/34.1/24.4/9.8 % against measured volume shares of 45.3/19.9/0.5/49.1 % -- the jet cone now
+    # reaches the far wall, so it covers 45 % of the fluid and its point share cannot stay at 30 %
     assert 0.25 < sample.mix["bulk"] < 0.35
     assert 0.30 < sample.mix["jet"] < 0.40
     assert 0.20 < sample.mix["door"] < 0.30
@@ -383,15 +384,16 @@ def test_every_stratum_gets_a_share_of_the_points_near_its_share_of_the_volume()
     """A reach or a band redefines what a stratum *is*, and the mix then silently under-samples it.
 
     Measured on this export at 192x128x64 (1 067 194 fluid voxels): jet 45.3 %, door ball 19.9 %,
-    edge band 0.5 %, bulk 49.1 % of the fluid. Against the 30/35/25/10 mix that is 0.77x / 1.26x /
-    21x / 0.61x -- the door ball takes parity plus because the measured defect is inside it, the bulk
-    pays because it is quiescent, and the edge band is deliberately over-sampled.
+    edge band 0.5 %, bulk 49.1 % of the fluid. Against the 31.7/34.1/24.4/9.8 mix (3 250/3 500/2 500/
+    1 000 of 10 250) that is 0.65x / 0.75x / 1.23x / 20x -- the door ball takes parity plus because the
+    measured defect is inside it, the bulk pays because it is quiescent, and the edge band is
+    deliberately over-sampled.
     """
     geo, grids, fluid = _production_scene()
     shares = _stratum_volumes(geo, grids, fluid)
-    mix = {"bulk": 0.30, "jet": 0.35, "door": 0.25, "edge": 0.10}
+    mix = dict(zip(("bulk", "jet", "door", "edge"), INTERIOR_MIX))
     ratio = {name: mix[name] / shares[name] for name in mix}
-    for name, measured in (("jet", 0.77), ("door", 1.26), ("bulk", 0.61)):
+    for name, measured in (("jet", 0.75), ("door", 1.23), ("bulk", 0.65)):
         assert abs(ratio[name] - measured) < 0.20 * measured, (
             name,
             ratio[name],

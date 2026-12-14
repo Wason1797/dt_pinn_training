@@ -565,12 +565,12 @@ def test_the_coarse_stages_stay_coarse_and_the_chunk_sets_memory():
 
     config = RunConfig()
     coarse, fine, steady = stage_points(config)
-    assert coarse.n_interior == 6_000, (
+    assert coarse.n_interior == 6_150, (
         "the coarse stages are the same fraction of points_interior they always were"
     )
-    assert fine.n_interior == 10_000
-    assert steady.n_interior == 10_000
-    assert fine.n_interior // config.interior_chunks == 10_000
+    assert fine.n_interior == 10_250
+    assert steady.n_interior == 10_250
+    assert fine.n_interior // config.interior_chunks == 10_250
 
 
 def test_only_a_stage_that_asks_for_viscosity_gets_one():

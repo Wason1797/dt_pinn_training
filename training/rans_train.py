@@ -74,16 +74,17 @@ class RunConfig:
     fourier_spatial: float = 3.0
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8  # parameter vectors per step
-    # 10 000 points in ONE graph: measured 19.9 GB peak and 3.98 s/step on a 32 GB machine
-    # (recommended max 26.8 GB); 12 800 in one graph peaks at 25 GB and thrashes to 9.7 s. The old
-    # 6 400 in 4 chunks of 1 600 was 3.2 GB and 3.6 s/step at half the points.
-    points_interior: int = 10_000
+    # 10 250 points in ONE graph: 10 000 measured at 19.9 GB peak and 3.98 s/step on a 32 GB machine
+    # (recommended max 26.8 GB), so +2.5 % for the 250 extra bulk points is ~20.4 GB; 12 800 in one
+    # graph peaks at 25 GB and thrashes to 9.7 s. The old 6 400 in 4 chunks of 1 600 was 3.2 GB and
+    # 3.6 s/step at half the points.
+    points_interior: int = 10_250
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
     points_ic: int = 3200
     points_per_slab: int = 256  # per plane, per mu vector -- see make_batch
-    # 6 000 coarse points (10 000 x 0.6): measured 2.57 s/step and 12.6 GB peak, against 1 875 /
-    # 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
+    # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
+    # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
     # one graph per step, not four: the chunking splits the graph, not the loss, so chunks = 1 costs
     # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
@@ -924,6 +925,20 @@ class FluidMask(nn.Module):
 JET_HALF_ANGLE = np.deg2rad(16.0)  # half angle of the jet cone
 DOOR_RADIUS = 3.0  # m, the ball around a door centre
 EDGE_BAND = 0.15  # m, how far in-plane from an opening's perimeter
+INTERIOR_MIX: Tuple[float, float, float, float] = (
+    3250 / 10250,
+    3500 / 10250,
+    2500 / 10250,
+    1000 / 10250,
+)
+"""bulk / jet / door / edge shares of the interior batch.
+
+The same 3 000 / 3 500 / 2 500 / 1 000 split as before, plus 250 points for the bulk: at the default
+10 250-point stage that is 3 250 bulk, 3 500 jet, 2 500 door, 1 000 edge, and at the 6 150-point
+coarse stage 1 950 / 2 100 / 1 500 / 600. The bulk is the only stratum that covers the quiescent
+corners -- the top-left corner behind the closed pane is 5.6 % of the fluid and holds 168 of the
+3 000 bulk points, its uniform share -- and the jets already fit to A7 0.99. Uniform over the fluid:
+no corner-specific points."""
 EDGE_DEPTH = (
     0.10,
     0.40,
@@ -1033,17 +1048,18 @@ def sample_interior(
     fluid: np.ndarray,
     geometry: Geometry,
     rng: np.random.Generator,
-    mix: Tuple[float, float, float, float] = (0.30, 0.35, 0.25, 0.10),
+    mix: Tuple[float, float, float, float] = INTERIOR_MIX,
 ) -> InteriorSample:
     """(n, 3) metres inside the fluid, stratified as the spec requires.
 
-    30 % uniform over the fluid voxels, 35 % inside the six inlet jet cones (16 deg half angle, out to
-    the far wall), 25 % within 3 m of a door centre on the room side, 10 % within 0.15 m of an inlet
-    or door perimeter **in-plane** and 0.10-0.40 m off its plane. The mix follows the measured volumes
-    at full reach on 192x128x64 -- jet 45.3 %, door ball 19.9 %, edge band 0.5 %, bulk 49.1 % -- so
-    jet/door/bulk get 0.77x / 1.26x / 0.61x of their shares. The door ball takes parity **plus**
+    31.7 % uniform over the fluid voxels, 34.1 % inside the six inlet jet cones (16 deg half angle,
+    out to the far wall), 24.4 % within 3 m of a door centre on the room side, 9.8 % within 0.15 m of
+    an inlet or door perimeter **in-plane** and 0.10-0.40 m off its plane. The mix is the 30/35/25/10
+    split of the measured volumes at full reach on 192x128x64 -- jet 45.3 %, door ball 19.9 %, edge
+    band 0.5 %, bulk 49.1 % -- with 250 extra points in the bulk (see ``INTERIOR_MIX``), so
+    jet/door/bulk get 0.75x / 1.23x / 0.65x of their shares. The door ball takes parity **plus**
     because the measured defect is entirely in y < 3, which is its region; the bulk is quiescent,
-    which is why it is the one that pays.
+    which is why it used to be the one that paid.
 
     That last band is measured, not chosen: the domain is the eroded fill, so it starts about one
     voxel inside every wall, and a point 0.05 m below the glass plane is in the rind the erosion
