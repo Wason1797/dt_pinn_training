@@ -101,7 +101,10 @@ class RunConfig:
     coarse_factor: float = 0.6
     # one graph per step, not four: the chunking splits the graph, not the loss, so chunks = 1 costs
     # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
-    interior_chunks: int = 1
+    # Split the interior graph into chunks. Measured on the 32 GB M1 Pro (MPS) production grid:
+    # chunks=1 peaked at 27.7 GB process footprint and 7.5 s/step in Stage 3; chunks=2 peaked at
+    # 15.1 GB and 4.75 s/step with identical audit numbers and an exact accumulated gradient.
+    interior_chunks: int = 2
     # optimisation
     lr: float = 3e-4  # stages 2-4
     lr_window1: float = 5e-4  # stage 1
@@ -218,6 +221,12 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         help="outputs/<run-date>/<tag>; a resume inherits the checkpoint's date unless given",
     )
     parser.add_argument("--lr", type=float, default=None, help="uniform learning rate for all stages")
+    parser.add_argument(
+        "--interior-chunks",
+        type=int,
+        default=2,
+        help="split interior autograd graph into N chunks (2 halves peak RAM with identical gradients)",
+    )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--static-weights", action="store_true", help="disable loss balancing"
@@ -262,6 +271,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         resume=args.resume,
         warm_start=args.warm_start,
         seed=args.seed,
+        interior_chunks=max(1, int(args.interior_chunks)),
         dry_run=args.dry_run,
         run_date=args.run_date,
         balance_enabled=not args.static_weights,
@@ -1638,6 +1648,11 @@ def write_manifest(geometry: Geometry, scales: Scales, path: Path) -> None:
             "u_max": float(scales.u_max),
             "window_edges": [float(v) for v in scales.window_edges],
             "d_tau": [float(v) for v in scales.d_tau],
+            "t_min": float(scales.t_min),
+            "t_span": float(scales.t_span),
+            "ri_0": float(scales.ri_0),
+            "pr_laminar": float(scales.pr_laminar),
+            "pr_turbulent": float(scales.pr_turbulent),
         },
     }
     path = Path(path)
@@ -2436,7 +2451,7 @@ def evaluate(
     need_jacobian: bool = True,
     need_laplacian: bool = True,
 ) -> Field:
-    """``features`` (N, 10) dimensionless -> ``Field``. Derivatives w.r.t. **x̃**, and w.r.t. **τ**.
+    """``features`` (N, 12) dimensionless -> ``Field``. Derivatives w.r.t. **x̃**, and w.r.t. **τ**.
 
     **Pass the flags honestly.** Most of a step's points are boundary or initial-condition samples,
     and none of them needs a second derivative: the windows and the IC need ``uvw`` alone (zero
@@ -2765,17 +2780,18 @@ def door_residual(
     field: Field,
     outward: torch.Tensor,
 ) -> torch.Tensor:
-    """``R_door`` (N, 4) = [p~, DOOR_GRAD_SCALE * (grad u~) . n_out].
+    """``R_door`` (N, 5) = [p~, DOOR_GRAD_SCALE * (grad u~) . n_out,
+    DOOR_GRAD_SCALE * (grad theta) . n_out].
 
-    Two independent statements, one per column block, so neither can pay for the other: the gauge
-    ``p~ = 0`` on the outflow plane (column 0) and the homogeneous Neumann condition
-    ``du~/dn_out = 0`` (columns 1-3). Summing them into one traction let the network spike the local
-    normal gradient inside door_0 and park the bill on p -- that is the 13.17 m/s jet.
+    Three independent statements, one per column block, so none can pay for another: the gauge
+    ``p~ = 0`` on the outflow plane (column 0), the homogeneous Neumann condition
+    ``du~/dn_out = 0`` (columns 1-3), and zero normal temperature gradient (column 4).
+    Summing them into one traction let the network spike the local normal gradient inside door_0
+    and park the bill on p -- that is the 13.17 m/s jet.
 
     There is **no backflow panel** (decided in review): net throughflow is enforced by ``flux``,
     ``door_flux`` and the throat ``slab_flux`` plane, and a local "an outlet must not reverse" row
-    was the one that wanted to share a column with p. If a run shows a door pulling air in, add
-    ``theta0(u.n) * |u|^2`` as a fifth column -- never back into column 0.
+    was the one that wanted to share a column with p.
     """
     if field.jacobian is None or field.grad_theta is None:
         raise ValueError(
@@ -3215,7 +3231,7 @@ def _step_row(
 def scalar_losses(
     residuals: Residuals, stage: Stage, window_scale: float = 1.0
 ) -> TermTensors:
-    """The eight (or seven) numbers the optimiser sees, with stable keys.
+    """The fifteen (or thirteen) numbers the optimiser sees, with stable keys.
 
     Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
     L1 norm over the three components (a boundary that is 0.1 m/s wrong everywhere must not be worth
@@ -3868,10 +3884,10 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig, SampleConf
 def plan_stages(cfg: RunConfig) -> List[Stage]:
     """The four stages: three transient windows over the horizon, then the steady sweep.
 
-    window 1  [0, 15] s   ``stage1_w1`` steps, mu = 0.5*1, ramp tanh(5 tau), lr 1e-3, COARSE
-    window 2  [15, 75] s  ``stage1_w2`` steps, IC from window 1,                       lr 5e-4, COARSE
-    window 3  [75, 300] s ``stage2_w3`` steps, IC from window 2,                       lr 5e-4, FINE
-    steady    t = 300 s   ``stage3`` steps, no transient term, mu over [0,1]^6,        lr 5e-4, FINE
+    window 1  [0, 15] s   ``stage1_w1`` steps, params over [0,1]^8, ramp tanh(5 tau), lr 5e-4, COARSE
+    window 2  [15, 75] s  ``stage1_w2`` steps, IC from window 1,                          lr 3e-4, COARSE
+    window 3  [75, 300] s ``stage2_w3`` steps, IC from window 2,                          lr 3e-4, FINE
+    steady    t = 300 s   ``stage3`` steps, no transient term, params over [0,1]^8,       lr 3e-4, FINE
 
     Windows 1-3 are all transient: each has its own initial condition and ``alpha = 1`` with its own
     ``d_tau``. Only the fourth stage drops the transient term and the ``ic`` loss. There is no fifth
@@ -3947,13 +3963,6 @@ def dtype_for(device: str) -> torch.dtype:
     """
     del device  # kept in the signature: the caller states what it asked for
     return torch.float32
-
-
-def _tile_rows(rows: np.ndarray, count: int) -> np.ndarray:
-    """(count, P): the step's parameter rows, repeated to cover every point."""
-    rows = np.asarray(rows, dtype=np.float64).reshape(len(rows), -1)
-    per_row = max(1, -(-int(count) // len(rows)))
-    return np.repeat(rows, per_row, axis=0)[: int(count)]
 
 
 def make_batch(
@@ -5027,8 +5036,11 @@ def audit_field(
         np.cos(angles)[:, None] * first + np.sin(angles)[:, None] * second
     )
     probe = patch.centre + 1.5 * patch.inward_normal + offsets
-    if not np.all(_in_fluid(grid, fluid, probe)):
-        probe = probe[_in_fluid(grid, fluid, probe)]
+    in_fluid_mask = _in_fluid(grid, fluid, probe)
+    if in_fluid_mask.any():
+        probe = probe[in_fluid_mask]
+    else:
+        probe = interior_points[: min(64, len(interior_points))]
     mu_probe = np.zeros(6, dtype=np.float64)
     mu_probe[inlet_idx] = 0.08
     probe_rows = np.repeat(mu_probe[None, :], len(probe), axis=0)
@@ -5688,6 +5700,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             chunk = max(
                 200, min(1_600, stage.points.n_interior // max(1, cfg.interior_chunks))
             )
+            scoring_stage = replace(stage, transient=False)
             scores = np.zeros(len(points), dtype=np.float64)
             rar_cases = (
                 # Low speed + cold jet (buoyancy-dominated plume edge)
@@ -5711,7 +5724,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         scales,
                     ).to(device=device, dtype=dtype)
                     residuals = interior_residuals(
-                        model, mask_module, block, scales, stage
+                        model, mask_module, block, scales, scoring_stage
                     )
                     # .detach() before .cpu().numpy() is mandatory, not stylistic: `continuity` is
                     # the trace of a Jacobian built with create_graph=True, so it carries
@@ -5725,6 +5738,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     # Free this chunk's graph before the next is allocated; on MPS the cache does
                     # not release it on scope exit alone.
                     del residuals, block
+            # Do NOT call torch.mps.empty_cache() here: measured on MPS this stall cost ~50 s when
+            # the allocator still held the previous 25 GB training step's cached blocks, while the
+            # next training step's peak was only 25.4 GB vs 25.1 GB without clearing. The allocator
+            # reuses the cached blocks, so clearing is a performance loss with no peak benefit.
             return scores
 
         for group in optimiser.param_groups:

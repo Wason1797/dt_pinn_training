@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from functools import lru_cache
 
 import numpy as np
@@ -38,6 +39,7 @@ from training.train_rans_temperature import (
     to_features,
     wall_surface_pool,
     warm_start_from,
+    write_manifest,
 )
 
 
@@ -291,6 +293,7 @@ def test_audit_reports_the_thermal_numbers():
 def test_thermal_run_config_defaults_and_cli_overrides():
     cfg = parse_args([])
     assert cfg.tag == "rans_temperature"
+    assert cfg.interior_chunks == 2
     assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
     assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (2.0, 4.0, 1.0)
@@ -302,6 +305,8 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     )
     uniform = parse_args(["--lr", "7e-4"])
     assert uniform.lr == 7e-4 and uniform.lr_window1 == 7e-4
+    assert parse_args(["--interior-chunks", "2"]).interior_chunks == 2
+    assert parse_args(["--interior-chunks", "0"]).interior_chunks == 1
     smoke = parse_args(["--smoke"])
     assert smoke.max_iters == 10
     assert smoke.points_walls == 64
@@ -353,6 +358,16 @@ def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path)
         assert torch.equal(new_model.state_dict()[key], value)
     with pytest.raises(ValueError, match="fourier_mlp_v3"):
         load_checkpoint(checkpoint)
+
+
+def test_geometry_manifest_includes_thermal_scales(tmp_path):
+    geometry, scales, _, _ = _scene()
+    path = tmp_path / "geometry_manifest.json"
+    write_manifest(geometry, scales, path)
+    saved = json.loads(path.read_text())["scales"]
+    for key in ("t_min", "t_span", "ri_0", "pr_laminar", "pr_turbulent"):
+        assert key in saved, key
+    assert saved["t_min"] == 10.0 and saved["t_span"] == 30.0
 
 
 def test_progress_figure_adds_temperature_evaluation(tmp_path):
