@@ -54,6 +54,19 @@ class RunConfig:
     geometry_dir: Path = GEOMETRY_DIR
     u_max: float = 5.0  # m/s, the largest speed one window may carry
     nu: float = 1.51e-5  # m^2/s, air at 20 C
+    # thermal physics (10 C to 40 C)
+    t_min: float = 10.0
+    t_max: float = 40.0
+    t_ref_kelvin: float = 298.15  # 25 C reference for beta = 1 / T_0
+    gravity: float = 9.81
+    pr_laminar: float = 0.71
+    pr_turbulent: float = 0.85
+    # thermal sampling / loss weights
+    wall_band: float = 0.04  # m, near-wall lattice band for walls_t
+    points_walls: int = 1600  # sampled near-wall thermal nodes per step
+    floor_energy: float = 2.0
+    floor_windows_t: float = 4.0
+    floor_walls_t: float = 1.0
     delta_wall: float = 0.12  # m, hard no-slip layer thickness
     delta_frame: float = 0.05  # m, inlet taper at the window frame
     # time horizon: three GEOMETRIC windows (section 2.4), one source of truth for every consumer
@@ -90,7 +103,8 @@ class RunConfig:
     # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
     interior_chunks: int = 1
     # optimisation
-    lr: float = 5e-4
+    lr: float = 3e-4  # stages 2-4
+    lr_window1: float = 5e-4  # stage 1
     lr_decay: float = 0.999947
     beta1: float = 0.9
     beta2: float = 0.999
@@ -112,19 +126,11 @@ class RunConfig:
         1.0  # was 3.0 against an imposed inflow the windows could not deliver
     )
     floor_slab_flux: float = 3.0
-    # stage schedule (iterations) -- 32 000 in total, weighted toward the three transient windows
-    # (24 000, 75 %). The steady stage inherits their spatial structure and only varies mu, so the
-    # filling phase is what limits the parametric sweep; the 20 474-step run gave the transients 57 %
-    # of the budget and the field it produced never developed a through-flow.
-    # Window 1 takes +2 000 over v3's 10/6/6/8: 0.8 turnovers of the only genuinely unsteady part of
-    # the run is the least-trained stage, and the steps are the cheap ones (coarse, 2.25 s/step against
-    # 4.2), so 32 000 lands at ~27.6 h instead of 26.3 h. Chosen directly rather than read off
-    # audit_030000's A6: the trade is 1.25 h against waiting 8 h for a decision between two schedules
-    # that both keep stage 4 at 8 000.
-    stage1_w1: int = 12_000
-    stage1_w2: int = 6_000
-    stage2_w3: int = 6_000
-    stage3: int = 8_000
+    # warm-started thermal schedule: 6k + 4k + 4k + 6k = 20k steps
+    stage1_w1: int = 6_000
+    stage1_w2: int = 4_000
+    stage2_w3: int = 4_000
+    stage3: int = 6_000
     # Per-stage viscosity floors. All zero: the target equation is the one with 1/Re_0. Raise one only
     # on a measurement, and expect it to show up in run_config.json.
     nu_floor_w1: float = 0.0
@@ -1460,6 +1466,12 @@ class Scales:
     # compares them to RunConfig so the two cannot drift
     delta_wall: float = 0.12
     delta_frame: float = 0.05
+    # thermal scales
+    t_min: float = 10.0
+    t_span: float = 30.0
+    ri_0: float = 0.0488
+    pr_laminar: float = 0.71
+    pr_turbulent: float = 0.85
 
     def tau(self, window: int, t_seconds: float) -> float:
         """Physical time -> this window's local tau in [0, 1]; ``window`` is 0-based."""
@@ -1473,7 +1485,16 @@ class Scales:
 
 
 def reference_scales(
-    geometry: Geometry, u_max: float, nu: float, window_edges: Sequence[float]
+    geometry: Geometry,
+    u_max: float,
+    nu: float,
+    window_edges: Sequence[float],
+    t_min: float = 10.0,
+    t_max: float = 40.0,
+    t_ref_kelvin: float = 298.15,
+    gravity: float = 9.81,
+    pr_laminar: float = 0.71,
+    pr_turbulent: float = 0.85,
 ) -> Scales:
     """L_ref, U_ref, Re_0 and the geometric windows.
 
@@ -1506,6 +1527,9 @@ def reference_scales(
         dtype=np.float64,
     )
     h_room = float(bounds[5] - bounds[4])
+    t_span = float(t_max - t_min)
+    beta_thermal = 1.0 / float(t_ref_kelvin)
+    ri_0 = float(gravity) * beta_thermal * t_span * l_ref / (u_ref**2)
     return Scales(
         centre=centre,
         l_ref=l_ref,
@@ -1515,6 +1539,11 @@ def reference_scales(
         window_edges=edges,
         d_tau=d_tau,
         h_room=h_room,
+        t_min=float(t_min),
+        t_span=t_span,
+        ri_0=float(ri_0),
+        pr_laminar=float(pr_laminar),
+        pr_turbulent=float(pr_turbulent),
     )
 
 
@@ -4763,7 +4792,18 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[1/7] geometry ........", end=" ", flush=True)
     geometry = load_geometry(cfg.geometry_dir)
     scales = replace(
-        reference_scales(geometry, cfg.u_max, cfg.nu, cfg.window_edges),
+        reference_scales(
+            geometry,
+            cfg.u_max,
+            cfg.nu,
+            cfg.window_edges,
+            cfg.t_min,
+            cfg.t_max,
+            cfg.t_ref_kelvin,
+            cfg.gravity,
+            cfg.pr_laminar,
+            cfg.pr_turbulent,
+        ),
         delta_wall=cfg.delta_wall,
         delta_frame=cfg.delta_frame,
     )
