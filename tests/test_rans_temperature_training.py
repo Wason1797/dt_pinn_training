@@ -91,9 +91,7 @@ def test_to_features_has_twelve_columns_in_the_documented_order():
     params = np.array([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
     features = to_features(points, tau, params, scales)
     assert features.shape == (1, 12)
-    expected = np.array(
-        [[1.0, 0.0, 0.0, 0.25, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]]
-    )
+    expected = np.array([[1.0, 0.0, 0.0, 0.25, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
     assert np.allclose(features.numpy(), expected, atol=1e-12)
     with pytest.raises(ValueError, match="12"):
         to_features(points, tau, params[:, :6], scales)
@@ -326,9 +324,9 @@ def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path)
     geometry, _, grids, _ = _scene()
     old_scales = old_reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
     old_model = OldFourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    old_mask = OldFluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
-        torch.float32
-    )
+    old_mask = OldFluidMask(
+        grids.mask, 0.12, closed_windows=geometry.closed_windows
+    ).to(torch.float32)
     checkpoint = old_save_checkpoint(
         tmp_path / "v3.pth",
         old_model,
@@ -351,7 +349,9 @@ def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path)
     new_model, _ = warm_start_from(checkpoint, new_model, mask, scales)
     assert new_model.in_features == 12 and new_model.out_features == 5
     old_width = 2 * 8 + 7
-    assert torch.allclose(new_model.state_dict()["first.weight"][:, :old_width], old_state["first.weight"])
+    assert torch.allclose(
+        new_model.state_dict()["first.weight"][:, :old_width], old_state["first.weight"]
+    )
     assert torch.equal(
         new_model.state_dict()["first.weight"][:, old_width:],
         torch.zeros_like(new_model.state_dict()["first.weight"][:, old_width:]),
@@ -395,3 +395,26 @@ def test_progress_figure_adds_temperature_evaluation(tmp_path):
         note="thermal evaluation",
     )
     assert path.exists() and path.stat().st_size > 60_000
+
+
+def test_loss_balancer_does_not_starve_terms_after_a_near_zero_start():
+    # The baseline temperature init makes walls_t ~ 1e-14 and energy ~ 1e-16 at step 0 while
+    # windows_t is ~ 8e-2. Unpatched, the ratio against the near-zero reference is ~1e8, the
+    # softmax puts the whole K = 3 budget on the term that rose and zeroes the other two.
+    balancer = LossBalancer(["a", "b", "c"], beta=0.0)
+    balancer.update(
+        {
+            "a": torch.tensor(1.0),
+            "b": torch.tensor(1e-14),
+            "c": torch.tensor(1.0),
+        }
+    )
+    weights = balancer.update(
+        {
+            "a": torch.tensor(1.0),
+            "b": torch.tensor(1e-4),
+            "c": torch.tensor(1.0),
+        }
+    )
+    assert min(weights.values()) > 0.5, weights
+    assert max(weights.values()) < 2.0, weights

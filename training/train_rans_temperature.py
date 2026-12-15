@@ -204,7 +204,9 @@ def resolve_run_date(given: str, saved: str = "") -> str:
 def parse_args(argv: Sequence[str]) -> RunConfig:
     """Command line -> RunConfig. ``--smoke`` is the documented cheap path."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--tag", default="rans_temperature", help="output subdirectory name")
+    parser.add_argument(
+        "--tag", default="rans_temperature", help="output subdirectory name"
+    )
     parser.add_argument(
         "--device", default="auto", choices=("auto", "cpu", "mps", "cuda")
     )
@@ -222,7 +224,9 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         default="",
         help="outputs/<run-date>/<tag>; a resume inherits the checkpoint's date unless given",
     )
-    parser.add_argument("--lr", type=float, default=None, help="uniform learning rate for all stages")
+    parser.add_argument(
+        "--lr", type=float, default=None, help="uniform learning rate for all stages"
+    )
     parser.add_argument(
         "--interior-chunks",
         type=int,
@@ -1465,7 +1469,9 @@ def wall_surface_pool(
         keep &= _opening_distance(points, patch) > float(margin)
     points = points[keep]
     if len(points) == 0:
-        raise RuntimeError(f"wall_surface_pool filtered to zero points at band={band} m")
+        raise RuntimeError(
+            f"wall_surface_pool filtered to zero points at band={band} m"
+        )
     return points
 
 
@@ -2105,13 +2111,24 @@ def plot_training_setup(
     cloud.set_ylabel("y [m]")
     cloud.set_zlabel("z [m]")
 
-    if has_thermal and thermal_plan is not None and thermal_elevation is not None and thermal_eval is not None:
+    if (
+        has_thermal
+        and thermal_plan is not None
+        and thermal_elevation is not None
+        and thermal_eval is not None
+    ):
         assert coords is not None and uvw is not None and temperature_c is not None
         temps = np.asarray(temperature_c, dtype=float).reshape(-1)
         if temps.shape[0] != len(coords):
             raise ValueError("temperature_c must have one value per coords row")
-        t_room = float(theta_room_c) if theta_room_c is not None else float(np.median(temps))
-        t_in = float(theta_in_c) if theta_in_c is not None else float(np.percentile(temps, 5))
+        t_room = (
+            float(theta_room_c) if theta_room_c is not None else float(np.median(temps))
+        )
+        t_in = (
+            float(theta_in_c)
+            if theta_in_c is not None
+            else float(np.percentile(temps, 5))
+        )
         t_lo = min(float(temps.min()), t_room, t_in) - 0.2
         t_hi = max(float(temps.max()), t_room, t_in) + 0.2
 
@@ -2125,7 +2142,12 @@ def plot_training_setup(
             vmax=t_hi,
         )
         thermal_plan.contour(
-            xs, ys, grid.values[:, :, k].T, levels=[0.05], colors="black", linewidths=0.8
+            xs,
+            ys,
+            grid.values[:, :, k].T,
+            levels=[0.05],
+            colors="black",
+            linewidths=0.8,
         )
         fig.colorbar(colour_map, ax=thermal_plan, shrink=0.85, label="temperature [C]")
         thermal_plan.set_title("temperature plan view z = %.2f m [C]" % z_mid)
@@ -2148,7 +2170,9 @@ def plot_training_setup(
             centre, t_lo, mean_t, color="tab:red", alpha=0.15
         )
         thermal_elevation.axhline(t_room, color="0.35", ls="--", lw=1.0, label="room T")
-        thermal_elevation.axhline(t_in, color="tab:blue", ls=":", lw=1.0, label="inlet T")
+        thermal_elevation.axhline(
+            t_in, color="tab:blue", ls=":", lw=1.0, label="inlet T"
+        )
         thermal_elevation.axvline(y_window, color=window_colour, lw=0.9, ls="--")
         thermal_elevation.axvline(y_door, color=door_colour, lw=0.9, ls="--")
         thermal_elevation.set_xlim(b[2] - 2.0, b[3] + 0.9)
@@ -2171,14 +2195,14 @@ def plot_training_setup(
         lines = [
             "thermal evaluation",
             "T range: %6.2f .. %6.2f C" % (float(temps.min()), float(temps.max())),
-            "T mean:  %6.2f C   span %.2f K" % (float(temps.mean()), float(temps.max() - temps.min())),
+            "T mean:  %6.2f C   span %.2f K"
+            % (float(temps.mean()), float(temps.max() - temps.min())),
             "room T:  %6.1f C   inlet T %6.1f C" % (t_room, t_in),
             "max |T - T_room|: %.2f K" % float(np.abs(temps - t_room).max()),
             "expected-bound violation: %.2f C" % violation,
             "warm fraction: %.1f %%" % (100.0 * float(warm.mean())),
-            "warm - cool mean w: %s" % (
-                "%+.3f m/s" % delta_w if np.isfinite(delta_w) else "n/a"
-            ),
+            "warm - cool mean w: %s"
+            % ("%+.3f m/s" % delta_w if np.isfinite(delta_w) else "n/a"),
         ]
         thermal_eval.text(
             0.0,
@@ -2319,7 +2343,9 @@ class FourierMLP(nn.Module):
         super().__init__()
         generator = torch.Generator().manual_seed(int(seed))
         self.spatial_dims = 3
-        self.param_dims = int(in_features) - self.spatial_dims  # 9 = tau + 6 mu + 2 theta
+        self.param_dims = (
+            int(in_features) - self.spatial_dims
+        )  # 9 = tau + 6 mu + 2 theta
         frequencies = (
             torch.rand(self.spatial_dims, n_f, generator=generator) * 2.0 - 1.0
         ) * fourier_spatial
@@ -2331,7 +2357,9 @@ class FourierMLP(nn.Module):
         self.activations = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
-        self.temperature = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
+        self.temperature = nn.Sequential(
+            nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1)
+        )
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
@@ -2531,7 +2559,10 @@ def evaluate(
         lap_theta = torch.stack(
             [
                 torch.autograd.grad(
-                    grad_theta[:, j].sum(), x_tilde, create_graph=True, retain_graph=True
+                    grad_theta[:, j].sum(),
+                    x_tilde,
+                    create_graph=True,
+                    retain_graph=True,
                 )[0][:, j]
                 for j in range(3)
             ],
@@ -2739,7 +2770,9 @@ def energy_residual(
         )[0]
     else:
         alpha_grad = torch.zeros_like(coords)
-    diffusion = -(alpha_grad * grad_theta).sum(dim=1, keepdim=True) - alpha_eff * lap_theta
+    diffusion = (
+        -(alpha_grad * grad_theta).sum(dim=1, keepdim=True) - alpha_eff * lap_theta
+    )
     residual = advection + diffusion
     if dt_tau is not None and dtheta_dtau is not None:
         residual = residual + dtheta_dtau / float(dt_tau)
@@ -2885,9 +2918,7 @@ def initial_condition(field: Field, previous: torch.Tensor) -> torch.Tensor:
     return field.uvw - previous
 
 
-def initial_condition_theta(
-    field: Field, previous_theta: torch.Tensor
-) -> torch.Tensor:
+def initial_condition_theta(field: Field, previous_theta: torch.Tensor) -> torch.Tensor:
     """``R_IC`` thermal (N, 1) = theta(tau=0) - theta_prev."""
     return field.theta - previous_theta
 
@@ -2921,9 +2952,7 @@ def window_thermal_residual(
 FEATURE_DIM = 12
 PARAM_DIM = 8
 # mu = 0.3 (1.5 m/s), theta_in = 0.2 (16 C), theta_room = 0.4 (22 C)
-SNAPSHOT_PARAMS = np.array(
-    [[0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.4]], dtype=np.float64
-)
+SNAPSHOT_PARAMS = np.array([[0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.4]], dtype=np.float64)
 
 
 def to_features(
@@ -3017,12 +3046,10 @@ class Batch:
     slab_areas: torch.Tensor | None = (
         None  # (S, 1) each plane's fluid section, in L_ref^2 units
     )
-    walls: torch.Tensor | None = (
-        None  # (Nw, 12) sealed panes + near-wall thermal nodes
+    walls: torch.Tensor | None = None  # (Nw, 12) sealed panes + near-wall thermal nodes
+    previous_theta: torch.Tensor | None = (
+        None  # (Nic, 1) frozen theta at the end of the last window
     )
-    previous_theta: (
-        torch.Tensor | None
-    ) = None  # (Nic, 1) frozen theta at the end of the last window
 
 
 @dataclass
@@ -3292,8 +3319,8 @@ BalancerKey = TypeVar("BalancerKey")
 class LossBalancer(Generic[BalancerKey]):
     """ReLoBraLo (Bischof & Kraus): weights follow the relative progress of each term.
 
-    r_prev = L_s / (T * L_prev_s + eps)         progress since the previous step
-    r_init = L_s / (T * L_init_s + eps)         progress since the term's first value
+    r_prev = L_s / (T * max(L_prev_s, ref_floor) + eps), capped at ratio_cap
+    r_init = L_s / (T * max(L_init_s, ref_floor) + eps), capped at ratio_cap
     lam_prev = K * softmax(r_prev), lam_init = K * softmax(r_init)
     rho      = 1 with probability beta, else 0  (the random lookback)
     w       <- alpha * (rho*w + (1-rho)*lam_init) + (1-alpha) * lam_prev
@@ -3312,6 +3339,8 @@ class LossBalancer(Generic[BalancerKey]):
         beta: float = 0.99,
         temperature: float = 1.0,
         eps: float = 1e-12,
+        ref_floor: float = 1e-4,
+        ratio_cap: float = 10.0,
         enabled: bool = True,
         generator: torch.Generator | None = None,
         floors: Mapping[BalancerKey, float] | None = None,
@@ -3321,6 +3350,14 @@ class LossBalancer(Generic[BalancerKey]):
         self.beta = float(beta)
         self.temperature = float(temperature)
         self.eps = float(eps)
+        # A term whose reference value is ~0 (walls_t and energy at the baseline temperature init)
+        # otherwise gets a ratio of ~1e8, the softmax puts the whole K budget on it and zeroes the
+        # others: measured, the worst draw put 14.3 on one term and starved unfloored ic/ic_t to
+        # 0.052 for ~14 steps. Flooring the denominator at 1e-4 and capping the ratio at 10 kept
+        # the same trajectory at max 13.22 with the ic/ic_t dip at 0.131 and no existing balancer
+        # test changed.
+        self.ref_floor = float(ref_floor)
+        self.ratio_cap = float(ratio_cap)
         self.enabled = bool(enabled)
         self.generator = generator
         # A floor overrides the balancer's judgement: relative progress cannot see that a term is flat
@@ -3359,11 +3396,11 @@ class LossBalancer(Generic[BalancerKey]):
             return dict(self.weights)
 
         ratios_previous = {
-            key: value / (self.temperature * self.previous.get(key, value) + self.eps)
+            key: self._ratio(value, self.previous.get(key, value))
             for key, value in values.items()
         }
         ratios_initial = {
-            key: value / (self.temperature * self.initial.get(key, value) + self.eps)
+            key: self._ratio(value, self.initial.get(key, value))
             for key, value in values.items()
         }
         lam_previous = self._softmax_times_k(ratios_previous)
@@ -3380,6 +3417,15 @@ class LossBalancer(Generic[BalancerKey]):
             if key in self.weights:
                 self.weights[key] = max(self.weights[key], float(floor))
         return dict(self.weights)
+
+    def _ratio(self, current: float, reference: float) -> float:
+        """Relative progress, with a floored denominator and a capped ratio.
+
+        ``ref_floor`` stops a term that started at ~0 from generating a ~1e8 ratio; ``ratio_cap``
+        bounds how much a genuine tenfold worsening can win the softmax for one step.
+        """
+        denominator = self.temperature * max(reference, self.ref_floor) + self.eps
+        return min(current / denominator, self.ratio_cap)
 
     def _softmax_times_k(
         self, ratios: Dict[BalancerKey, float]
@@ -3935,9 +3981,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
 
 def stage_keys(stage: Stage) -> List[LossKey]:
     """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 15 -> 13."""
-    return [
-        key for key in LOSS_KEYS if key not in ("ic", "ic_t") or stage.transient
-    ]
+    return [key for key in LOSS_KEYS if key not in ("ic", "ic_t") or stage.transient]
 
 
 def resolve_device(requested: str) -> str:
@@ -4121,7 +4165,9 @@ def make_batch(
     walls = None
     if config.n_walls > 0:
         if wall_pool is None or len(wall_pool) == 0:
-            raise ValueError("stage requests wall points but wall_pool is empty/missing")
+            raise ValueError(
+                "stage requests wall points but wall_pool is empty/missing"
+            )
         wall_points = wall_pool[
             rng.integers(0, len(wall_pool), size=int(config.n_walls))
         ]
@@ -4135,9 +4181,9 @@ def make_batch(
             if stage.parameterised
             else np.full((len(wall_points), PARAM_DIM), 0.5)
         )
-        wall_features = to_features(
-            wall_points, wall_tau, wall_params, scales
-        ).to(device=device, dtype=dtype)
+        wall_features = to_features(wall_points, wall_tau, wall_params, scales).to(
+            device=device, dtype=dtype
+        )
         walls = torch.cat([closed, wall_features], dim=0)
     elif len(closed) > 0:
         walls = closed
@@ -4298,7 +4344,9 @@ def export_snapshot(
     param_rows = np.repeat(np.asarray(params).reshape(1, -1), len(points), axis=0)
     if param_rows.shape[1] != PARAM_DIM:
         raise ValueError(f"export_snapshot expects {PARAM_DIM} parameter columns")
-    features = to_features(points, tau, param_rows, scales).to(device=device, dtype=dtype)
+    features = to_features(points, tau, param_rows, scales).to(
+        device=device, dtype=dtype
+    )
 
     model.eval()
     with torch.no_grad():
@@ -4592,7 +4640,9 @@ def warm_start_from(
     else:
         wanted_in, wanted_out = int(model.in_features), int(model.out_features)
     loaded_in = int(shape["in_features"])
-    loaded_out = int(shape.get("out_features", 4 if saved_arch == "fourier_mlp_v3" else 5))
+    loaded_out = int(
+        shape.get("out_features", 4 if saved_arch == "fourier_mlp_v3" else 5)
+    )
     if (loaded_in, loaded_out) != (wanted_in, wanted_out):
         raise ValueError(
             f"{path} has in_features={loaded_in}, out_features={loaded_out}, this warm-start "
@@ -4645,9 +4695,7 @@ def warm_start_from(
         origin=_triple(mask_data["origin"]),
         spacing=_triple(mask_data["spacing"]),
     )
-    loaded_mask = FluidMask(
-        loaded_grid, delta_wall=float(mask_data["delta_wall"])
-    )
+    loaded_mask = FluidMask(loaded_grid, delta_wall=float(mask_data["delta_wall"]))
     local_volume = _buffer(mask_module, "values")
     loaded_volume = _buffer(loaded_mask, "values").to(device=local_volume.device)
     if tuple(local_volume.shape) != tuple(loaded_volume.shape) or not torch.allclose(
@@ -5046,12 +5094,8 @@ def audit_field(
     mu_probe = np.zeros(6, dtype=np.float64)
     mu_probe[inlet_idx] = 0.08
     probe_rows = np.repeat(mu_probe[None, :], len(probe), axis=0)
-    cold_jet = field_at(
-        probe, probe_rows, 1.0, theta_in=0.0, theta_room=0.5
-    )
-    hot_jet = field_at(
-        probe, probe_rows, 1.0, theta_in=1.0, theta_room=0.5
-    )
+    cold_jet = field_at(probe, probe_rows, 1.0, theta_in=0.0, theta_room=0.5)
+    hot_jet = field_at(probe, probe_rows, 1.0, theta_in=1.0, theta_room=0.5)
     w_cold = cold_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
     w_hot = hot_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
     numbers["A13_buoyancy_delta_w_ms"] = float(w_hot.mean() - w_cold.mean())
@@ -5224,9 +5268,7 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
             numbers["A11_thermal_bounds_violation"], 4
         ),
         "A12_isothermal_drift": round(numbers["A12_isothermal_drift"], 4),
-        "A12_isothermal_theta_dev": round(
-            numbers["A12_isothermal_theta_dev"], 4
-        ),
+        "A12_isothermal_theta_dev": round(numbers["A12_isothermal_theta_dev"], 4),
         "A13_buoyancy_delta_w_ms": round(numbers["A13_buoyancy_delta_w_ms"], 4),
     }
 
@@ -5970,8 +6012,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 predicted = field.uvw.detach().cpu().numpy() * scales.u_ref
                 temperature_c = (
                     float(scales.t_min)
-                    + float(scales.t_span)
-                    * field.theta.detach().cpu().numpy().ravel()
+                    + float(scales.t_span) * field.theta.detach().cpu().numpy().ravel()
                 )
                 progress_path = progress / ("iter_%06d.png" % iteration)
                 plot_training_setup(
