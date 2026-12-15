@@ -3247,6 +3247,9 @@ class AuditNumbers(TypedDict):
     A12_isothermal_drift: float  # RMS Delta u / RMS u at isothermal 0.2 vs 0.8
     A12_isothermal_theta_dev: float  # max |theta - theta_room| on an isothermal field
     A13_buoyancy_delta_w_ms: float  # m/s, mean w_hot - w_cold in the low-speed jet
+    A14_thermal_response: (
+        float  # RMS(theta - theta_room) at mu=0.5, theta_in=0, theta_room=0.5
+    )
 
 
 class StartupPaths(TypedDict):
@@ -4826,6 +4829,86 @@ def a4_from_jacobian(jacobian: "torch.Tensor", uvw: "torch.Tensor") -> float:
     return float((divergence / speed.clamp(min=1e-12)).detach().cpu())
 
 
+THERMAL_GATE_ITERATION = 200
+# Dimensionless theta (0.06 C). A collapsed head reads ~0; the trainable baseline head should
+# exceed this within 200 Adam steps of stage 1.
+THERMAL_COLLAPSE_DEVIATION_FLOOR = 0.002
+
+
+def theta_deviation(theta: np.ndarray, theta_room: float) -> float:
+    """RMS of dimensionless ``theta - theta_room``; 0 for a field that merely echoes the room."""
+    values = np.asarray(theta, dtype=np.float64).reshape(-1)
+    return float(np.sqrt(((values - float(theta_room)) ** 2).mean()))
+
+
+class ThermalResponse(TypedDict):
+    """Early health numbers for the temperature field at tau = 1 and mu = 0.5."""
+
+    theta_deviation_noniso: float
+    theta_std_noniso: float
+    theta_response_cold_hot: float
+
+
+def thermal_response(
+    model: nn.Module,
+    mask_module: FluidMask,
+    scales: Scales,
+    grid: DistanceGrid,
+    fluid: np.ndarray,
+    samples: int = 512,
+) -> ThermalResponse:
+    """Is temperature responding to the inlet, or only echoing theta_room?
+
+    ``theta_deviation_noniso`` is the RMS of ``theta - theta_room`` at mu = 0.5, theta_in = 0.0,
+    theta_room = 0.5 (a cold-jet room, 10 C inlet into 25 C). A baseline head that predicts only
+    ``theta_room`` reads 0, as the collapsed v4 checkpoint did (std 0.00016) and as the new v5
+    baseline does at step 0. ``theta_response_cold_hot`` is logged for information only: the v5
+    baseline reads 0.6 there from step 0 even when untrained, so it must not be gated on.
+    """
+    device = next(model.parameters()).device
+    dtype = next(model.parameters()).dtype
+    rng = np.random.default_rng(0)
+    nodes = np.argwhere(fluid)
+    centres = np.asarray(grid.origin, dtype=np.float64) + nodes * np.asarray(
+        grid.spacing, dtype=np.float64
+    )
+    points = centres[rng.integers(0, len(centres), samples)]
+    half = np.full((samples, 6), 0.5)
+
+    def theta_at(theta_in: float, theta_room: float) -> np.ndarray:
+        params = np.concatenate(
+            [
+                half,
+                np.full((samples, 1), float(theta_in)),
+                np.full((samples, 1), float(theta_room)),
+            ],
+            axis=1,
+        )
+        features = to_features(points, np.ones((samples, 1)), params, scales).to(
+            device=device, dtype=dtype
+        )
+        with torch.no_grad():
+            field = evaluate(
+                model,
+                mask_module,
+                features,
+                scales,
+                transient=False,
+                need_jacobian=False,
+                need_laplacian=False,
+            )
+        return field.theta.detach().cpu().numpy().reshape(-1)
+
+    noniso = theta_at(0.0, 0.5)
+    cold = theta_at(0.2, 0.2)
+    hot = theta_at(0.8, 0.8)
+    return ThermalResponse(
+        theta_deviation_noniso=theta_deviation(noniso, 0.5),
+        theta_std_noniso=float(noniso.std()),
+        theta_response_cold_hot=float(np.sqrt(((hot - cold) ** 2).mean())),
+    )
+
+
 def audit_field(
     model: nn.Module,
     mask_module: FluidMask,
@@ -5156,6 +5239,11 @@ def audit_field(
     w_cold = cold_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
     w_hot = hot_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
     numbers["A13_buoyancy_delta_w_ms"] = float(w_hot.mean() - w_cold.mean())
+    # A14 is the same non-isothermal deviation the iteration-200 gate logs, so the live gate and
+    # audit.json report one number; the isothermal span is NOT used (the baseline reads 0.6 there).
+    numbers["A14_thermal_response"] = thermal_response(
+        model, mask_module, scales, grid, fluid
+    )["theta_deviation_noniso"]
 
     return AuditNumbers(
         A1_flux_ratio=numbers["A1_flux_ratio"],
@@ -5181,6 +5269,7 @@ def audit_field(
         A12_isothermal_drift=numbers["A12_isothermal_drift"],
         A12_isothermal_theta_dev=numbers["A12_isothermal_theta_dev"],
         A13_buoyancy_delta_w_ms=numbers["A13_buoyancy_delta_w_ms"],
+        A14_thermal_response=numbers["A14_thermal_response"],
     )
 
 
@@ -5327,6 +5416,7 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A12_isothermal_drift": round(numbers["A12_isothermal_drift"], 4),
         "A12_isothermal_theta_dev": round(numbers["A12_isothermal_theta_dev"], 4),
         "A13_buoyancy_delta_w_ms": round(numbers["A13_buoyancy_delta_w_ms"], 4),
+        "A14_thermal_response": round(numbers["A14_thermal_response"], 4),
     }
 
 
@@ -5693,7 +5783,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             csv.writer(handle).writerow(header)
 
     progress = run_dir / "progress"
-    state = {"stop": False}
+    state = {"stop": False, "collapse": False}
 
     def _request_stop(signum, frame):
         log.warning("SIGINT: finishing the current step and saving")
@@ -5713,6 +5803,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # advances rather than reconstructed from the loop variables.
     active_stage = stage_index
     completed_step = 0
+    thermal_gate_done = False
     started = time.time()
     snapshots: List[Tuple[float, str]] = []
 
@@ -5758,6 +5849,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # resume interrupted before its first step must report the stage and step it resumed at.
     active_stage = stage_index
     completed_step = stage_step
+    thermal_gate_done = False
 
     # One Adam for the whole run: at a stage boundary only the rate changes. Rebuilding the
     # optimizer threw away exp_avg and exp_avg_sq, so steps 12 001, 18 001 and 24 001 each started
@@ -5989,6 +6081,22 @@ def main(argv: Sequence[str] | None = None) -> int:
             iteration += 1
             completed_step = step + 1
 
+            if iteration >= THERMAL_GATE_ITERATION and not thermal_gate_done:
+                thermal_gate_done = True
+                health = thermal_response(model, mask_module, scales, grids.mask, fluid)
+                log.info("thermal health at %d: %s", iteration, health)
+                if health["theta_deviation_noniso"] < THERMAL_COLLAPSE_DEVIATION_FLOOR:
+                    log.error(
+                        "temperature field is collapsed at %d: theta_in response %.5f < %.5f; "
+                        "stopping",
+                        iteration,
+                        health["theta_deviation_noniso"],
+                        THERMAL_COLLAPSE_DEVIATION_FLOOR,
+                    )
+                    state["collapse"] = True
+                    state["stop"] = True
+                    break
+
             # The text line and the figures have separate cadences on purpose: the line is cheap and
             # the only sign of life during a 34-hour run (every 10 steps), while each figure costs a
             # render (500 for the loss plot, 5 000 for the prediction, 10 000 for the inference file).
@@ -6208,7 +6316,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
     elapsed = time.time() - started
     print("[7/7] done ........... %d steps, %.1f s, %s" % (iteration, elapsed, run_dir))
-    return 0
+    return 1 if state["collapse"] else 0
 
 
 if __name__ == "__main__":

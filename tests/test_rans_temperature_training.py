@@ -36,6 +36,7 @@ from training.train_rans_temperature import (
     sample_parameters,
     scalar_losses,
     stage_keys,
+    thermal_response,
     to_features,
     wall_surface_pool,
     warm_start_from,
@@ -283,6 +284,7 @@ def test_audit_reports_the_thermal_numbers():
         "A12_isothermal_drift",
         "A12_isothermal_theta_dev",
         "A13_buoyancy_delta_w_ms",
+        "A14_thermal_response",
     ):
         assert key in numbers, key
         assert numbers[key] == numbers[key]
@@ -489,3 +491,46 @@ def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_f
     assert torch.allclose(state["velocity.weight"], old_state["velocity.weight"])
     for key, value in before_temperature.items():
         assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
+
+
+class _StubThermalModel(torch.nn.Module):
+    """Zero velocity/pressure; theta is constant, a room echo, or a 50 % inlet blend."""
+
+    def __init__(self, value: float | None = None, blend: float | None = None) -> None:
+        super().__init__()
+        self.value = value
+        self.blend = blend
+        self.dummy = torch.nn.Parameter(torch.zeros(1))
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        n = features.shape[0]
+        zeros3 = torch.zeros(n, 3, dtype=features.dtype, device=features.device)
+        zeros1 = torch.zeros(n, 1, dtype=features.dtype, device=features.device)
+        if self.blend is not None:
+            theta_in = features[:, 10:11]
+            theta_room = features[:, 11:12]
+            theta = theta_room + self.blend * (theta_in - theta_room)
+        elif self.value is not None:
+            theta = torch.full_like(zeros1, self.value)
+        else:
+            theta = features[:, 11:12]
+        return torch.cat([zeros3, zeros1, theta], dim=-1)
+
+
+def test_thermal_response_separates_collapse_room_echo_and_inlet_response():
+    geometry, scales, grids, fluid = _scene()
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    constant = thermal_response(
+        _StubThermalModel(value=0.5), mask, scales, grids.mask, fluid, samples=64
+    )
+    assert constant["theta_deviation_noniso"] < 1e-9
+    assert constant["theta_std_noniso"] < 1e-9
+    baseline = thermal_response(
+        _StubThermalModel(), mask, scales, grids.mask, fluid, samples=64
+    )
+    assert baseline["theta_deviation_noniso"] < 1e-9
+    assert abs(baseline["theta_response_cold_hot"] - 0.6) < 1e-6
+    blend = thermal_response(
+        _StubThermalModel(blend=0.5), mask, scales, grids.mask, fluid, samples=64
+    )
+    assert abs(blend["theta_deviation_noniso"] - 0.25) < 1e-6
