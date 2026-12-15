@@ -46,12 +46,14 @@ from training.train_rans_temperature import (
     load_checkpoint,
     load_geometry,
     load_grids,
+    plan_slice,
     reference_scales,
     resolve_device,
     sample_interior,
     sample_parameters,
     sample_patch,
     save_grids,
+    show_image,
     wall_surface_pool,
 )
 from training.train_rans_temperature import evaluate as evaluate_flow
@@ -949,6 +951,10 @@ class ScalarConfig:
     balance_beta: float = 0.99
     balance_enabled: bool = True
     audit_on_end: bool = True
+    progress_every: int = 1000
+    terminal_images: bool = True
+    terminal_panels: int = 1
+    terminal_protocol: str = "auto"
     save_every: int = 1000
     log_every: int = 10
     seed: int = 0
@@ -974,6 +980,18 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--static-weights", action="store_true")
     parser.add_argument("--no-audit", action="store_true")
+    parser.add_argument("--no-terminal-images", action="store_true")
+    parser.add_argument(
+        "--terminal-panels",
+        type=int,
+        default=1,
+        choices=(1, 2, 3),
+    )
+    parser.add_argument(
+        "--image-protocol",
+        default="auto",
+        choices=("auto", "kitty", "iterm", "blocks"),
+    )
     parser.add_argument("--smoke", action="store_true")
     parser.add_argument("--output-root", type=Path, default=OUTPUT_ROOT)
     args = parser.parse_args(list(argv))
@@ -987,6 +1005,9 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
         seed=args.seed,
         balance_enabled=not args.static_weights,
         audit_on_end=not args.no_audit,
+        terminal_images=not args.no_terminal_images,
+        terminal_panels=int(args.terminal_panels),
+        terminal_protocol=str(args.image_protocol),
         output_root=args.output_root,
     )
     if args.smoke:
@@ -1004,6 +1025,7 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
             global_patch_points=8,
             rar_pool=64,
             rar_every=1,
+            progress_every=1,
             save_every=1,
             log_every=1,
             stage1_ramp_steps=1,
@@ -1106,7 +1128,6 @@ def sample_scenario_setup(
         params[1, :6] = 0.0  # row 1: crowded closed-room accumulation
     mus = params[:, :6].copy()
     t_in = T_MIN_C + DELTA_T_C * params[:, 6]
-    t_room = T_MIN_C + DELTA_T_C * params[:, 7]
     people = np.zeros(batch, dtype=np.int64)
     people[0] = 0
     if batch > 1:
@@ -1120,6 +1141,10 @@ def sample_scenario_setup(
                 1.0
             )
     coefficients = sample_scenario_coefficients(rng, batch)
+    # Wall/room temperature is anchored to the initial room-mean temperature the
+    # network observes through the 25 temperature anchors (beta_0 of T_0), not an
+    # independent unobserved parameter.
+    t_room = coefficients[:, 2, 0].copy()
     voxels = np.argwhere(fluid)
     cells = np.asarray(grids.domain.origin, dtype=np.float64) + voxels * np.asarray(
         grids.domain.spacing, dtype=np.float64
@@ -2101,6 +2126,11 @@ def main(argv: Sequence[str] | None = None) -> int:
     window_areas_t = torch.as_tensor(
         [patch.area for patch in geometry.inlets], dtype=dtype, device=device
     )
+    slice_points = plan_slice(geometry, grids.mask, fluid)
+    progress_setup = move_scenario_setup(
+        scalar_progress_scenario(), device=device, dtype=dtype
+    )
+    progress_dir = run_dir / "progress"
     rng = np.random.default_rng(cfg.seed)
     optimiser = torch.optim.Adam(
         model.parameters(), lr=cfg.stage1_lr_start, betas=(0.9, 0.999)
@@ -2194,6 +2224,35 @@ def main(argv: Sequence[str] | None = None) -> int:
                     lr,
                     row["total"],
                 )
+            if step % cfg.progress_every == 0 or step == stage.steps - 1:
+                model.eval()
+                progress_pred = predict_at_points(
+                    model,
+                    basis,
+                    progress_setup,
+                    0,
+                    slice_points,
+                    1.0,
+                    window_areas_t,
+                )
+                model.train()
+                progress_path = progress_dir / f"iter_{global_step:06d}.png"
+                plot_scalars_progress(
+                    progress_path,
+                    geometry,
+                    grids.mask,
+                    slice_points,
+                    progress_pred,
+                    step=global_step,
+                    stage=stage_index,
+                    total_loss=float(row["total"]),
+                )
+                show_image(
+                    progress_path,
+                    panels=cfg.terminal_panels,
+                    enabled=cfg.terminal_images,
+                    cfg_protocol=cfg.terminal_protocol,
+                )
             if (step + 1) % cfg.save_every == 0 or step == stage.steps - 1:
                 save_scalar_checkpoint(
                     run_dir / "model_latest.pth",
@@ -2256,6 +2315,18 @@ def closed_room_expected_delta(
         "x_h2o": float(n_people) * SOURCE_H2O * seconds / volume_m3,
         "temp_c": float(n_people) * SOURCE_HEAT * seconds / volume_m3,
     }
+
+
+def move_scenario_setup(
+    setup: ScenarioSetup, device: torch.device | str, dtype: torch.dtype
+) -> ScenarioSetup:
+    """Move every conditioning tensor of a scenario setup onto one device/dtype."""
+    return ScenarioSetup(
+        **{
+            name: getattr(setup, name).to(device=device, dtype=dtype)
+            for name in setup.__dataclass_fields__
+        }
+    )
 
 
 def audit_setup(
@@ -2329,6 +2400,103 @@ def predict_at_points(
     return pred.detach().cpu().numpy()
 
 
+def scalar_progress_scenario() -> ScenarioSetup:
+    """Fixed representative scenario for progress images: 15 people, windows half open."""
+    return audit_setup(
+        15,
+        [0.5] * 6,
+        c_amb_ppm=420.0,
+        t_in_c=16.0,
+        rh_in_pct=45.0,
+        t_room_c=22.0,
+        mean_co2_ppm=900.0,
+        mean_rh_pct=50.0,
+        mean_temp_c=22.0,
+    )
+
+
+def plot_scalars_progress(
+    path: Path,
+    geometry: Geometry,
+    grid: DistanceGrid,
+    slice_points: np.ndarray,
+    predictions: np.ndarray,
+    *,
+    step: int,
+    stage: int | None = None,
+    total_loss: float | None = None,
+) -> None:
+    """Plan-view map of dry/wet CO2, RH and temperature at tau=1 for one scenario."""
+    import matplotlib
+
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    pred = np.asarray(predictions, dtype=np.float64)
+    points = np.asarray(slice_points, dtype=np.float64)
+    dry = pred[:, 0]
+    x_h2o = pred[:, 1]
+    temp = pred[:, 2]
+    wet = dry * (1.0 - x_h2o)
+    rh = xh2o_to_rh_np(temp, x_h2o)
+
+    b = geometry.bounds
+    z_mid = 0.5 * (b[4] + b[5])
+    xs = grid.origin[0] + np.arange(grid.dims[0]) * grid.spacing[0]
+    ys = grid.origin[1] + np.arange(grid.dims[1]) * grid.spacing[1]
+    zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
+    k = int(np.argmin(np.abs(zs - z_mid)))
+
+    co2_lo = min(float(np.min(dry)), float(np.min(wet)))
+    co2_hi = max(float(np.max(dry)), float(np.max(wet)))
+    pad = 0.02 * max(co2_hi - co2_lo, 1.0)
+    co2_lo, co2_hi = co2_lo - pad, co2_hi + pad
+    temp_lo = float(np.min(temp)) - 0.2
+    temp_hi = float(np.max(temp)) + 0.2
+
+    figure, axes = plt.subplots(
+        2, 2, figsize=(16, 10), dpi=110, constrained_layout=True
+    )
+    panels = (
+        ("dry CO2 [ppm]", dry, "viridis", co2_lo, co2_hi),
+        ("wet CO2 [ppm]", wet, "viridis", co2_lo, co2_hi),
+        ("relative humidity [%]", rh, "Blues", 0.0, 100.0),
+        ("temperature [C]", temp, "coolwarm", temp_lo, temp_hi),
+    )
+    for axis, (label, values, cmap, low, high) in zip(axes.ravel(), panels):
+        image = axis.scatter(
+            points[:, 0],
+            points[:, 1],
+            c=values,
+            cmap=cmap,
+            s=9,
+            vmin=low,
+            vmax=high,
+        )
+        axis.contour(
+            xs,
+            ys,
+            grid.values[:, :, k].T,
+            levels=[0.05],
+            colors="black",
+            linewidths=0.8,
+        )
+        figure.colorbar(image, ax=axis, shrink=0.85, label=label)
+        axis.set_title(f"{label}  (mean {float(values.mean()):.1f})", fontsize=10)
+        axis.set_xlabel("x [m]")
+        axis.set_ylabel("y [m]")
+        axis.set_aspect("equal")
+    header = f"scalar prediction at tau=1 (300 s), z = {z_mid:.2f} m, step {step}"
+    if stage is not None:
+        header += f", stage {stage}"
+    if total_loss is not None:
+        header += f", total {total_loss:.2e}"
+    figure.suptitle(header, fontsize=12)
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    figure.savefig(path)
+    plt.close(figure)
+
+
 def audit_scalars_field(
     model: ConditionedScalarsRFFMLP,
     basis: InitialFieldBasis,
@@ -2353,12 +2521,7 @@ def audit_scalars_field(
     numbers: dict[str, object] = {}
 
     def put_device(setup: ScenarioSetup) -> ScenarioSetup:
-        return ScenarioSetup(
-            **{
-                name: getattr(setup, name).to(device=device, dtype=dtype)
-                for name in setup.__dataclass_fields__
-            }
-        )
+        return move_scenario_setup(setup, device=device, dtype=dtype)
 
     def value(setup: ScenarioSetup, tau: float, pts: np.ndarray = None) -> np.ndarray:
         moved = put_device(setup)

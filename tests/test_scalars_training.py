@@ -328,6 +328,9 @@ def test_smoke_run_writes_artifacts(tmp_path):
     lines = (run_dir / "loss_history.csv").read_text().strip().splitlines()
     assert len(lines) == 3  # header + one step per stage
     assert (run_dir / "launch.log").exists()
+    progress = sorted((run_dir / "progress").glob("iter_*.png"))
+    assert len(progress) == 2
+    assert progress[0].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
 
 
 def test_audit_reports_all_six_gates(tmp_path):
