@@ -1017,6 +1017,7 @@ class SampleConfig:
     # otherwise sampled per plane.
     n_per_slab: int = 0
     slab_positions_y: Tuple[float, ...] = SLAB_POSITIONS_Y
+    n_walls: int = 0
 
 
 @dataclass(frozen=True)
@@ -2851,13 +2852,13 @@ def batch_geometry(geometry: Geometry) -> GeometryArrays:
 class Batch:
     """One step's points, already in feature space, plus the opening arrays they refer to."""
 
-    interior: torch.Tensor  # (N, 10)
-    windows: torch.Tensor  # (B, 6, M, 10)
-    doors: torch.Tensor  # (B, 2, Q, 10)
-    initial: torch.Tensor | None  # (Nic, 10), tau = 0
+    interior: torch.Tensor  # (N, 12)
+    windows: torch.Tensor  # (B, 6, M, 12)
+    doors: torch.Tensor  # (B, 2, Q, 12)
+    initial: torch.Tensor | None  # (Nic, 12), tau = 0
     previous: (
         torch.Tensor | None
-    )  # (Nic, 3), the frozen field at the end of the last window
+    )  # (Nic, 3), the frozen velocity field at the end of the last window
     mu: torch.Tensor  # (B, 6)
     point_counts: Tuple[int, int]  # (M, Q)
     inward: torch.Tensor  # (6, 3)
@@ -2867,14 +2868,20 @@ class Batch:
     aperture_high: torch.Tensor  # (8, 3)
     in_plane: torch.Tensor  # (8, 3) bool
     closed: torch.Tensor | None = (
-        None  # (Nc, 10) the two sealed panes, target velocity zero
+        None  # (Nc, 12) the two sealed panes, target velocity zero
     )
     slabs: torch.Tensor | None = (
-        None  # (S, B, M, 10) interior y-planes for the flux residual
+        None  # (S, B, M, 12) interior y-planes for the flux residual
     )
     slab_areas: torch.Tensor | None = (
         None  # (S, 1) each plane's fluid section, in L_ref^2 units
     )
+    walls: torch.Tensor | None = (
+        None  # (Nw, 12) sealed panes + near-wall thermal nodes
+    )
+    previous_theta: (
+        torch.Tensor | None
+    ) = None  # (Nic, 1) frozen theta at the end of the last window
 
 
 @dataclass
@@ -3323,6 +3330,7 @@ def interior_residuals(
     """
     dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else None
     interior = evaluate(model, mask_module, features, scales, stage.transient)
+    alpha_eff = _effective_diffusivity(interior, scales, stage.nu_floor)
     return {
         "momentum": momentum_residual(
             interior.uvw,
@@ -3333,8 +3341,23 @@ def interior_residuals(
             du_dtau=interior.du_dtau,
             jac=interior.jacobian,
             lap=interior.laplacian,
+            theta=interior.theta,
+            theta_room=interior.theta_room,
+            ri_0=scales.ri_0,
         ),
         "continuity": continuity(interior),
+        "energy": energy_residual(
+            interior.uvw,
+            interior.theta,
+            interior.theta_room,
+            interior.coords,
+            alpha_eff,
+            dt_tau=dt_tau,
+            dtheta_dtau=interior.dtheta_dtau,
+            jac=interior.jacobian,
+            grad_theta=interior.grad_theta,
+            lap_theta=interior.lap_theta,
+        ),
     }
 
 
@@ -3384,7 +3407,7 @@ def boundary_residuals(
     window_field = evaluate(
         model,
         mask_module,
-        batch.windows.reshape(-1, 10),
+        batch.windows.reshape(-1, FEATURE_DIM),
         scales,
         False,
         need_jacobian=False,
@@ -3421,12 +3444,18 @@ def boundary_residuals(
         scales.u_max / scales.u_ref,
         ramp,
     )
+    theta_in_win = batch.windows[..., 10].reshape(-1, 1)
+    theta_room_win = batch.windows[..., 11].reshape(-1, 1)
+    drive = mu_rows.gather(1, window_index.reshape(-1, 1))
+    residuals["windows_t"] = window_thermal_residual(
+        window_field.theta, drive, theta_in_win, theta_room_win, ramp, frame
+    )
 
     n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
     door_field = evaluate(
         model,
         mask_module,
-        batch.doors.reshape(-1, 10),
+        batch.doors.reshape(-1, FEATURE_DIM),
         scales,
         False,
         need_jacobian=True,
@@ -3438,6 +3467,18 @@ def boundary_residuals(
         .repeat(batch_mu)
     )
     residuals["doors"] = door_residual(door_field, batch.outward[door_index])
+
+    if batch.walls is not None and len(batch.walls) > 0:
+        wall_field = evaluate(
+            model,
+            mask_module,
+            batch.walls,
+            scales,
+            False,
+            need_jacobian=False,
+            need_laplacian=False,
+        )
+        residuals["walls_t"] = wall_field.theta - wall_field.theta_room
 
     # The imposed inflow, once, for every mass statement below. ``ramp_b`` is (B,), not the window
     # rows' (N, 1) ``ramp``: passing that one broadcasts silently into a q_in of the wrong length.
@@ -3477,7 +3518,7 @@ def boundary_residuals(
         slab_field = evaluate(
             model,
             mask_module,
-            batch.slabs.reshape(-1, 10),
+            batch.slabs.reshape(-1, FEATURE_DIM),
             scales,
             False,
             need_jacobian=False,
@@ -3504,7 +3545,12 @@ def boundary_residuals(
         )
         residuals["sealed"] = sealed_field.uvw
 
-    if stage.transient and batch.initial is not None and batch.previous is not None:
+    if (
+        stage.transient
+        and batch.initial is not None
+        and batch.previous is not None
+        and batch.previous_theta is not None
+    ):
         ic_field = evaluate(
             model,
             mask_module,
@@ -3515,6 +3561,7 @@ def boundary_residuals(
             need_laplacian=False,
         )
         residuals["ic"] = initial_condition(ic_field, batch.previous)
+        residuals["ic_t"] = initial_condition_theta(ic_field, batch.previous_theta)
     return residuals
 
 
@@ -3655,6 +3702,9 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig, SampleConf
             # integral, and its squared loss carries a Var/M floor that flattens jet contrast. The
             # slab is a forward-only pass, so full resolution is cheap in every stage.
             n_per_slab=max(4, int(cfg.points_per_slab)),
+            n_walls=(
+                max(4, round(cfg.points_walls * factor)) if cfg.points_walls > 0 else 0
+            ),
         )
 
     return scaled(cfg.coarse_factor, True), scaled(1.0, True), scaled(1.0, False)
@@ -3742,14 +3792,11 @@ def dtype_for(device: str) -> torch.dtype:
     return torch.float32
 
 
-def _tile_mu(mu: np.ndarray, count: int) -> np.ndarray:
-    """(count, 6): the step's parameter vectors, repeated to cover every point.
-
-    ``count // batch_mu`` rows per vector leaves the last ``count % batch_mu`` points uncovered and
-    the feature reshape then dies with "cannot reshape array of size N into shape (M,newaxis)".
-    """
-    per_mu = max(1, -(-count // len(mu)))
-    return np.repeat(mu, per_mu, axis=0)[:count]
+def _tile_rows(rows: np.ndarray, count: int) -> np.ndarray:
+    """(count, P): the step's parameter rows, repeated to cover every point."""
+    rows = np.asarray(rows, dtype=np.float64).reshape(len(rows), -1)
+    per_row = max(1, -(-int(count) // len(rows)))
+    return np.repeat(rows, per_row, axis=0)[: int(count)]
 
 
 def make_batch(
@@ -3764,6 +3811,7 @@ def make_batch(
     previous_model: nn.Module | None,
     batch_mu: int = 8,
     anchors: np.ndarray | None = None,
+    wall_pool: np.ndarray | None = None,
 ) -> Batch:
     """Assemble one step's batch from the samplers.
 
@@ -3808,20 +3856,19 @@ def make_batch(
         tau_interior = np.ones((len(points), 1))
         tau_window = np.ones((batch_mu, 1))
 
-    # mu comes from the planned 70/20/10 mix, not from a uniform draw: in six dimensions a uniform
-    # draw lands below 0.05 on every window with probability 1.6e-8, so the quiescent anchor
-    # (mu = 0, which audit A3 measures) and the one-window-open modes were never trained at all.
-    mu = (
+    # parameters come from the planned 70/20/10 thermal mix, not from a uniform draw.
+    params = (
         sample_parameters(batch_mu, rng)
         if stage.parameterised
-        else np.full((batch_mu, 6), 0.5)
+        else np.full((batch_mu, PARAM_DIM), 0.5)
     )
-    mu_interior = (
-        _tile_mu(mu, len(points))
+    mu = params[:, :6]
+    params_interior = (
+        _tile_rows(params, len(points))
         if stage.parameterised
-        else np.full((len(points), 6), 0.5)
+        else np.full((len(points), PARAM_DIM), 0.5)
     )
-    interior = to_features(points, tau_interior, mu_interior, scales).to(
+    interior = to_features(points, tau_interior, params_interior, scales).to(
         device=device, dtype=dtype
     )
     # The budgets in RunConfig are per STEP, not per parameter vector: 6 400 points over the six
@@ -3834,18 +3881,22 @@ def make_batch(
     window_columns = []
     for patch in geometry.inlets:
         points = sample_patch(patch, batch_mu * per_window, rng)
-        rows = np.repeat(mu, per_window, axis=0)
+        rows = np.repeat(params, per_window, axis=0)
         taus = np.repeat(tau_window, per_window, axis=0)
         window_columns.append(
-            to_features(points, taus, rows, scales).reshape(batch_mu, per_window, 10)
+            to_features(points, taus, rows, scales).reshape(
+                batch_mu, per_window, FEATURE_DIM
+            )
         )
     doors_columns = []
     for patch in geometry.doors:
         points = sample_patch(patch, batch_mu * per_door, rng)
-        rows = np.repeat(mu, per_door, axis=0)
+        rows = np.repeat(params, per_door, axis=0)
         taus = np.repeat(tau_window, per_door, axis=0)
         doors_columns.append(
-            to_features(points, taus, rows, scales).reshape(batch_mu, per_door, 10)
+            to_features(points, taus, rows, scales).reshape(
+                batch_mu, per_door, FEATURE_DIM
+            )
         )
 
     # The slabs are built the way the window columns are: one mu-major block per parameter vector, and
@@ -3865,10 +3916,12 @@ def make_batch(
         )
         slab_columns = []
         for points in plane_points:
-            rows = np.repeat(mu, per_slab, axis=0)
+            rows = np.repeat(params, per_slab, axis=0)
             taus = np.repeat(tau_window, per_slab, axis=0)
             slab_columns.append(
-                to_features(points, taus, rows, scales).reshape(batch_mu, per_slab, 10)
+                to_features(points, taus, rows, scales).reshape(
+                    batch_mu, per_slab, FEATURE_DIM
+                )
             )
         slabs = torch.stack(slab_columns, dim=0).to(device=device, dtype=dtype)
         slab_areas = torch.as_tensor(
@@ -3888,37 +3941,63 @@ def make_batch(
         if stage.transient
         else np.ones((len(closed_points), 1))
     )
-    closed_mu = (
-        _tile_mu(mu, len(closed_points))
+    closed_params = (
+        _tile_rows(params, len(closed_points))
         if stage.parameterised
-        else np.full((len(closed_points), 6), 0.5)
+        else np.full((len(closed_points), PARAM_DIM), 0.5)
     )
-    closed = to_features(closed_points, closed_tau, closed_mu, scales).to(
+    closed = to_features(closed_points, closed_tau, closed_params, scales).to(
         device=device, dtype=dtype
     )
 
+    walls = None
+    if config.n_walls > 0:
+        if wall_pool is None or len(wall_pool) == 0:
+            raise ValueError("stage requests wall points but wall_pool is empty/missing")
+        wall_points = wall_pool[
+            rng.integers(0, len(wall_pool), size=int(config.n_walls))
+        ]
+        wall_tau = (
+            warped_tau(rng, len(wall_points), tau_power(stage.window))
+            if stage.transient
+            else np.ones((len(wall_points), 1))
+        )
+        wall_params = (
+            _tile_rows(params, len(wall_points))
+            if stage.parameterised
+            else np.full((len(wall_points), PARAM_DIM), 0.5)
+        )
+        wall_features = to_features(
+            wall_points, wall_tau, wall_params, scales
+        ).to(device=device, dtype=dtype)
+        walls = torch.cat([closed, wall_features], dim=0)
+    elif len(closed) > 0:
+        walls = closed
+
     initial = None
     previous = None
+    previous_theta = None
     if stage.transient and config.n_ic > 0:
         ic_points = sample_interior(
             config.n_ic, grids.mask, fluid, geometry, rng
         ).points
-        ic_mu = (
-            _tile_mu(mu, len(ic_points))
+        ic_params = (
+            _tile_rows(params, len(ic_points))
             if stage.parameterised
-            else np.full((len(ic_points), 6), 0.5)
+            else np.full((len(ic_points), PARAM_DIM), 0.5)
         )
         initial = to_features(
-            ic_points, np.zeros((len(ic_points), 1)), ic_mu, scales
+            ic_points, np.zeros((len(ic_points), 1)), ic_params, scales
         ).to(device=device, dtype=dtype)
         if previous_model is None:
             previous = torch.zeros(len(ic_points), 3, device=device, dtype=dtype)
+            previous_theta = initial[:, 11:12].detach()
         else:
             with torch.no_grad():
                 at_end = to_features(
-                    ic_points, np.ones((len(ic_points), 1)), ic_mu, scales
+                    ic_points, np.ones((len(ic_points), 1)), ic_params, scales
                 )
-                previous = evaluate(
+                end_field = evaluate(
                     previous_model,
                     mask_module,
                     at_end.to(device=device, dtype=dtype),
@@ -3926,7 +4005,9 @@ def make_batch(
                     transient=False,
                     need_jacobian=False,
                     need_laplacian=False,
-                ).uvw.detach()
+                )
+                previous = end_field.uvw.detach()
+                previous_theta = end_field.theta.detach()
 
     # dtype as well as device: on mps/cuda the batch is float32, and a float64 geometry array here
     # fails in frame_weight_rows with "expected Double but got Float" -- the mixed-precision trap that
@@ -3955,6 +4036,8 @@ def make_batch(
         aperture_low=moved(geometry_arrays["aperture_low"]),
         aperture_high=moved(geometry_arrays["aperture_high"]),
         in_plane=in_plane,
+        walls=walls,
+        previous_theta=previous_theta,
     )
 
 

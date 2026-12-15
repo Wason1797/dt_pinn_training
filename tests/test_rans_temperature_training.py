@@ -100,3 +100,78 @@ def test_wall_surface_pool_is_non_empty_inside_the_room_and_away_from_openings()
     assert pool[:, 0].min() >= bounds[0] - 1e-9 and pool[:, 0].max() <= bounds[1] + 1e-9
     assert pool[:, 1].min() >= bounds[2] - 1e-9 and pool[:, 1].max() <= bounds[3] + 1e-9
     assert pool[:, 2].min() >= bounds[4] - 1e-9 and pool[:, 2].max() <= bounds[5] + 1e-9
+
+
+def test_make_batch_carries_twelve_column_features_thermal_walls_and_ic_theta():
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    pool = wall_surface_pool(grids.mask, fluid, geometry, band=0.04)
+    stage = Stage(
+        label="window 1",
+        window=1,
+        iterations=1,
+        lr=5e-4,
+        transient=True,
+        parameterised=True,
+        points=SampleConfig(40, 24, 18, 20, n_per_slab=8, n_walls=12),
+    )
+    batch = make_batch(
+        model,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(0),
+        None,
+        batch_mu=2,
+        anchors=None,
+        wall_pool=pool,
+    )
+    assert batch.interior.shape[1] == 12
+    assert batch.windows.shape[-1] == 12
+    assert batch.doors.shape[-1] == 12
+    assert batch.initial is not None and batch.initial.shape[1] == 12
+    assert batch.previous_theta is not None
+    assert torch.allclose(batch.previous_theta, batch.initial[:, 11:12], atol=1e-6)
+    assert batch.walls is not None and batch.walls.shape[1] == 12
+    assert batch.mu.shape == (2, 6)
+
+
+def test_make_batch_reads_previous_theta_from_the_frozen_model():
+    import copy
+
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    frozen = copy.deepcopy(model).eval().requires_grad_(False)
+    stage = Stage(
+        label="window 2",
+        window=2,
+        iterations=1,
+        lr=5e-4,
+        transient=True,
+        parameterised=True,
+        points=SampleConfig(40, 24, 18, 20, n_per_slab=8, n_walls=12),
+    )
+    batch = make_batch(
+        model,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(1),
+        frozen,
+        batch_mu=2,
+        anchors=None,
+        wall_pool=wall_surface_pool(grids.mask, fluid, geometry, band=0.04),
+    )
+    assert batch.previous_theta is not None
+    assert batch.previous_theta.shape == (len(batch.initial), 1)
+    assert batch.previous_theta.std().item() > 0.0
