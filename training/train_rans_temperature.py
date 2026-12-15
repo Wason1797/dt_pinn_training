@@ -91,7 +91,11 @@ class RunConfig:
     # (recommended max 26.8 GB), so +2.5 % for the 250 extra bulk points is ~20.4 GB; 12 800 in one
     # graph peaks at 25 GB and thrashes to 9.7 s. The old 6 400 in 4 chunks of 1 600 was 3.2 GB and
     # 3.6 s/step at half the points.
-    points_interior: int = 10_250
+    # 8,800 interior points (coarse 5,280): measured on the 32 GB M1 Pro (MPS) production grid with
+    # interior_chunks=1, 10,250 points peaked at 27.7 GB process footprint and 9,000 points still
+    # peaked at 27.7 GB, above the 26.8 GB recommended MPS limit; 8,800 peaks at 25.4 GB (a clean
+    # allocator step below the limit) without chunking.
+    points_interior: int = 8_800
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
     points_ic: int = 3200
@@ -99,12 +103,10 @@ class RunConfig:
     # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
     # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
-    # one graph per step, not four: the chunking splits the graph, not the loss, so chunks = 1 costs
-    # no numerics and was 1.4x faster than 4 chunks of the same size (3.63 -> 2.57 s at 6 400)
-    # Split the interior graph into chunks. Measured on the 32 GB M1 Pro (MPS) production grid:
-    # chunks=1 peaked at 27.7 GB process footprint and 7.5 s/step in Stage 3; chunks=2 peaked at
-    # 15.1 GB and 4.75 s/step with identical audit numbers and an exact accumulated gradient.
-    interior_chunks: int = 2
+    # one graph per step: measured on the 32 GB M1 Pro (MPS) production grid, reducing the interior
+    # budget to 8,800 points keeps the single-graph Stage 3 step under the 26.8 GB recommended limit
+    # and is faster than splitting into two chunks.
+    interior_chunks: int = 1
     # optimisation
     lr: float = 3e-4  # stages 2-4
     lr_window1: float = 5e-4  # stage 1
@@ -224,8 +226,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument(
         "--interior-chunks",
         type=int,
-        default=2,
-        help="split interior autograd graph into N chunks (2 halves peak RAM with identical gradients)",
+        default=1,
+        help="split interior autograd graph into N chunks (default 1; use 2 only if memory is tight)",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(

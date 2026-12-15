@@ -293,7 +293,9 @@ def test_audit_reports_the_thermal_numbers():
 def test_thermal_run_config_defaults_and_cli_overrides():
     cfg = parse_args([])
     assert cfg.tag == "rans_temperature"
-    assert cfg.interior_chunks == 2
+    assert cfg.interior_chunks == 1
+    assert cfg.points_interior == 8_800
+    assert round(cfg.points_interior * cfg.coarse_factor) == 5_280
     assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
     assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (2.0, 4.0, 1.0)
