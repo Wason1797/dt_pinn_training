@@ -217,7 +217,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         default="",
         help="outputs/<run-date>/<tag>; a resume inherits the checkpoint's date unless given",
     )
-    parser.add_argument("--lr", type=float, default=None)
+    parser.add_argument("--lr", type=float, default=None, help="uniform learning rate for all stages")
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
         "--static-weights", action="store_true", help="disable loss balancing"
@@ -270,7 +270,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         terminal_protocol=str(args.image_protocol),
     )
     if args.lr is not None:
-        cfg = replace(cfg, lr=args.lr)
+        cfg = replace(cfg, lr=args.lr, lr_window1=args.lr)
     if args.smoke:
         cfg = replace(
             # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
@@ -285,6 +285,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             points_per_door=60,
             points_ic=60,
             points_per_slab=64,
+            points_walls=64,
             batch_mu=2,
             inference_every=20,
             progress_every=20,
@@ -294,10 +295,10 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
             rar_every=10,
             audit_every=40,
             rar_pool=400,
-            stage1_w1=20,
-            stage1_w2=20,
-            stage2_w3=20,
-            stage3=20,
+            stage1_w1=10,
+            stage1_w2=10,
+            stage2_w3=10,
+            stage3=10,
         )
     return cfg
 
@@ -2905,28 +2906,36 @@ LossKey = Literal[
     "momentum_y",
     "momentum_z",
     "continuity",
+    "energy",
     "windows",
+    "windows_t",
     "doors",
+    "walls_t",
     "flux",
     "slab_flux",
     "door_flux",
     "sealed",
     "ic",
+    "ic_t",
 ]
-"""The ten term names, as a type: a bare ``str`` key is how a typo becomes a silent 0.0 weight."""
+"""The fifteen term names, as a type: a bare ``str`` key is how a typo becomes a silent weight."""
 
 LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_x",
     "momentum_y",
     "momentum_z",
     "continuity",
+    "energy",
     "windows",
+    "windows_t",
     "doors",
+    "walls_t",
     "flux",
     "slab_flux",
     "door_flux",
     "sealed",
     "ic",
+    "ic_t",
 )
 
 Weights = Mapping[LossKey, float]
@@ -2944,29 +2953,37 @@ class Residuals(TypedDict, total=False):
 
     momentum: "torch.Tensor"  # (N, 3) dimensionless momentum residual
     continuity: "torch.Tensor"  # (N,)
+    energy: "torch.Tensor"  # (N, 1) thermal transport residual
     windows: "torch.Tensor"  # (N, 3)
-    doors: "torch.Tensor"  # (N, 4): the gauge then the three normal-gradient rows
+    windows_t: "torch.Tensor"  # (N, 1) window temperature target residual
+    doors: "torch.Tensor"  # (N, 5): gauge, 3 velocity gradients, thermal gradient
+    walls_t: "torch.Tensor"  # (Nw, 1) wall thermal condition residual
     flux: "torch.Tensor"  # (B,)
     slab_flux: "torch.Tensor"  # (S, B)
     door_flux: "torch.Tensor"  # (B, 1)
     sealed: "torch.Tensor"  # (Nc, 3)
     ic: "torch.Tensor"  # (Nic, 3)
+    ic_t: "torch.Tensor"  # (Nic, 1)
 
 
 class ScalarLosses(TypedDict, total=False):
-    """The nine scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
+    """The fifteen scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
 
     momentum_x: "torch.Tensor"
     momentum_y: "torch.Tensor"
     momentum_z: "torch.Tensor"
     continuity: "torch.Tensor"
+    energy: "torch.Tensor"
     windows: "torch.Tensor"
+    windows_t: "torch.Tensor"
     doors: "torch.Tensor"
+    walls_t: "torch.Tensor"
     flux: "torch.Tensor"
     slab_flux: "torch.Tensor"
     door_flux: "torch.Tensor"
     sealed: "torch.Tensor"
     ic: "torch.Tensor"
+    ic_t: "torch.Tensor"
 
 
 class GeometryArrays(TypedDict):
@@ -3041,13 +3058,17 @@ class StepRow(TypedDict, total=False):
     momentum_y: float
     momentum_z: float
     continuity: float
+    energy: float
     windows: float
+    windows_t: float
     doors: float
+    walls_t: float
     flux: float
     slab_flux: float
     door_flux: float
     sealed: float
     ic: float
+    ic_t: float
 
 
 def _step_row(
@@ -3088,6 +3109,8 @@ def scalar_losses(
     # accumulate_step keeps the memory of one chunk while summing to the full-batch gradient
     if "continuity" in residuals:
         losses["continuity"] = residuals["continuity"].pow(2).mean()
+    if "energy" in residuals:
+        losses["energy"] = residuals["energy"].pow(2).mean()
     if "windows" in residuals:
         # Squared, not L1. Measured in stage 4: `windows` fell 1.3x in 2 000 steps while the squared
         # terms fell 14-21x, because an L1 gradient has magnitude 1 whether an inlet is 0.05 or
@@ -3096,10 +3119,14 @@ def scalar_losses(
         losses["windows"] = residuals["windows"].pow(2).sum(dim=1).mean() * float(
             window_scale
         )
+    if "windows_t" in residuals:
+        losses["windows_t"] = residuals["windows_t"].pow(2).mean()
     if "doors" in residuals:
         # Squared, because the residual is now a gauge (p~) beside a gradient: an L1 norm over a
         # vector whose columns carry different units is not a norm of anything.
         losses["doors"] = residuals["doors"].pow(2).sum(dim=1).mean()
+    if "walls_t" in residuals:
+        losses["walls_t"] = residuals["walls_t"].pow(2).mean()
     if "door_flux" in residuals:
         losses["door_flux"] = residuals["door_flux"].pow(2).mean()
     if "flux" in residuals:
@@ -3110,6 +3137,8 @@ def scalar_losses(
         losses["sealed"] = residuals["sealed"].abs().sum(dim=1).mean()
     if stage.transient and "ic" in residuals:
         losses["ic"] = residuals["ic"].abs().sum(dim=1).mean()
+    if stage.transient and "ic_t" in residuals:
+        losses["ic_t"] = residuals["ic_t"].abs().mean()
     return losses
 
 
@@ -3730,7 +3759,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
         lengths = [cfg.max_iters] * 4
     # window 1 starts at twice the base rate; the rest run at it. Deriving the list from cfg.lr is
     # what makes --lr do anything -- it used to be parsed and then ignored here.
-    lrs = [2.0 * cfg.lr, cfg.lr, cfg.lr, cfg.lr]
+    lrs = [cfg.lr_window1, cfg.lr, cfg.lr, cfg.lr]
     points = [coarse, coarse, fine, steady]
     labels = [
         "window 1 [0, 15] s",
@@ -3761,8 +3790,10 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
 
 
 def stage_keys(stage: Stage) -> List[LossKey]:
-    """The loss terms this stage weights. Steady drops ``ic``, so K falls from 9 to 8."""
-    return [key for key in LOSS_KEYS if key != "ic" or stage.transient]
+    """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 15 -> 13."""
+    return [
+        key for key in LOSS_KEYS if key not in ("ic", "ic_t") or stage.transient
+    ]
 
 
 def resolve_device(requested: str) -> str:
@@ -5455,10 +5486,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         # BalancerKey to str and degrades the balancer to LossBalancer[str] for every caller below it.
         floors: Dict[LossKey, float] = {
             "windows": cfg.floor_windows,
+            "windows_t": cfg.floor_windows_t,
             "continuity": cfg.floor_continuity,
             "momentum_x": cfg.floor_momentum,
             "momentum_y": cfg.floor_momentum,
             "momentum_z": cfg.floor_momentum,
+            "energy": cfg.floor_energy,
+            "walls_t": cfg.floor_walls_t,
             "flux": cfg.floor_flux,
             "slab_flux": cfg.floor_slab_flux,
             "door_flux": cfg.floor_door_flux,

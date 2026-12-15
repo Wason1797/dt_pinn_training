@@ -175,3 +175,65 @@ def test_make_batch_reads_previous_theta_from_the_frozen_model():
     assert batch.previous_theta is not None
     assert batch.previous_theta.shape == (len(batch.initial), 1)
     assert batch.previous_theta.std().item() > 0.0
+
+
+def test_loss_keys_and_steady_stage_drop_both_ic_terms():
+    assert LOSS_KEYS == (
+        "momentum_x",
+        "momentum_y",
+        "momentum_z",
+        "continuity",
+        "energy",
+        "windows",
+        "windows_t",
+        "doors",
+        "walls_t",
+        "flux",
+        "slab_flux",
+        "door_flux",
+        "sealed",
+        "ic",
+        "ic_t",
+    )
+    transient = Stage("w1", 1, 1, 5e-4, True, True, SampleConfig(1, 1, 1, 1))
+    steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
+    assert "ic" in stage_keys(transient) and "ic_t" in stage_keys(transient)
+    assert "ic" not in stage_keys(steady) and "ic_t" not in stage_keys(steady)
+    assert len(stage_keys(steady)) == 13
+
+
+def test_scalar_losses_include_thermal_terms_with_declared_norms():
+    stage = Stage("w1", 1, 1, 5e-4, True, True, SampleConfig(1, 1, 1, 1))
+    energy = torch.tensor([[2.0], [-2.0]], dtype=torch.float64)
+    windows_t = torch.tensor([[3.0], [1.0]], dtype=torch.float64)
+    walls_t = torch.tensor([[1.0], [0.5]], dtype=torch.float64)
+    ic_t = torch.tensor([[0.4], [-0.2]], dtype=torch.float64)
+    losses = scalar_losses(
+        {"energy": energy, "windows_t": windows_t, "walls_t": walls_t, "ic_t": ic_t},
+        stage,
+    )
+    assert abs(float(losses["energy"]) - 4.0) < 1e-12
+    assert abs(float(losses["windows_t"]) - 5.0) < 1e-12
+    assert abs(float(losses["walls_t"]) - 0.625) < 1e-12
+    assert abs(float(losses["ic_t"]) - 0.30000000000000004) < 1e-12
+
+
+def test_stage_plan_is_twenty_thousand_steps_with_five_e_minus_four_then_three():
+    stages = plan_stages(RunConfig())
+    assert [stage.iterations for stage in stages] == [6_000, 4_000, 4_000, 6_000]
+    assert sum(stage.iterations for stage in stages) == 20_000
+    assert [stage.lr for stage in stages] == [5e-4, 3e-4, 3e-4, 3e-4]
+    assert [stage.window for stage in stages] == [1, 2, 3, 0]
+    assert [stage.transient for stage in stages] == [True, True, True, False]
+
+
+def test_balancer_floors_include_thermal_terms_from_the_first_step():
+    cfg = RunConfig()
+    floors = {
+        "energy": cfg.floor_energy,
+        "windows_t": cfg.floor_windows_t,
+        "walls_t": cfg.floor_walls_t,
+    }
+    balancer = LossBalancer(["energy", "windows_t", "walls_t"], floors=floors)
+    weights = balancer.initial_weights()
+    assert weights == {"energy": 2.0, "windows_t": 4.0, "walls_t": 1.0}
