@@ -2105,7 +2105,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_mlp_v3"
+MODEL_ARCH = "fourier_mlp_v4_thermal"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2113,27 +2113,19 @@ loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``R
 a size mismatch three frames inside torch, and the operator's next move is to guess.
 ``load_checkpoint`` compares this string first and names both architectures.
 
-v3: the dual-stream gated net was deleted and the plain lifted MLP replaces it, so every
-``split_fourier_v2`` / ``fourier_all_v1`` checkpoint is refused -- deliberately; none of them is
-served.
+v4_thermal: (N, 12) -> (N, 5), adding theta_in/theta_room inputs and a bounded temperature head.
+Old ``fourier_mlp_v3`` checkpoints are accepted by ``warm_start_from`` through the v3 adapter, but
+are refused by ``load_checkpoint`` / ``--resume``.
 """
 
 
 class FourierMLP(nn.Module):
-    """Spatial-only Fourier lift + one plain dense stack: one matmul per layer, not four.
-
-    Same input contract the deleted gated net had -- (N, 10) -> (N, 4), [u~, v~, w~, p~] -- and the same
-    split velocity/pressure heads, but no dual streams and no per-layer gate. That is the whole
-    difference in cost: measured 2026-12-14 at 6 400 points and twelve derivative passes on MPS,
-    1.032 s for the gated net against 0.206 s for a plain 6x256 MLP. The spatial lift stays
-    because it is what resolves jets, walls and columns; tau and mu stay linear because a trainable
-    frequency above 0.25 inverts the inlet response.
-    """
+    """(N, 12) -> (N, 5): [u~, v~, w~, p~, theta]. Spatial Fourier lift only."""
 
     def __init__(
         self,
-        in_features: int = 10,
-        out_features: int = 4,
+        in_features: int = 12,
+        out_features: int = 5,
         n_f: int = 64,
         width: int = 256,
         layers: int = 6,
@@ -2143,18 +2135,19 @@ class FourierMLP(nn.Module):
         super().__init__()
         generator = torch.Generator().manual_seed(int(seed))
         self.spatial_dims = 3
-        self.param_dims = int(in_features) - self.spatial_dims
+        self.param_dims = int(in_features) - self.spatial_dims  # 9 = tau + 6 mu + 2 theta
         frequencies = (
             torch.rand(self.spatial_dims, n_f, generator=generator) * 2.0 - 1.0
         ) * fourier_spatial
         self.frequencies = nn.Parameter(frequencies)
 
-        self.encoded_width = 2 * int(n_f) + self.param_dims
+        self.encoded_width = 2 * int(n_f) + self.param_dims  # 128 + 9 = 137
         self.first = nn.Linear(self.encoded_width, width)
         self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
         self.activations = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
+        self.temperature = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
@@ -2163,7 +2156,7 @@ class FourierMLP(nn.Module):
         self.layers = int(layers)
 
     def encode(self, features: torch.Tensor) -> torch.Tensor:
-        """(N, 10) -> (N, 2*n_f + 7): the periodic lift on space, the parameters verbatim."""
+        """(N, 12) -> (N, 2*n_f + 9): the periodic lift on space, the parameters verbatim."""
         angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
         return torch.cat(
             [torch.sin(angle), torch.cos(angle), features[:, self.spatial_dims :]],
@@ -2174,7 +2167,15 @@ class FourierMLP(nn.Module):
         hidden = self.activations[0](self.first(self.encode(features)))
         for index, linear in enumerate(self.hidden):
             hidden = self.activations[index + 1](linear(hidden))
-        return torch.cat([self.velocity(hidden), self.pressure(hidden)], dim=-1)
+        # Structural bound [-0.05, 1.05]: prevents runaway buoyancy spikes early in training
+        # while keeping gradients non-zero at 0.0 (10 C) and 1.0 (40 C).
+        theta = 1.10 * torch.sigmoid(self.temperature(hidden)) - 0.05
+        return torch.cat([self.velocity(hidden), self.pressure(hidden), theta], dim=-1)
+
+
+def physical_temperature(theta: torch.Tensor, scales: Scales) -> torch.Tensor:
+    """Dimensionless theta -> Celsius: T = t_min + t_span * theta."""
+    return float(scales.t_min) + float(scales.t_span) * theta
 
 
 def rans_parameter_count(model: nn.Module) -> int:
@@ -3944,7 +3945,8 @@ def save_checkpoint(
                 "n_f": getattr(model, "n_f", cfg.n_f),
                 "width": getattr(model, "width", cfg.width),
                 "layers": getattr(model, "layers", cfg.layers),
-                "in_features": getattr(model, "in_features", 10),
+                "in_features": getattr(model, "in_features", 12),
+                "out_features": getattr(model, "out_features", 5),
             },
             "mask": {
                 "values": volume.detach().cpu()[0, 0].permute(2, 1, 0),
@@ -3972,6 +3974,11 @@ def save_checkpoint(
                 "h_room": scales.h_room,
                 "delta_wall": scales.delta_wall,
                 "delta_frame": scales.delta_frame,
+                "t_min": scales.t_min,
+                "t_span": scales.t_span,
+                "ri_0": scales.ri_0,
+                "pr_laminar": scales.pr_laminar,
+                "pr_turbulent": scales.pr_turbulent,
             },
             "stage_index": int(stage_index),
             "stage_step": int(stage_step),
@@ -4021,6 +4028,7 @@ def load_checkpoint(
         width=shape["width"],
         layers=shape["layers"],
         in_features=shape["in_features"],
+        out_features=shape.get("out_features", 5),
     ).to(device=device, dtype=run_dtype)
     model.load_state_dict(payload["model"])
     mask_data = payload["mask"]
@@ -4050,6 +4058,34 @@ def load_checkpoint(
     return model, mask_module, config, payload
 
 
+def load_v3_into_v4_thermal(
+    model: FourierMLP, v3_state: Mapping[str, torch.Tensor]
+) -> None:
+    """Copy trained 10-input airflow weights into the 12-input thermal network."""
+    own = model.state_dict()
+    old_first = v3_state["first.weight"]
+    old_width = 2 * int(model.n_f) + 7
+    expected = (own["first.weight"].shape[0], old_width)
+    if tuple(old_first.shape) != expected:
+        raise ValueError(
+            f"v3 first.weight has shape {tuple(old_first.shape)}, expected {expected}"
+        )
+    own["first.weight"][:, :old_width].copy_(
+        old_first.to(dtype=own["first.weight"].dtype)
+    )
+    own["first.weight"][:, old_width:].zero_()
+    copied = 0
+    for key, tensor in v3_state.items():
+        if key == "first.weight":
+            continue
+        if key in own and tuple(own[key].shape) == tuple(tensor.shape):
+            own[key].copy_(tensor.to(dtype=own[key].dtype))
+            copied += 1
+    if copied == 0:
+        raise ValueError("v3 checkpoint has no shared weight tensors to copy")
+    model.load_state_dict(own)
+
+
 def warm_start_from(
     path: Path,
     model: FourierMLP,
@@ -4070,13 +4106,18 @@ def warm_start_from(
     rebuilds them from its own cached grid, and they must agree.
     """
     path = Path(path)
-    _loaded_model, loaded_mask, _, payload = load_checkpoint(path)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
+    if saved_arch not in (MODEL_ARCH, "fourier_mlp_v3"):
+        raise ValueError(
+            f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
+            f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r} or 'fourier_mlp_v3'."
+        )
     shape = payload["model_shape"]
     for name, loaded, wanted in (
         ("n_f", shape["n_f"], model.n_f),
         ("width", shape["width"], model.width),
         ("layers", shape["layers"], model.layers),
-        ("in_features", shape["in_features"], model.in_features),
     ):
         if int(loaded) != int(wanted):
             raise ValueError(
@@ -4084,6 +4125,17 @@ def warm_start_from(
                 "needs the same network shape (change the flag or start this run without "
                 "--warm-start)."
             )
+    if saved_arch == "fourier_mlp_v3":
+        wanted_in, wanted_out = 10, 4
+    else:
+        wanted_in, wanted_out = int(model.in_features), int(model.out_features)
+    loaded_in = int(shape["in_features"])
+    loaded_out = int(shape.get("out_features", 4 if saved_arch == "fourier_mlp_v3" else 5))
+    if (loaded_in, loaded_out) != (wanted_in, wanted_out):
+        raise ValueError(
+            f"{path} has in_features={loaded_in}, out_features={loaded_out}, this warm-start "
+            f"branch needs ({wanted_in}, {wanted_out})."
+        )
     saved = payload["scales"]
     for name in ("l_ref", "u_ref", "re_0", "u_max", "delta_wall", "delta_frame"):
         before, now = float(saved[name]), float(getattr(scales, name))
@@ -4091,6 +4143,15 @@ def warm_start_from(
             raise ValueError(
                 f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
                 "a warm start must use the same room and scales."
+            )
+    for name in ("t_min", "t_span", "ri_0", "pr_laminar", "pr_turbulent"):
+        if name not in saved:
+            continue
+        before, now = float(saved[name]), float(getattr(scales, name))
+        if not math.isclose(before, now, rel_tol=1e-4, abs_tol=1e-6):
+            raise ValueError(
+                f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
+                "a warm start must use the same thermal scales."
             )
     if not np.allclose(
         np.asarray(saved["centre"], dtype=float),
@@ -4116,6 +4177,15 @@ def warm_start_from(
             f"{path} was written for d_tau {list(saved['d_tau'])}, this run has "
             f"{list(scales.d_tau)}."
         )
+    mask_data = payload["mask"]
+    loaded_grid = DistanceGrid(
+        values=mask_data["values"].numpy(),
+        origin=_triple(mask_data["origin"]),
+        spacing=_triple(mask_data["spacing"]),
+    )
+    loaded_mask = FluidMask(
+        loaded_grid, delta_wall=float(mask_data["delta_wall"])
+    )
     local_volume = _buffer(mask_module, "values")
     loaded_volume = _buffer(loaded_mask, "values").to(device=local_volume.device)
     if tuple(local_volume.shape) != tuple(loaded_volume.shape) or not torch.allclose(
@@ -4125,7 +4195,10 @@ def warm_start_from(
             f"{path} carries a wall-distance mask that differs from this run's grid; a warm "
             "start must use the same grid_dims, grid_pad and grid_smooth_voxels."
         )
-    model.load_state_dict(payload["model"])
+    if saved_arch == "fourier_mlp_v3":
+        load_v3_into_v4_thermal(model, payload["model"])
+    else:
+        model.load_state_dict(payload["model"])
     return model, mask_module
 
 
