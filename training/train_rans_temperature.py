@@ -1900,6 +1900,9 @@ def plot_training_setup(
     *,
     coords: np.ndarray | None = None,
     uvw: np.ndarray | None = None,
+    temperature_c: np.ndarray | None = None,
+    theta_room_c: float | None = None,
+    theta_in_c: float | None = None,
     step: int | None = None,
     note: str = "",
 ) -> None:
@@ -1917,6 +1920,11 @@ def plot_training_setup(
     against ``y`` (how much flow reaches the doors), and the cloud coloured by speed. One colour
     scale for all three panels and every iteration -- ``0 .. 1.2 * u_max`` -- so two plots from two
     iterations can be put side by side.
+
+    With ``temperature_c`` as well, a second row is added with the temperature field on the same
+    plan view, mean temperature against ``y``, and a text evaluation of the temperature change:
+    range, mean, maximum deviation from the room value, expected-bound violation, warm-air fraction,
+    and the warm-minus-cool mean vertical velocity (a direct buoyancy-response metric).
     """
     import matplotlib
 
@@ -1929,10 +1937,22 @@ def plot_training_setup(
     flow = -1.0 if y_door < y_window else 1.0  # the room's flow runs windows -> doors
     window_colour, door_colour = "tab:green", "tab:blue"
 
-    fig = plt.figure(figsize=(18, 6), dpi=110)
-    plan = fig.add_subplot(1, 3, 1)
-    elevation = fig.add_subplot(1, 3, 2)
-    cloud = fig.add_subplot(1, 3, 3, projection="3d")
+    predicted = coords is not None and uvw is not None
+    has_thermal = predicted and temperature_c is not None
+    if has_thermal:
+        fig = plt.figure(figsize=(18, 10), dpi=110)
+        plan = fig.add_subplot(2, 3, 1)
+        elevation = fig.add_subplot(2, 3, 2)
+        cloud = fig.add_subplot(2, 3, 3, projection="3d")
+        thermal_plan = fig.add_subplot(2, 3, 4)
+        thermal_elevation = fig.add_subplot(2, 3, 5)
+        thermal_eval = fig.add_subplot(2, 3, 6)
+    else:
+        fig = plt.figure(figsize=(18, 6), dpi=110)
+        plan = fig.add_subplot(1, 3, 1)
+        elevation = fig.add_subplot(1, 3, 2)
+        cloud = fig.add_subplot(1, 3, 3, projection="3d")
+        thermal_plan = thermal_elevation = thermal_eval = None
 
     z_mid = 0.5 * (b[4] + b[5])
     xs = grid.origin[0] + np.arange(grid.dims[0]) * grid.spacing[0]
@@ -1940,7 +1960,6 @@ def plot_training_setup(
     zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
     k = int(np.argmin(np.abs(zs - z_mid)))
 
-    predicted = coords is not None and uvw is not None
     speed_max = 1.2 * float(scales.u_max)
     if predicted:
         speed = np.linalg.norm(uvw, axis=1)
@@ -2069,6 +2088,93 @@ def plot_training_setup(
     cloud.set_ylabel("y [m]")
     cloud.set_zlabel("z [m]")
 
+    if has_thermal and thermal_plan is not None and thermal_elevation is not None and thermal_eval is not None:
+        assert coords is not None and uvw is not None and temperature_c is not None
+        temps = np.asarray(temperature_c, dtype=float).reshape(-1)
+        if temps.shape[0] != len(coords):
+            raise ValueError("temperature_c must have one value per coords row")
+        t_room = float(theta_room_c) if theta_room_c is not None else float(np.median(temps))
+        t_in = float(theta_in_c) if theta_in_c is not None else float(np.percentile(temps, 5))
+        t_lo = min(float(temps.min()), t_room, t_in) - 0.2
+        t_hi = max(float(temps.max()), t_room, t_in) + 0.2
+
+        colour_map = thermal_plan.scatter(
+            coords[:, 0],
+            coords[:, 1],
+            c=temps,
+            cmap="coolwarm",
+            s=9,
+            vmin=t_lo,
+            vmax=t_hi,
+        )
+        thermal_plan.contour(
+            xs, ys, grid.values[:, :, k].T, levels=[0.05], colors="black", linewidths=0.8
+        )
+        fig.colorbar(colour_map, ax=thermal_plan, shrink=0.85, label="temperature [C]")
+        thermal_plan.set_title("temperature plan view z = %.2f m [C]" % z_mid)
+        thermal_plan.set_xlabel("x [m]")
+        thermal_plan.set_ylabel("y [m]")
+        thermal_plan.set_ylim(b[2] - 2.0, b[3] + 0.9)
+
+        bins = np.linspace(b[2], b[3], 48)
+        centre = 0.5 * (bins[1:] + bins[:-1])
+        which = np.clip(np.digitize(coords[:, 1], bins) - 1, 0, len(centre) - 1)
+        mean_t = np.full(len(centre), np.nan)
+        for index in range(len(centre)):
+            picked = which == index
+            if picked.any():
+                mean_t[index] = float(temps[picked].mean())
+        thermal_elevation.plot(
+            centre, mean_t, color="tab:red", lw=1.4, label="mean T across y"
+        )
+        thermal_elevation.fill_between(
+            centre, t_lo, mean_t, color="tab:red", alpha=0.15
+        )
+        thermal_elevation.axhline(t_room, color="0.35", ls="--", lw=1.0, label="room T")
+        thermal_elevation.axhline(t_in, color="tab:blue", ls=":", lw=1.0, label="inlet T")
+        thermal_elevation.axvline(y_window, color=window_colour, lw=0.9, ls="--")
+        thermal_elevation.axvline(y_door, color=door_colour, lw=0.9, ls="--")
+        thermal_elevation.set_xlim(b[2] - 2.0, b[3] + 0.9)
+        thermal_elevation.set_ylim(t_lo, t_hi)
+        thermal_elevation.set_title("temperature against y, window wall on the right")
+        thermal_elevation.set_xlabel("y [m]")
+        thermal_elevation.set_ylabel("mean temperature [C]")
+        thermal_elevation.legend(fontsize=7, loc="best")
+
+        w_vertical = np.asarray(uvw, dtype=float)[:, 2]
+        warm = temps > t_room
+        cool = temps < t_room
+        warm_w = float(w_vertical[warm].mean()) if warm.any() else float("nan")
+        cool_w = float(w_vertical[cool].mean()) if cool.any() else float("nan")
+        delta_w = warm_w - cool_w
+        low_bound, high_bound = min(t_in, t_room), max(t_in, t_room)
+        violation = float(
+            np.maximum(0.0, np.maximum(low_bound - temps, temps - high_bound)).max()
+        )
+        lines = [
+            "thermal evaluation",
+            "T range: %6.2f .. %6.2f C" % (float(temps.min()), float(temps.max())),
+            "T mean:  %6.2f C   span %.2f K" % (float(temps.mean()), float(temps.max() - temps.min())),
+            "room T:  %6.1f C   inlet T %6.1f C" % (t_room, t_in),
+            "max |T - T_room|: %.2f K" % float(np.abs(temps - t_room).max()),
+            "expected-bound violation: %.2f C" % violation,
+            "warm fraction: %.1f %%" % (100.0 * float(warm.mean())),
+            "warm - cool mean w: %s" % (
+                "%+.3f m/s" % delta_w if np.isfinite(delta_w) else "n/a"
+            ),
+        ]
+        thermal_eval.text(
+            0.0,
+            0.98,
+            "\n".join(lines),
+            va="top",
+            ha="left",
+            fontsize=10,
+            family="monospace",
+        )
+        thermal_eval.axis("off")
+        thermal_eval.set_title("temperature change evaluation")
+
     for panel, kind in ((plan, "plan"), (elevation, "elevation"), (cloud, "cloud")):
         for index, patch in enumerate(geometry.inlets):
             panel.scatter(
@@ -2130,7 +2236,19 @@ def plot_training_setup(
         head = "step %d -- %s" % (step, head)
     if note:
         flow_line = "%s   |   %s" % (flow_line, note)
-    fig.suptitle(head + "\n" + flow_line, fontsize=11)
+    thermal_line = (
+        "thermal: T %.0f..%.0f C (span %.0f K), Pr_laminar %.2f, Pr_turbulent %.2f, "
+        "Ri_0 %.4f"
+        % (
+            scales.t_min,
+            scales.t_min + scales.t_span,
+            scales.t_span,
+            scales.pr_laminar,
+            scales.pr_turbulent,
+            scales.ri_0,
+        )
+    )
+    fig.suptitle(head + "\n" + flow_line + "\n" + thermal_line, fontsize=11)
     fig.tight_layout()
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -5360,6 +5478,12 @@ def main(argv: Sequence[str] | None = None) -> int:
     print("[3/7] fluid volume ....", end=" ", flush=True)
     fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
     print("%.1f %% of the bbox" % (100.0 * float(fluid.mean())))
+    wall_pool = wall_surface_pool(grids.mask, fluid, geometry, band=cfg.wall_band)
+    log.info(
+        "wall pool: %d lattice nodes within %.3f m of a wall",
+        len(wall_pool),
+        cfg.wall_band,
+    )
 
     for patch in list(geometry.inlets) + list(geometry.doors):
         assert_patch_is_open(
@@ -5414,7 +5538,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     torch.manual_seed(cfg.seed)
     model = FourierMLP(
-        in_features=10,
+        in_features=12,
+        out_features=5,
         n_f=cfg.n_f,
         width=cfg.width,
         layers=cfg.layers,
@@ -5505,6 +5630,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if previous_state is not None:
             previous_model = FourierMLP(
                 in_features=model.in_features,
+                out_features=model.out_features,
                 n_f=model.n_f,
                 width=model.width,
                 layers=model.layers,
@@ -5563,13 +5689,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                 200, min(1_600, stage.points.n_interior // max(1, cfg.interior_chunks))
             )
             scores = np.zeros(len(points), dtype=np.float64)
-            for level in (0.3, 0.9):
+            rar_cases = (
+                # Low speed + cold jet (buoyancy-dominated plume edge)
+                np.array(
+                    [[0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.05, 0.50]],
+                    dtype=np.float64,
+                ),
+                # High speed + warm jet (shear-dominated jet edge)
+                np.array(
+                    [[0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.95, 0.50]],
+                    dtype=np.float64,
+                ),
+            )
+            for params_row in rar_cases:
                 for start in range(0, len(points), chunk):
                     sub = points[start : start + chunk]
                     block = to_features(
                         sub,
                         np.ones((len(sub), 1)),
-                        np.full((len(sub), 6), level),
+                        np.repeat(params_row, len(sub), axis=0),
                         scales,
                     ).to(device=device, dtype=dtype)
                     residuals = interior_residuals(
@@ -5582,6 +5720,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     scores[start : start + len(sub)] += 0.5 * (
                         residuals["continuity"].detach().abs().reshape(-1).cpu().numpy()
                         + residuals["momentum"].detach().abs().sum(dim=1).cpu().numpy()
+                        + residuals["energy"].detach().abs().reshape(-1).cpu().numpy()
                     )
                     # Free this chunk's graph before the next is allocated; on MPS the cache does
                     # not release it on scope exit alone.
@@ -5693,6 +5832,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 previous_model,
                 cfg.batch_mu,
                 rar_anchors,
+                wall_pool=wall_pool,
             )
             optimiser.zero_grad(set_to_none=True)
             if cfg.interior_chunks > 1:
@@ -5742,8 +5882,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 # the total were invisible while it was being read.
                 log.info(
                     "Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
-                    "cont %.1e | win %.1e door %.1e seal %.1e flux %.1e slab %.1e "
-                    "dflux %.1e ic %.1e | "
+                    "cont %.1e en %.1e | win %.1e wint %.1e door %.1e wallt %.1e "
+                    "seal %.1e flux %.1e slab %.1e dflux %.1e ic %.1e ict %.1e | "
                     "lr %.2e | %.2f s/step | ETA %s",
                     index + 1,
                     stage.label,
@@ -5754,13 +5894,17 @@ def main(argv: Sequence[str] | None = None) -> int:
                     row.get("momentum_y", 0.0),
                     row.get("momentum_z", 0.0),
                     row.get("continuity", 0.0),
+                    row.get("energy", 0.0),
                     row.get("windows", 0.0),
+                    row.get("windows_t", 0.0),
                     row.get("doors", 0.0),
+                    row.get("walls_t", 0.0),
                     row.get("sealed", 0.0),
                     row.get("flux", 0.0),
                     row.get("slab_flux", 0.0),
                     row.get("door_flux", 0.0),
                     row.get("ic", 0.0),
+                    row.get("ic_t", 0.0),
                     scheduler.get_last_lr()[0],
                     rate,
                     time.strftime(
@@ -5786,11 +5930,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                 plot_losses(history_path, run_dir / "loss.png")
 
             if iteration % cfg.progress_every == 0:
-                half = np.full((1, 6), 0.5)
                 sliced = to_features(
                     slice_points,
                     np.full((len(slice_points), 1), 1.0),
-                    np.repeat(half, len(slice_points), axis=0),
+                    np.repeat(SNAPSHOT_PARAMS, len(slice_points), axis=0),
                     scales,
                 )
                 model.eval()
@@ -5806,6 +5949,11 @@ def main(argv: Sequence[str] | None = None) -> int:
                     )
                 model.train()
                 predicted = field.uvw.detach().cpu().numpy() * scales.u_ref
+                temperature_c = (
+                    float(scales.t_min)
+                    + float(scales.t_span)
+                    * field.theta.detach().cpu().numpy().ravel()
+                )
                 progress_path = progress / ("iter_%06d.png" % iteration)
                 plot_training_setup(
                     geometry,
@@ -5815,6 +5963,13 @@ def main(argv: Sequence[str] | None = None) -> int:
                     progress_path,
                     coords=slice_points,
                     uvw=predicted,
+                    temperature_c=temperature_c,
+                    theta_room_c=float(
+                        scales.t_min + scales.t_span * SNAPSHOT_PARAMS[0, 7]
+                    ),
+                    theta_in_c=float(
+                        scales.t_min + scales.t_span * SNAPSHOT_PARAMS[0, 6]
+                    ),
                     step=iteration,
                     note="total %.2e" % row["loss"],
                 )
@@ -5839,9 +5994,10 @@ def main(argv: Sequence[str] | None = None) -> int:
                     grids.mask,
                     fluid,
                     cfg.inference_dims,
-                    np.full((1, 6), 0.5),
+                    SNAPSHOT_PARAMS,
                     moment,
-                    inference / ("iter_%06d_t%03.0f_mu0.50.vtu" % (iteration, moment)),
+                    inference
+                    / ("iter_%06d_t%03.0f_mu0.30_Tin16_Tr22.vtu" % (iteration, moment)),
                 )
                 snapshots.append((float(iteration), str(target.relative_to(run_dir))))
                 write_pvd(inference / "flow.pvd", snapshots)

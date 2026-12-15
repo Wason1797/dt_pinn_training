@@ -24,11 +24,14 @@ from training.train_rans_temperature import (
     export_snapshot,
     fluid_seeds,
     fluid_voxels,
+    load_checkpoint,
     load_geometry,
     make_batch,
     parse_args,
     plan_stages,
+    plot_training_setup,
     reference_scales,
+    sample_interior,
     sample_parameters,
     scalar_losses,
     stage_keys,
@@ -283,3 +286,95 @@ def test_audit_reports_the_thermal_numbers():
     ):
         assert key in numbers, key
         assert numbers[key] == numbers[key]
+
+
+def test_thermal_run_config_defaults_and_cli_overrides():
+    cfg = parse_args([])
+    assert cfg.tag == "rans_temperature"
+    assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4
+    assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
+    assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (2.0, 4.0, 1.0)
+    assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
+        6_000,
+        4_000,
+        4_000,
+        6_000,
+    )
+    uniform = parse_args(["--lr", "7e-4"])
+    assert uniform.lr == 7e-4 and uniform.lr_window1 == 7e-4
+    smoke = parse_args(["--smoke"])
+    assert smoke.max_iters == 10
+    assert smoke.points_walls == 64
+    assert smoke.grid_dims == (96, 64, 32)
+    assert [stage.iterations for stage in plan_stages(smoke)] == [10, 10, 10, 10]
+
+
+def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path):
+    from training.rans_train import FluidMask as OldFluidMask
+    from training.rans_train import FourierMLP as OldFourierMLP
+    from training.rans_train import RunConfig as OldRunConfig
+    from training.rans_train import reference_scales as old_reference_scales
+    from training.rans_train import save_checkpoint as old_save_checkpoint
+
+    geometry, _, grids, _ = _scene()
+    old_scales = old_reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    old_model = OldFourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    old_mask = OldFluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows).to(
+        torch.float32
+    )
+    checkpoint = old_save_checkpoint(
+        tmp_path / "v3.pth",
+        old_model,
+        old_mask,
+        OldRunConfig(tag="old"),
+        old_scales,
+        0,
+        0,
+        [],
+    )
+    new_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    old_state = old_model.state_dict()
+    before_temperature = {
+        key: value.clone()
+        for key, value in new_model.state_dict().items()
+        if key.startswith("temperature")
+    }
+    new_model, _ = warm_start_from(checkpoint, new_model, mask, scales)
+    assert new_model.in_features == 12 and new_model.out_features == 5
+    old_width = 2 * 8 + 7
+    assert torch.allclose(new_model.state_dict()["first.weight"][:, :old_width], old_state["first.weight"])
+    assert torch.equal(
+        new_model.state_dict()["first.weight"][:, old_width:],
+        torch.zeros_like(new_model.state_dict()["first.weight"][:, old_width:]),
+    )
+    for key, value in before_temperature.items():
+        assert torch.equal(new_model.state_dict()[key], value)
+    with pytest.raises(ValueError, match="fourier_mlp_v3"):
+        load_checkpoint(checkpoint)
+
+
+def test_progress_figure_adds_temperature_evaluation(tmp_path):
+    geometry, scales, grids, fluid = _scene()
+    coords = sample_interior(
+        300, grids.mask, fluid, geometry, np.random.default_rng(0)
+    ).points
+    temperature_c = np.linspace(16.0, 22.0, len(coords))
+    uvw = np.random.default_rng(1).normal(0.0, 0.2, size=(len(coords), 3))
+    path = tmp_path / "progress_thermal.png"
+    plot_training_setup(
+        geometry,
+        scales,
+        coords,
+        grids.mask,
+        path,
+        coords=coords,
+        uvw=uvw,
+        temperature_c=temperature_c,
+        theta_room_c=22.0,
+        theta_in_c=16.0,
+        step=10,
+        note="thermal evaluation",
+    )
+    assert path.exists() and path.stat().st_size > 60_000
