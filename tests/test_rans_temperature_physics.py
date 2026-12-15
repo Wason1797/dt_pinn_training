@@ -6,18 +6,26 @@ import numpy as np
 import torch
 
 from training.train_rans_temperature import (
+    DOOR_GRAD_SCALE,
     GEOMETRY_DIR,
     Field,
     FourierMLP,
     Scales,
     _effective_diffusivity,
+    door_residual,
     eddy_viscosity,
+    energy_residual,
     evaluate,
+    initial_condition_theta,
+    jacobian,
+    laplacian_from_jacobian,
     load_geometry,
     load_v3_into_v4_thermal,
+    momentum_residual,
     physical_temperature,
     rans_parameter_count,
     reference_scales,
+    window_thermal_residual,
 )
 
 DTYPE = torch.float64
@@ -180,3 +188,251 @@ def test_effective_thermal_diffusivity_reuses_eddy_viscosity_and_floor():
     floored = _effective_diffusivity(field, scales, nu_floor=1e-3)
     expected_floored = 1e-3 / scales.pr_laminar + turbulence / scales.pr_turbulent
     assert torch.allclose(floored, expected_floored, rtol=1e-12, atol=1e-15)
+
+
+def test_buoyancy_only_changes_the_z_momentum_component():
+    points = torch.rand(12, 3, dtype=DTYPE) * 2.0 - 1.0
+    x = points.detach().clone().requires_grad_(True)
+    uvw = torch.stack(
+        [
+            torch.sin(x[:, 1]) * torch.cos(x[:, 2]),
+            torch.zeros(x.shape[0], dtype=DTYPE),
+            torch.zeros(x.shape[0], dtype=DTYPE),
+        ],
+        dim=1,
+    )
+    pressure = 0.5 * x[:, 0:1]
+    nu_eff = 0.3 * torch.ones_like(pressure)
+    jac = jacobian(uvw, x)
+    lap = laplacian_from_jacobian(jac, x)
+    theta = torch.full((12, 1), 0.8, dtype=DTYPE) + 0.0 * x[:, 0:1]
+    theta_room = torch.full((12, 1), 0.3, dtype=DTYPE)
+    base = momentum_residual(uvw, pressure, x, nu_eff, jac=jac, lap=lap)
+    warm = momentum_residual(
+        uvw,
+        pressure,
+        x,
+        nu_eff,
+        jac=jac,
+        lap=lap,
+        theta=theta,
+        theta_room=theta_room,
+        ri_0=0.0488,
+    )
+    assert torch.allclose(warm[:, :2], base[:, :2], atol=1e-13)
+    expected_dz = -0.0488 * (theta - theta_room).reshape(-1)
+    assert torch.allclose(warm[:, 2] - base[:, 2], expected_dz, atol=1e-13)
+    assert float(base.abs().max()) > 1e-3
+
+
+def test_energy_residual_matches_sympy_manufactured_solution():
+    import sympy as sp
+
+    xs, ys, zs, ts = sp.symbols("x y z t", real=True)
+    u = sp.sin(sp.pi * xs) * sp.cos(sp.pi * ys)
+    v = -sp.cos(sp.pi * xs) * sp.sin(sp.pi * ys)
+    w = sp.Rational(1, 5) * sp.sin(sp.pi * zs)
+    theta_s = (
+        sp.Rational(2, 5)
+        + sp.Rational(3, 10)
+        * sp.cos(sp.pi * xs)
+        * sp.sin(sp.pi * ys)
+        * sp.cos(sp.pi * zs)
+        + sp.Rational(1, 10) * ts
+    )
+    alpha_s = sp.Rational(2, 100) + sp.Rational(1, 100) * xs**2
+    theta_room_s = sp.Rational(2, 5)
+    dt_tau = 25.0
+    divergence = sp.diff(u, xs) + sp.diff(v, ys) + sp.diff(w, zs)
+    advection = u * sp.diff(theta_s, xs) + v * sp.diff(theta_s, ys) + w * sp.diff(theta_s, zs)
+    diffusion = sum(sp.diff(alpha_s * sp.diff(theta_s, q), q) for q in (xs, ys, zs))
+    exact = (
+        sp.diff(theta_s, ts) / dt_tau
+        + advection
+        + sp.Rational(1, 2) * (theta_s - theta_room_s) * divergence
+        - diffusion
+    )
+    residual_fn = sp.lambdify((xs, ys, zs, ts), exact, "numpy")
+    pts = np.array(
+        [
+            [-0.31, 0.12, -0.44],
+            [0.05, -0.27, 0.33],
+            [0.44, 0.41, 0.09],
+            [-0.18, -0.49, 0.27],
+            [0.28, 0.33, -0.36],
+            [-0.42, 0.22, 0.41],
+        ],
+        dtype=np.float64,
+    )
+    tau_value = 0.37
+    x = torch.as_tensor(pts, dtype=DTYPE).requires_grad_(True)
+    tau = torch.full((len(pts), 1), tau_value, dtype=DTYPE, requires_grad=True)
+    x0, x1, x2 = x[:, 0:1], x[:, 1:2], x[:, 2:3]
+    uvw = torch.cat(
+        [
+            torch.sin(math.pi * x0) * torch.cos(math.pi * x1),
+            -torch.cos(math.pi * x0) * torch.sin(math.pi * x1),
+            0.2 * torch.sin(math.pi * x2),
+        ],
+        dim=1,
+    )
+    theta = (
+        0.4
+        + 0.3 * torch.cos(math.pi * x0) * torch.sin(math.pi * x1) * torch.cos(math.pi * x2)
+        + 0.1 * tau
+    )
+    alpha = 0.02 + 0.01 * x0**2
+    jac = jacobian(uvw, x)
+    grad_theta = torch.autograd.grad(theta.sum(), x, create_graph=True, retain_graph=True)[0]
+    lap_theta = sum(
+        torch.autograd.grad(
+            grad_theta[:, j].sum(), x, create_graph=True, retain_graph=True
+        )[0][:, j : j + 1]
+        for j in range(3)
+    )
+    dtheta_dtau = torch.autograd.grad(theta.sum(), tau, create_graph=True, retain_graph=True)[0]
+    residual = energy_residual(
+        uvw,
+        theta,
+        torch.full_like(theta, 0.4),
+        x,
+        alpha,
+        dt_tau=dt_tau,
+        dtheta_dtau=dtheta_dtau,
+        jac=jac,
+        grad_theta=grad_theta,
+        lap_theta=lap_theta,
+    )
+    expected = residual_fn(pts[:, 0], pts[:, 1], pts[:, 2], tau_value).reshape(-1, 1)
+    assert np.max(np.abs(expected)) > 1e-3
+    error = float((residual - torch.as_tensor(expected, dtype=DTYPE)).abs().max())
+    assert error < 1e-10, error
+
+
+def test_energy_residual_transient_term_uses_dt_tau_and_validates_pair():
+    n = 5
+    coords = torch.zeros(n, 3, dtype=DTYPE)
+    uvw = torch.zeros(n, 3, dtype=DTYPE)
+    theta = torch.full((n, 1), 0.5, dtype=DTYPE)
+    theta_room = torch.full((n, 1), 0.5, dtype=DTYPE)
+    alpha = torch.zeros(n, 1, dtype=DTYPE)
+    ones = torch.ones(n, 3, dtype=DTYPE)
+    grad_theta = torch.stack(
+        [0.2 * ones[:, 0], torch.zeros(n, dtype=DTYPE), torch.zeros(n, dtype=DTYPE)],
+        dim=1,
+    )
+    jac = torch.zeros(n, 3, 3, dtype=DTYPE)
+    lap_theta = torch.zeros(n, 1, dtype=DTYPE)
+    dtheta_dtau = torch.ones(n, 1, dtype=DTYPE)
+    steady = energy_residual(
+        uvw,
+        theta,
+        theta_room,
+        coords,
+        alpha,
+        jac=jac,
+        grad_theta=grad_theta,
+        lap_theta=lap_theta,
+    )
+    assert torch.allclose(steady, torch.zeros_like(steady), atol=1e-13)
+    transient = energy_residual(
+        uvw,
+        theta,
+        theta_room,
+        coords,
+        alpha,
+        dt_tau=24.26,
+        dtheta_dtau=dtheta_dtau,
+        jac=jac,
+        grad_theta=grad_theta,
+        lap_theta=lap_theta,
+    )
+    assert torch.allclose(transient, torch.full_like(transient, 1.0 / 24.26), atol=1e-13)
+    try:
+        energy_residual(
+            uvw,
+            theta,
+            theta_room,
+            coords,
+            alpha,
+            dt_tau=24.26,
+            jac=jac,
+            grad_theta=grad_theta,
+            lap_theta=lap_theta,
+        )
+    except ValueError as error:
+        assert "dtheta_dtau" in str(error)
+    else:
+        raise AssertionError("dt_tau without dtheta_dtau must raise")
+
+
+def test_door_residual_appends_scaled_normal_temperature_gradient():
+    n = 4
+    pressure = torch.randn(n, 1, dtype=DTYPE)
+    jac = torch.randn(n, 3, 3, dtype=DTYPE)
+    grad_theta = torch.randn(n, 3, dtype=DTYPE)
+    outward = torch.randn(n, 3, dtype=DTYPE)
+    outward = outward / outward.norm(dim=1, keepdim=True)
+    field = Field(
+        coords=torch.zeros(n, 3, dtype=DTYPE),
+        uvw=torch.zeros(n, 3, dtype=DTYPE),
+        pressure=pressure,
+        theta=torch.zeros(n, 1, dtype=DTYPE),
+        theta_room=torch.zeros(n, 1, dtype=DTYPE),
+        jacobian=jac,
+        laplacian=None,
+        mask=torch.ones(n, 1, dtype=DTYPE),
+        wall_distance=torch.ones(n, 1, dtype=DTYPE),
+        grad_theta=grad_theta,
+        lap_theta=None,
+    )
+    residual = door_residual(field, outward)
+    assert residual.shape == (n, 5)
+    du_dn = (jac * outward.unsqueeze(1)).sum(dim=-1)
+    dtheta_dn = (grad_theta * outward).sum(dim=-1, keepdim=True)
+    assert torch.allclose(residual[:, 0:1], pressure)
+    assert torch.allclose(residual[:, 1:4], DOOR_GRAD_SCALE * du_dn)
+    assert torch.allclose(residual[:, 4:5], DOOR_GRAD_SCALE * dtheta_dn)
+
+
+def test_window_thermal_residual_is_theta_room_when_shut_and_theta_in_when_open():
+    theta = torch.tensor([[0.1], [0.9], [0.9], [0.9]], dtype=DTYPE)
+    drive = torch.tensor([[0.0], [1.0], [1.0], [0.0]], dtype=DTYPE)
+    theta_in = torch.tensor([[0.9], [0.9], [0.9], [0.9]], dtype=DTYPE)
+    theta_room = torch.tensor([[0.1], [0.1], [0.1], [0.1]], dtype=DTYPE)
+    ramp = torch.tensor([[1.0], [1.0], [0.0], [0.0]], dtype=DTYPE)
+    frame = torch.ones_like(theta)
+    residual = window_thermal_residual(theta, drive, theta_in, theta_room, ramp, frame)
+    assert torch.allclose(residual[0], torch.zeros(1, dtype=DTYPE), atol=1e-6)
+    assert torch.allclose(residual[1], torch.zeros(1, dtype=DTYPE), atol=1e-6)
+    assert torch.allclose(residual[2], torch.full((1,), 0.8, dtype=DTYPE), atol=1e-6)
+    assert torch.allclose(residual[3], torch.full((1,), 0.8, dtype=DTYPE), atol=1e-6)
+    edge = window_thermal_residual(
+        torch.tensor([[0.9]], dtype=DTYPE),
+        torch.tensor([[1.0]], dtype=DTYPE),
+        torch.tensor([[0.9]], dtype=DTYPE),
+        torch.tensor([[0.1]], dtype=DTYPE),
+        torch.tensor([[1.0]], dtype=DTYPE),
+        torch.tensor([[0.0]], dtype=DTYPE),
+    )
+    assert torch.allclose(edge, torch.full((1, 1), 0.8, dtype=DTYPE), atol=1e-6)
+
+
+def test_initial_condition_theta_subtracts_previous_theta():
+    n = 3
+    field = Field(
+        coords=torch.zeros(n, 3, dtype=DTYPE),
+        uvw=torch.zeros(n, 3, dtype=DTYPE),
+        pressure=torch.zeros(n, 1, dtype=DTYPE),
+        theta=torch.full((n, 1), 0.6, dtype=DTYPE),
+        theta_room=torch.full((n, 1), 0.4, dtype=DTYPE),
+        jacobian=None,
+        laplacian=None,
+        mask=torch.ones(n, 1, dtype=DTYPE),
+        wall_distance=torch.ones(n, 1, dtype=DTYPE),
+    )
+    previous = torch.full((n, 1), 0.2, dtype=DTYPE)
+    assert torch.allclose(
+        initial_condition_theta(field, previous),
+        torch.full((n, 1), 0.4, dtype=DTYPE),
+    )

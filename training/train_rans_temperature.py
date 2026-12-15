@@ -2420,6 +2420,9 @@ def momentum_residual(
     keep_divergence: bool = True,
     jac: torch.Tensor | None = None,
     lap: torch.Tensor | None = None,
+    theta: torch.Tensor | None = None,
+    theta_room: torch.Tensor | None = None,
+    ri_0: float = 0.0,
 ) -> torch.Tensor:
     """``R_mom`` (N,3), the pure function the gates call (no model, no Field).
 
@@ -2493,6 +2496,69 @@ def momentum_residual(
     residual = advection + pressure_gradient + product_rule + viscous
     if dt_tau is not None and du_dtau is not None:
         residual = residual + du_dtau / float(dt_tau)
+    if (theta is None) != (theta_room is None):
+        raise ValueError("theta and theta_room must be provided together")
+    if theta is not None and theta_room is not None and float(ri_0) != 0.0:
+        buoyancy_z = float(ri_0) * (theta - theta_room).reshape(-1)
+        buoyancy = torch.stack(
+            [torch.zeros_like(buoyancy_z), torch.zeros_like(buoyancy_z), buoyancy_z],
+            dim=1,
+        )
+        residual = residual - buoyancy
+    return residual
+
+
+def energy_residual(
+    uvw: torch.Tensor,
+    theta: torch.Tensor,
+    theta_room: torch.Tensor,
+    coords: torch.Tensor,
+    alpha_eff: torch.Tensor,
+    dt_tau: float | None = None,
+    dtheta_dtau: torch.Tensor | None = None,
+    jac: torch.Tensor | None = None,
+    grad_theta: torch.Tensor | None = None,
+    lap_theta: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """R_energy (N, 1): skew-symmetric variable-diffusivity thermal transport.
+
+    R = dtheta/dtau / dt_tau + u_j dtheta/dx_j + 0.5 (theta - theta_room) div(u)
+        - d alpha_eff/dx_j dtheta/dx_j - alpha_eff laplacian(theta).
+    All derivatives are w.r.t. x~; dt_tau = this window's d_tau.
+    """
+    if dt_tau is not None and dtheta_dtau is None:
+        raise ValueError("dt_tau without dtheta_dtau in transient energy residual")
+    if grad_theta is None:
+        grad_theta = torch.autograd.grad(
+            theta.sum(), coords, create_graph=True, retain_graph=True
+        )[0]
+    if lap_theta is None:
+        lap_theta = torch.stack(
+            [
+                torch.autograd.grad(
+                    grad_theta[:, j].sum(), coords, create_graph=True, retain_graph=True
+                )[0][:, j]
+                for j in range(3)
+            ],
+            dim=1,
+        ).sum(dim=1, keepdim=True)
+    if jac is None:
+        jac = jacobian(uvw, coords)
+
+    divergence = jac.diagonal(dim1=1, dim2=2).sum(dim=1, keepdim=True)
+    advection = (uvw * grad_theta).sum(dim=1, keepdim=True) + 0.5 * (
+        theta - theta_room
+    ) * divergence
+    if alpha_eff.requires_grad:
+        alpha_grad = torch.autograd.grad(
+            alpha_eff.sum(), coords, create_graph=True, retain_graph=True
+        )[0]
+    else:
+        alpha_grad = torch.zeros_like(coords)
+    diffusion = -(alpha_grad * grad_theta).sum(dim=1, keepdim=True) - alpha_eff * lap_theta
+    residual = advection + diffusion
+    if dt_tau is not None and dtheta_dtau is not None:
+        residual = residual + dtheta_dtau / float(dt_tau)
     return residual
 
 
@@ -2544,13 +2610,17 @@ def door_residual(
     was the one that wanted to share a column with p. If a run shows a door pulling air in, add
     ``theta0(u.n) * |u|^2`` as a fifth column -- never back into column 0.
     """
-    if field.jacobian is None:
+    if field.jacobian is None or field.grad_theta is None:
         raise ValueError(
-            "door_residual needs field.jacobian: call evaluate with need_jacobian=True"
+            "door_residual needs field.jacobian and field.grad_theta: call evaluate with "
+            "need_jacobian=True"
         )
     normal = outward.reshape(-1, 3)
     du_dn = (field.jacobian * normal.unsqueeze(1)).sum(dim=-1)  # (N, 3)
-    return torch.cat([field.pressure, DOOR_GRAD_SCALE * du_dn], dim=1)
+    dtheta_dn = (field.grad_theta * normal).sum(dim=-1, keepdim=True)  # (N, 1)
+    return torch.cat(
+        [field.pressure, DOOR_GRAD_SCALE * du_dn, DOOR_GRAD_SCALE * dtheta_dn], dim=1
+    )
 
 
 def flux_residual(
@@ -2628,6 +2698,34 @@ def initial_condition(field: Field, previous: torch.Tensor) -> torch.Tensor:
     then chases it down to zero while the field forgets where it started.
     """
     return field.uvw - previous
+
+
+def initial_condition_theta(
+    field: Field, previous_theta: torch.Tensor
+) -> torch.Tensor:
+    """``R_IC`` thermal (N, 1) = theta(tau=0) - theta_prev."""
+    return field.theta - previous_theta
+
+
+def window_thermal_residual(
+    theta: torch.Tensor,
+    drive: torch.Tensor,
+    theta_in: torch.Tensor,
+    theta_room: torch.Tensor,
+    ramp: torch.Tensor,
+    frame: torch.Tensor,
+    delta: float = QUIESCENT_DELTA,
+) -> torch.Tensor:
+    """(N, 1): theta - [gamma_k theta_in + (1 - gamma_k) theta_room],
+    gamma = tanh(drive * ramp / delta) * frame.
+
+    ``frame`` is the same aperture frame taper used by the velocity inlet condition: it is 1 in
+    the window core and 0 on the sash, so open-window temperature blends to theta_room at the
+    frame instead of forming an artificial discontinuity with walls_t.
+    """
+    gate = torch.tanh(drive * ramp / float(delta)) * frame
+    target = gate * theta_in + (1.0 - gate) * theta_room
+    return theta - target
 
 
 # ---------------------------------------------------------------------------
