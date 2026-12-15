@@ -1358,21 +1358,15 @@ def assert_patch_is_open(
 
 
 def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
-    """(n, 6) in [0,1]^6: Sobol coverage, sparse rows, the all-closed anchor, one high-speed corner.
+    """(n, 8) in [0, 1]^8: [mu_1..mu_6, theta_in, theta_room].
 
-    Sobol for coverage of the six-dimensional box, the sparse stratum because most of the time one
-    or two windows are open, the all-closed anchor because "no flow" is a state the model has to
-    return exactly zero for (audit A3 depends on it), and one row near the all-open corner because
-    that is the thinnest part of the box and the part the sweep showed collapsing: Q_win fell from
-    25.24 m3/s at 3 m/s to 3.63 at 5.
+    Sobol covers the eight-dimensional box, sparse rows cover low-speed buoyancy-dominated
+    windows, the anchor is the all-closed isothermal room (theta_in == theta_room), and one row
+    sits near the all-open high-speed corner.
     """
     n_sobol = int(round(0.70 * n))
     n_sparse = int(round(0.20 * n))
     n_anchor = n - n_sobol - n_sparse
-    # At the default eight vectors the rounding gives 6 + 2 + 0: the anchor stratum vanished
-    # entirely, and with it the only examples of "every window closed" -- the state audit A3 exists
-    # to measure. Guarantee one anchor and one sparse row whenever the step has room for them, and
-    # one high-speed corner row out of the Sobol share.
     n_high = 1 if n >= 4 else 0
     if n >= 3:
         n_anchor = max(1, n_anchor)
@@ -1380,32 +1374,85 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
         n_sobol = max(0, n - n_sparse - n_anchor - n_high)
 
     engine = torch.quasirandom.SobolEngine(
-        dimension=6, scramble=True, seed=int(rng.integers(0, 2**31 - 1))
+        dimension=8, scramble=True, seed=int(rng.integers(0, 2**31 - 1))
     )
     sobol = (
-        engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 6))
+        engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 8))
     )
 
-    sparse = np.zeros((n_sparse, 6))
-    # Half the sparse rows activate exactly ONE window. A6 measures the response to opening a single
-    # inlet from 0.2 to 1.0, and a draw that only ever opens two or three never shows the network that
-    # basis vector -- measured A6 = 0.684 against a target of 1.0.
+    sparse = np.zeros((n_sparse, 8))
     for row in range(n_sparse):
         active = 1 if row % 2 == 0 else int(rng.integers(2, 4))
         chosen = rng.choice(6, size=active, replace=False)
-        sparse[row, chosen] = 0.2 + 0.8 * rng.random(active)
+        sparse[row, chosen] = np.exp(rng.uniform(np.log(0.01), 0.0, size=active))
+        sparse[row, 6:8] = rng.random(2)
 
-    anchor = np.zeros((n_anchor, 6))
-    high = (
-        rng.uniform(0.80, 1.00, size=(n_high, 6))
-        if n_high
-        else np.zeros((0, 6), dtype=np.float64)
-    )
+    anchor = np.zeros((n_anchor, 8))
+    if n_anchor > 0:
+        t_amb = rng.random((n_anchor, 1))
+        anchor[:, 6:8] = np.repeat(t_amb, 2, axis=1)
+
+    high = np.zeros((n_high, 8), dtype=np.float64)
+    if n_high > 0:
+        high[:, :6] = rng.uniform(0.80, 1.00, size=(n_high, 6))
+        high[:, 6:8] = rng.random((n_high, 2))
     out = np.concatenate([sobol, sparse, anchor, high])[:n]
-    # shuffled, so that a caller truncating the tail cannot drop the anchor -- the strata are drawn
-    # by kind, not ordered by kind
     rng.shuffle(out, axis=0)
     return out
+
+
+OPENING_WALL_MARGIN = 0.06  # m
+
+
+def _opening_distance(points: np.ndarray, patch: Patch) -> np.ndarray:
+    low = np.asarray(patch.aperture_low, dtype=np.float64).copy()
+    high = np.asarray(patch.aperture_high, dtype=np.float64).copy()
+    low[patch.axis] = patch.plane
+    high[patch.axis] = patch.plane
+    clamped = np.minimum(np.maximum(points, low), high)
+    return np.linalg.norm(points - clamped, axis=1)
+
+
+def wall_surface_pool(
+    grid: DistanceGrid,
+    fluid: np.ndarray,
+    geometry: Geometry,
+    band: float = 0.04,
+    margin: float = OPENING_WALL_MARGIN,
+) -> np.ndarray:
+    """(M, 3) metres: wall-band lattice nodes adjacent to fluid, outside open apertures.
+
+    A one-voxel 26-connected dilation of ``fluid`` keeps nodes hugging the real interior walls
+    while rejecting lattice nodes behind recessed window pockets or door alcoves that also fall
+    inside ``geometry.bounds``. On the smoke grid the eroded fill itself has no nodes in the band,
+    so the dilation is required for the pool to be non-empty.
+    """
+    near_fluid = ndimage.binary_dilation(
+        fluid,
+        structure=ndimage.generate_binary_structure(3, 2),
+        iterations=1,
+    )
+    indices = np.argwhere((grid.values <= float(band)) & near_fluid)
+    if len(indices) == 0:
+        raise RuntimeError(f"wall_surface_pool is empty at band={band} m")
+    points = np.asarray(grid.origin, dtype=np.float64) + indices * np.asarray(
+        grid.spacing, dtype=np.float64
+    )
+    bounds = np.asarray(geometry.bounds, dtype=np.float64)
+    keep = (
+        (points[:, 0] >= bounds[0])
+        & (points[:, 0] <= bounds[1])
+        & (points[:, 1] >= bounds[2])
+        & (points[:, 1] <= bounds[3])
+        & (points[:, 2] >= bounds[4])
+        & (points[:, 2] <= bounds[5])
+    )
+    for patch in list(geometry.inlets) + list(geometry.doors):
+        keep &= _opening_distance(points, patch) > float(margin)
+    points = points[keep]
+    if len(points) == 0:
+        raise RuntimeError(f"wall_surface_pool filtered to zero points at band={band} m")
+    return points
 
 
 def structured_batch(mu: np.ndarray, n_patches: int, per_patch: int) -> np.ndarray:
@@ -2733,28 +2780,40 @@ def window_thermal_residual(
 # ---------------------------------------------------------------------------
 
 
-def to_features(
-    points_m: np.ndarray, tau: np.ndarray, mu: np.ndarray, scales: Scales
-) -> torch.Tensor:
-    """Metres + local time + parameter vector -> the network's (N, 10) input.
+FEATURE_DIM = 12
+PARAM_DIM = 8
 
-    Column order is the one the network was built for: ``x̃, ỹ, z̃, τ, μ_1 .. μ_6``. The spatial part is
+
+def to_features(
+    points_m: np.ndarray, tau: np.ndarray, params: np.ndarray, scales: Scales
+) -> torch.Tensor:
+    """Metres + local time + 8 parameters -> the network's (N, 12) input.
+
+    Column order: ``x̃, ỹ, z̃, τ, μ_1 .. μ_6, θ_in, θ_room``. The spatial part is
     non-dimensionalised here, once, so no residual ever sees metres.
     """
     points = np.asarray(points_m, dtype=np.float64).reshape(-1, 3)
     if points.shape[0] == 0:
-        return torch.zeros((0, 10), dtype=torch.float64)
+        return torch.zeros((0, FEATURE_DIM), dtype=torch.float64)
     x_tilde = (points - np.asarray(scales.centre, dtype=np.float64)) / float(
         scales.l_ref
     )
     tau_column = np.asarray(tau, dtype=np.float64).reshape(-1, 1)
-    mu_columns = np.asarray(mu, dtype=np.float64).reshape(points.shape[0], -1)
-    stacked = np.concatenate([x_tilde, tau_column, mu_columns], axis=1)
-    if stacked.shape[1] != 10:
+    param_columns = np.asarray(params, dtype=np.float64).reshape(points.shape[0], -1)
+    stacked = np.concatenate([x_tilde, tau_column, param_columns], axis=1)
+    if stacked.shape[1] != FEATURE_DIM:
         raise ValueError(
-            f"expected 10 features (3 space + tau + 6 parameters), got {stacked.shape[1]}"
+            "expected 12 features (3 space + tau + 6 mu + theta_in + theta_room), "
+            f"got {stacked.shape[1]}"
         )
     return torch.as_tensor(stacked, dtype=torch.float64)
+
+
+def _tile_rows(rows: np.ndarray, count: int) -> np.ndarray:
+    """(count, P): parameter rows repeated to cover every point."""
+    rows = np.asarray(rows, dtype=np.float64).reshape(len(rows), -1)
+    per_row = max(1, -(-int(count) // len(rows)))
+    return np.repeat(rows, per_row, axis=0)[: int(count)]
 
 
 def batch_geometry(geometry: Geometry) -> GeometryArrays:
