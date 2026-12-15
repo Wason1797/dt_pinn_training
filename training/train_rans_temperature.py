@@ -2197,6 +2197,8 @@ class Field:
     coords: torch.Tensor  # (N, 3) x tilde
     uvw: torch.Tensor  # (N, 3) u tilde, mask applied
     pressure: torch.Tensor  # (N, 1) p tilde
+    theta: torch.Tensor  # (N, 1) dimensionless temperature, NOT masked/gated
+    theta_room: torch.Tensor  # (N, 1) baseline room temperature from feature column 11
     jacobian: torch.Tensor | None  # (N, 3, 3) d u_i~ / d x_j~, None when not requested
     laplacian: (
         torch.Tensor | None
@@ -2209,6 +2211,9 @@ class Field:
     du_dtau: torch.Tensor | None = (
         None  # (N, 3) d u_i~ / d tau, None in the steady stage
     )
+    grad_theta: torch.Tensor | None = None  # (N, 3) d theta / d x~
+    lap_theta: torch.Tensor | None = None  # (N, 1) sum_j d2 theta / dx~_j^2
+    dtheta_dtau: torch.Tensor | None = None  # (N, 1) d theta / d tau
 
 
 def jacobian(field: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
@@ -2303,7 +2308,7 @@ def evaluate(
         tau.requires_grad_(True)
     linked = torch.cat(
         [x_tilde, tau, features[:, 4:]], dim=-1
-    )  # mu passes through untouched
+    )  # params: 6 mu + theta_in + theta_room pass through untouched
     raw = model(linked)
     centre = torch.as_tensor(scales.centre, dtype=x_tilde.dtype, device=x_tilde.device)
     coords_m = x_tilde * scales.l_ref + centre
@@ -2311,9 +2316,10 @@ def evaluate(
     ell = torch.tanh(distance / mask_module.delta_wall)
     # The gate makes "every window shut" an exact zero instead of a small number the loss can leave
     # behind. It multiplies the masked velocity, so continuity and momentum see the gated field.
-    # Pressure is deliberately not gated: the door residual is a traction condition whose pressure
-    # term is meaningful at mu = 0.
+    # Pressure and temperature are deliberately not gated.
     uvw = quiescent_gate(linked[:, 4:10]) * ell * raw[:, 0:3]
+    theta = raw[:, 4:5]  # NOT masked by ell or quiescent_gate
+    theta_room = linked[:, 11:12]
     jac = jacobian(uvw, x_tilde) if need_jacobian else None
     lap = (
         laplacian_from_jacobian(jac, x_tilde)
@@ -2331,16 +2337,42 @@ def evaluate(
             ],
             dim=1,
         )
+    grad_theta = None
+    lap_theta = None
+    if need_jacobian:
+        grad_theta = torch.autograd.grad(
+            theta.sum(), x_tilde, create_graph=True, retain_graph=True
+        )[0]
+    if need_laplacian and grad_theta is not None:
+        lap_theta = torch.stack(
+            [
+                torch.autograd.grad(
+                    grad_theta[:, j].sum(), x_tilde, create_graph=True, retain_graph=True
+                )[0][:, j]
+                for j in range(3)
+            ],
+            dim=1,
+        ).sum(dim=1, keepdim=True)
+    dtheta_dtau = None
+    if transient:
+        dtheta_dtau = torch.autograd.grad(
+            theta.sum(), tau, create_graph=True, retain_graph=True
+        )[0]
     return Field(
         coords=x_tilde,
         uvw=uvw,
         pressure=raw[:, 3:4],
+        theta=theta,
+        theta_room=theta_room,
         jacobian=jac,
         laplacian=lap,
         mask=ell,
         wall_distance=distance,
         tau=tau if transient else None,
         du_dtau=du_dtau,
+        grad_theta=grad_theta,
+        lap_theta=lap_theta,
+        dtheta_dtau=dtheta_dtau,
     )
 
 
@@ -3085,6 +3117,24 @@ def _effective_viscosity(
         min=float(nu_floor),
     )
     return laminar + turbulence
+
+
+def _effective_diffusivity(
+    field: Field, scales: Scales, nu_floor: float = 0.0
+) -> torch.Tensor:
+    """(N, 1) alpha~_eff = max(1/Re_0, nu_floor)/Pr + nu~_t / Pr_t."""
+    turbulence = eddy_viscosity(
+        field.uvw, field.wall_distance, scales.h_room, scales.l_ref
+    )
+    laminar_nu = torch.clamp(
+        torch.as_tensor(
+            1.0 / scales.re_0, dtype=turbulence.dtype, device=turbulence.device
+        ),
+        min=float(nu_floor),
+    )
+    return laminar_nu / float(scales.pr_laminar) + turbulence / float(
+        scales.pr_turbulent
+    )
 
 
 def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
