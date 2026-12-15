@@ -2313,7 +2313,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_mlp_v4_thermal"
+MODEL_ARCH = "fourier_mlp_v5_thermal_branch"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2321,10 +2321,30 @@ loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``R
 a size mismatch three frames inside torch, and the operator's next move is to guess.
 ``load_checkpoint`` compares this string first and names both architectures.
 
-v4_thermal: (N, 12) -> (N, 5), adding theta_in/theta_room inputs and a bounded temperature head.
-Old ``fourier_mlp_v3`` checkpoints are accepted by ``warm_start_from`` through the v3 adapter, but
-are refused by ``load_checkpoint`` / ``--resume``.
+v5_thermal_branch: (N, 12) -> (N, 5). The airflow trunk is unchanged from v4_thermal; the
+temperature head reads the first hidden layer and the nine parameter columns directly and predicts
+a logit deviation from the room baseline ``theta_room``. It therefore starts at ``theta = theta_room``
+and does not depend on the warm-started trunk's terminal layer (measured output std 0.010), which
+starved the v4 temperature head at ``theta == 0.500`` for a whole 20 000-step run.
+Old ``fourier_mlp_v4_thermal`` and ``fourier_mlp_v3`` checkpoints are accepted by
+``warm_start_from`` only; ``load_checkpoint`` / ``--resume`` refuse both by name.
 """
+
+THETA_HEAD_MIN = -0.05
+THETA_HEAD_MAX = 1.05
+THETA_HEAD_SPAN = THETA_HEAD_MAX - THETA_HEAD_MIN
+TEMPERATURE_HEAD_WIDTH = 128
+
+
+def bounded_theta(logit: torch.Tensor) -> torch.Tensor:
+    """Unconstrained logit -> dimensionless theta in (THETA_HEAD_MIN, THETA_HEAD_MAX)."""
+    return THETA_HEAD_SPAN * torch.sigmoid(logit) + THETA_HEAD_MIN
+
+
+def theta_logit(theta: torch.Tensor) -> torch.Tensor:
+    """Inverse of ``bounded_theta``; clamped so a theta_room slightly outside [0, 1] stays finite."""
+    fraction = ((theta - THETA_HEAD_MIN) / THETA_HEAD_SPAN).clamp(1e-4, 1.0 - 1e-4)
+    return torch.logit(fraction)
 
 
 class FourierMLP(nn.Module):
@@ -2358,8 +2378,18 @@ class FourierMLP(nn.Module):
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
         self.temperature = nn.Sequential(
-            nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1)
+            nn.Linear(width + self.param_dims, TEMPERATURE_HEAD_WIDTH),
+            nn.SiLU(),
+            nn.Linear(TEMPERATURE_HEAD_WIDTH, TEMPERATURE_HEAD_WIDTH),
+            nn.SiLU(),
+            nn.Linear(TEMPERATURE_HEAD_WIDTH, 1),
         )
+        # Zero-init the last layer: at step 0 the head deviates by exactly 0 from the room
+        # baseline theta = theta_room, so the warm-started airflow sees no buoyancy shock and the
+        # walls_t residual starts at zero. The first step gives the last layer a gradient (the
+        # pre-activations are non-zero); from the second step the whole branch trains.
+        nn.init.zeros_(self.temperature[-1].weight)
+        nn.init.zeros_(self.temperature[-1].bias)
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
@@ -2376,12 +2406,25 @@ class FourierMLP(nn.Module):
         )
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
-        hidden = self.activations[0](self.first(self.encode(features)))
+        encoded = self.encode(features)
+        hidden_first = self.activations[0](self.first(encoded))
+        hidden = hidden_first
         for index, linear in enumerate(self.hidden):
             hidden = self.activations[index + 1](linear(hidden))
-        # Structural bound [-0.05, 1.05]: prevents runaway buoyancy spikes early in training
-        # while keeping gradients non-zero at 0.0 (10 C) and 1.0 (40 C).
-        theta = 1.10 * torch.sigmoid(self.temperature(hidden)) - 0.05
+        # The temperature branch must not read the terminal hidden layer: after the airflow warm
+        # start its output std is 0.010 and a head on it cannot learn (measured: theta pinned at
+        # 0.500 +/- 0.0002 for 20 000 steps). hidden[0] keeps std ~1.3, and the nine parameter
+        # columns (tau, 6 mu, theta_in, theta_room) enter raw so theta_in/theta_room are O(1)
+        # inputs to the head.
+        # Rejected alternative: theta = theta_room + (theta_in - theta_room) * sigmoid(head)
+        # enforces the maximum principle exactly but keeps theta inside [theta_in, theta_room]
+        # everywhere, which an internal heat source (the scalar model has one) cannot represent.
+        thermal_input = torch.cat(
+            [hidden_first, features[:, self.spatial_dims :]], dim=-1
+        )
+        theta = bounded_theta(
+            theta_logit(features[:, -1:]) + self.temperature(thermal_input)
+        )
         return torch.cat([self.velocity(hidden), self.pressure(hidden), theta], dim=-1)
 
 
