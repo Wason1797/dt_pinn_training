@@ -418,3 +418,74 @@ def test_loss_balancer_does_not_starve_terms_after_a_near_zero_start():
     )
     assert min(weights.values()) > 0.5, weights
     assert max(weights.values()) < 2.0, weights
+
+
+def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_fresh(
+    tmp_path,
+):
+    geometry, scales, grids, _ = _scene()
+    old_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    old_state = {key: value.clone() for key, value in old_model.state_dict().items()}
+    old_state["temperature.0.weight"] = torch.randn(64, 16)
+    old_state["temperature.0.bias"] = torch.randn(64)
+    old_state["temperature.2.weight"] = torch.randn(1, 64)
+    old_state["temperature.2.bias"] = torch.randn(1)
+    # Make the theta columns of first.weight visibly non-zero: the v4 file's had norm 0.41.
+    old_state["first.weight"][:, -2:] = 0.25
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    checkpoint = tmp_path / "v4.pth"
+    torch.save(
+        {
+            "model_arch": "fourier_mlp_v4_thermal",
+            "model_shape": {
+                "n_f": 8,
+                "width": 16,
+                "layers": 2,
+                "in_features": 12,
+                "out_features": 5,
+            },
+            "model": old_state,
+            "mask": {
+                "values": mask.values[0, 0].permute(2, 1, 0).detach().cpu(),
+                "origin": mask.origin.detach().cpu(),
+                "spacing": mask.spacing.detach().cpu(),
+                "delta_wall": float(mask.delta_wall),
+            },
+            "scales": {
+                "centre": np.asarray(scales.centre),
+                "l_ref": scales.l_ref,
+                "u_ref": scales.u_ref,
+                "re_0": scales.re_0,
+                "u_max": scales.u_max,
+                "window_edges": list(scales.window_edges),
+                "d_tau": list(scales.d_tau),
+                "h_room": scales.h_room,
+                "delta_wall": scales.delta_wall,
+                "delta_frame": scales.delta_frame,
+                "t_min": scales.t_min,
+                "t_span": scales.t_span,
+                "ri_0": scales.ri_0,
+                "pr_laminar": scales.pr_laminar,
+                "pr_turbulent": scales.pr_turbulent,
+            },
+        },
+        checkpoint,
+    )
+    new_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    before_temperature = {
+        key: value.clone()
+        for key, value in new_model.state_dict().items()
+        if key.startswith("temperature.")
+    }
+    warmed, _ = warm_start_from(checkpoint, new_model, mask, scales)
+    state = warmed.state_dict()
+    airflow_width = 2 * 8 + 7
+    assert torch.allclose(
+        state["first.weight"][:, :airflow_width],
+        old_state["first.weight"][:, :airflow_width],
+    )
+    assert torch.count_nonzero(state["first.weight"][:, airflow_width:]) == 0
+    assert torch.allclose(state["hidden.0.weight"], old_state["hidden.0.weight"])
+    assert torch.allclose(state["velocity.weight"], old_state["velocity.weight"])
+    for key, value in before_temperature.items():
+        assert torch.equal(state[key], value), f"{key} must stay at its fresh init"

@@ -20,7 +20,7 @@ from training.train_rans_temperature import (
     jacobian,
     laplacian_from_jacobian,
     load_geometry,
-    load_v3_into_v4_thermal,
+    load_airflow_into_thermal,
     momentum_residual,
     physical_temperature,
     rans_parameter_count,
@@ -78,7 +78,7 @@ def test_temperature_head_is_bounded_and_maps_to_8_5_41_5_celsius():
     assert float(celsius.max()) <= 41.5 + 1e-5
 
 
-def test_v3_adapter_copies_airflow_weights_and_zeroes_the_theta_columns():
+def test_airflow_adapter_copies_v3_weights_and_zeroes_the_theta_columns():
     from training.rans_train import FourierMLP as OldFourierMLP
 
     torch.manual_seed(2)
@@ -90,7 +90,7 @@ def test_v3_adapter_copies_airflow_weights_and_zeroes_the_theta_columns():
         for key, value in new.state_dict().items()
         if key.startswith("temperature")
     }
-    load_v3_into_v4_thermal(new, old_state)
+    load_airflow_into_thermal(new, old_state)
     state = new.state_dict()
     old_width = 2 * old.n_f + 7
     assert torch.allclose(

@@ -4611,31 +4611,44 @@ def load_checkpoint(
     return model, mask_module, config, payload
 
 
-def load_v3_into_v4_thermal(
-    model: FourierMLP, v3_state: Mapping[str, torch.Tensor]
+def load_airflow_into_thermal(
+    model: FourierMLP, old_state: Mapping[str, torch.Tensor]
 ) -> None:
-    """Copy trained 10-input airflow weights into the 12-input thermal network."""
+    """Copy the airflow tensors; always leave the temperature branch and theta columns at init.
+
+    Accepts a v3 (10-column) or v4_thermal (12-column) state dict. Only the airflow columns of
+    ``first.weight`` -- the 2*n_f spatial lift plus tau and the 6 mu columns -- are copied; the
+    two theta columns are always zeroed afterwards, because in a collapsed thermal run they learned
+    from a spurious buoyancy residual (measured norm 0.41 in the 2026-12-15 v4 checkpoint) and
+    carrying them over would seed the isothermal drift the new run is meant to remove.
+    """
     own = model.state_dict()
-    old_first = v3_state["first.weight"]
-    old_width = 2 * int(model.n_f) + 7
-    expected = (own["first.weight"].shape[0], old_width)
-    if tuple(old_first.shape) != expected:
+    old_first = old_state["first.weight"]
+    new_width = int(own["first.weight"].shape[1])
+    airflow_width = 2 * int(model.n_f) + 7
+    old_width = int(old_first.shape[1])
+    if old_first.shape[0] != own["first.weight"].shape[0] or old_width not in (
+        airflow_width,
+        new_width,
+    ):
         raise ValueError(
-            f"v3 first.weight has shape {tuple(old_first.shape)}, expected {expected}"
+            f"warm-start first.weight has shape {tuple(old_first.shape)}, expected "
+            f"({own['first.weight'].shape[0]}, {airflow_width}) or "
+            f"({own['first.weight'].shape[0]}, {new_width})"
         )
-    own["first.weight"][:, :old_width].copy_(
-        old_first.to(dtype=own["first.weight"].dtype)
+    own["first.weight"].zero_()
+    own["first.weight"][:, :airflow_width].copy_(
+        old_first[:, :airflow_width].to(dtype=own["first.weight"].dtype)
     )
-    own["first.weight"][:, old_width:].zero_()
     copied = 0
-    for key, tensor in v3_state.items():
-        if key == "first.weight":
+    for key, tensor in old_state.items():
+        if key == "first.weight" or key.startswith("temperature."):
             continue
         if key in own and tuple(own[key].shape) == tuple(tensor.shape):
             own[key].copy_(tensor.to(dtype=own[key].dtype))
             copied += 1
     if copied == 0:
-        raise ValueError("v3 checkpoint has no shared weight tensors to copy")
+        raise ValueError("warm-start checkpoint has no shared weight tensors to copy")
     model.load_state_dict(own)
 
 
@@ -4661,10 +4674,11 @@ def warm_start_from(
     path = Path(path)
     payload = torch.load(path, map_location="cpu", weights_only=False)
     saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
-    if saved_arch not in (MODEL_ARCH, "fourier_mlp_v3"):
+    if saved_arch not in (MODEL_ARCH, "fourier_mlp_v4_thermal", "fourier_mlp_v3"):
         raise ValueError(
             f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
-            f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r} or 'fourier_mlp_v3'."
+            f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r}, "
+            "'fourier_mlp_v4_thermal' or 'fourier_mlp_v3'."
         )
     shape = payload["model_shape"]
     for name, loaded, wanted in (
@@ -4748,10 +4762,10 @@ def warm_start_from(
             f"{path} carries a wall-distance mask that differs from this run's grid; a warm "
             "start must use the same grid_dims, grid_pad and grid_smooth_voxels."
         )
-    if saved_arch == "fourier_mlp_v3":
-        load_v3_into_v4_thermal(model, payload["model"])
-    else:
+    if saved_arch == MODEL_ARCH:
         model.load_state_dict(payload["model"])
+    else:
+        load_airflow_into_thermal(model, payload["model"])
     return model, mask_module
 
 
