@@ -2784,6 +2784,10 @@ def window_thermal_residual(
 
 FEATURE_DIM = 12
 PARAM_DIM = 8
+# mu = 0.3 (1.5 m/s), theta_in = 0.2 (16 C), theta_room = 0.4 (22 C)
+SNAPSHOT_PARAMS = np.array(
+    [[0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.4]], dtype=np.float64
+)
 
 
 def to_features(
@@ -3033,6 +3037,10 @@ class AuditNumbers(TypedDict):
     A8_door_share_spread: float
     A10_monotone: float  # 1.0 pass, 0.0 fail: Q_win must RISE with every mu
     A10_worst_slope: float  # nan when no parameter was swept
+    A11_thermal_bounds_violation: float  # deg C, maximum principle violation
+    A12_isothermal_drift: float  # RMS Delta u / RMS u at isothermal 0.2 vs 0.8
+    A12_isothermal_theta_dev: float  # max |theta - theta_room| on an isothermal field
+    A13_buoyancy_delta_w_ms: float  # m/s, mean w_hot - w_cold in the low-speed jet
 
 
 class StartupPaths(TypedDict):
@@ -4130,16 +4138,15 @@ def export_snapshot(
     grid: DistanceGrid,
     fluid: np.ndarray,
     dims: Tuple[int, int, int],
-    mu: np.ndarray | torch.Tensor,
+    params: np.ndarray | torch.Tensor,
     t_seconds: float,
     path: Path,
 ) -> Path:
-    """Interior points of a coarse grid -> ``.vtu`` with seven point arrays.
+    """Interior points of a coarse grid -> ``.vtu`` with physical flow and thermal arrays.
 
     ``velocity_u/v/w`` and ``velocity_magnitude`` in m/s, ``pressure`` dimensionless,
-    ``pressure_pa`` = p~ * rho * U_ref^2 (rho = 1.204 kg/m^3, so one atmosphere of room pressure is
-    about 188 Pa at U_ref = 12.51 m/s) and ``eddy_viscosity`` in m^2/s. The two physical arrays are
-    what make a snapshot readable without knowing the non-dimensionalisation.
+    ``pressure_pa`` = p~ * rho * U_ref^2 (rho = 1.204 kg/m^3), ``eddy_viscosity`` in m^2/s,
+    ``temperature_dimless`` and ``temperature_c`` in Celsius.
     """
     device = next(model.parameters()).device
     dtype = next(model.parameters()).dtype
@@ -4159,8 +4166,10 @@ def export_snapshot(
     nodes = fluid_nodes[keep] if keep.any() else fluid_nodes
     points = np.array(grid.origin) + nodes * np.array(grid.spacing)
     tau = np.full((len(points), 1), 1.0)
-    mu_rows = np.repeat(np.asarray(mu).reshape(1, 6), len(points), axis=0)
-    features = to_features(points, tau, mu_rows, scales).to(device=device, dtype=dtype)
+    param_rows = np.repeat(np.asarray(params).reshape(1, -1), len(points), axis=0)
+    if param_rows.shape[1] != PARAM_DIM:
+        raise ValueError(f"export_snapshot expects {PARAM_DIM} parameter columns")
+    features = to_features(points, tau, param_rows, scales).to(device=device, dtype=dtype)
 
     model.eval()
     with torch.no_grad():
@@ -4175,6 +4184,7 @@ def export_snapshot(
         )
         velocity = field.uvw.detach().cpu().numpy() * scales.u_ref
         pressure = field.pressure.detach().cpu().numpy().ravel()
+        theta = field.theta.detach().cpu().numpy().ravel()
         turbulence = (
             eddy_viscosity(field.uvw, field.wall_distance, scales.h_room, scales.l_ref)
             .detach()
@@ -4195,6 +4205,8 @@ def export_snapshot(
     cloud["pressure"] = pressure
     cloud["pressure_pa"] = pressure * rho * scales.u_ref**2
     cloud["eddy_viscosity"] = turbulence * scales.u_ref * scales.l_ref
+    cloud["temperature_dimless"] = theta
+    cloud["temperature_c"] = float(scales.t_min) + float(scales.t_span) * theta
     cloud["time_s"] = np.full(len(points), float(t_seconds))
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -4613,9 +4625,25 @@ def audit_field(
         mu_rows: np.ndarray,
         tau_value: float,
         need_jacobian: bool = False,
+        theta_in: float = 0.5,
+        theta_room: float = 0.5,
     ):
+        mu_rows = np.asarray(mu_rows, dtype=np.float64).reshape(len(points), -1)
+        if mu_rows.shape[1] == 6:
+            params = np.concatenate(
+                [
+                    mu_rows,
+                    np.full((len(points), 1), float(theta_in)),
+                    np.full((len(points), 1), float(theta_room)),
+                ],
+                axis=1,
+            )
+        elif mu_rows.shape[1] == PARAM_DIM:
+            params = mu_rows
+        else:
+            raise ValueError("audit expects 6 mu columns or 8 parameter columns")
         features = to_features(
-            points, np.full((len(points), 1), tau_value), mu_rows, scales
+            points, np.full((len(points), 1), tau_value), params, scales
         )
         # a Jacobian needs a graph, and no_grad would leave uvw without one: the audit's A4 is the only
         # caller that asks, and it must build the graph it differentiates.
@@ -4821,6 +4849,81 @@ def audit_field(
         if monotone["reason"] == "no parameter was swept"
         else monotone["worst_slope"]
     )
+
+    # ---- A11 thermal bounds (maximum principle), A12 isothermal invariance, A13 buoyancy sign
+    a11_violations = []
+    for theta_in, theta_room in (
+        (0.0, 0.5),
+        (0.2, 0.8),
+        (0.5, 0.5),
+        (0.8, 0.2),
+        (1.0, 0.5),
+    ):
+        thermal_field = field_at(
+            interior_points,
+            np.repeat(half, len(interior_points), axis=0),
+            1.0,
+            theta_in=theta_in,
+            theta_room=theta_room,
+        )
+        theta_values = thermal_field.theta.detach().cpu().numpy().ravel()
+        low, high = min(theta_in, theta_room), max(theta_in, theta_room)
+        violation = np.maximum(0.0, np.maximum(low - theta_values, theta_values - high))
+        a11_violations.append(float(violation.max()) * scales.t_span)
+    numbers["A11_thermal_bounds_violation"] = float(max(a11_violations))
+
+    cold = field_at(
+        interior_points,
+        np.repeat(half, len(interior_points), axis=0),
+        1.0,
+        theta_in=0.2,
+        theta_room=0.2,
+    )
+    hot = field_at(
+        interior_points,
+        np.repeat(half, len(interior_points), axis=0),
+        1.0,
+        theta_in=0.8,
+        theta_room=0.8,
+    )
+    cold_u = cold.uvw.detach().cpu().numpy()
+    hot_u = hot.uvw.detach().cpu().numpy()
+    rms_u = float(np.sqrt((cold_u**2).sum(axis=1).mean()))
+    delta_u = float(np.sqrt(((hot_u - cold_u) ** 2).sum(axis=1).mean()))
+    numbers["A12_isothermal_drift"] = delta_u / max(rms_u, 1e-12)
+    numbers["A12_isothermal_theta_dev"] = float(
+        max(
+            float(np.abs(cold.theta.detach().cpu().numpy() - 0.2).max()),
+            float(np.abs(hot.theta.detach().cpu().numpy() - 0.8).max()),
+        )
+    )
+
+    inlet_idx, patch = next(
+        (index, item)
+        for index, item in enumerate(geometry.inlets)
+        if item.name == "window_2"
+    )
+    first, second = _in_plane_basis(patch.inward_normal)
+    angles = np.linspace(0.0, 2.0 * np.pi, 64, endpoint=False)
+    offsets = 0.15 * (
+        np.cos(angles)[:, None] * first + np.sin(angles)[:, None] * second
+    )
+    probe = patch.centre + 1.5 * patch.inward_normal + offsets
+    if not np.all(_in_fluid(grid, fluid, probe)):
+        probe = probe[_in_fluid(grid, fluid, probe)]
+    mu_probe = np.zeros(6, dtype=np.float64)
+    mu_probe[inlet_idx] = 0.08
+    probe_rows = np.repeat(mu_probe[None, :], len(probe), axis=0)
+    cold_jet = field_at(
+        probe, probe_rows, 1.0, theta_in=0.0, theta_room=0.5
+    )
+    hot_jet = field_at(
+        probe, probe_rows, 1.0, theta_in=1.0, theta_room=0.5
+    )
+    w_cold = cold_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
+    w_hot = hot_jet.uvw[:, 2].detach().cpu().numpy() * scales.u_ref
+    numbers["A13_buoyancy_delta_w_ms"] = float(w_hot.mean() - w_cold.mean())
+
     return AuditNumbers(
         A1_flux_ratio=numbers["A1_flux_ratio"],
         A1_door0_ratio=numbers["A1_door0_ratio"],
@@ -4841,6 +4944,10 @@ def audit_field(
         A8_door_share_spread=numbers["A8_door_share_spread"],
         A10_monotone=numbers["A10_monotone"],
         A10_worst_slope=numbers["A10_worst_slope"],
+        A11_thermal_bounds_violation=numbers["A11_thermal_bounds_violation"],
+        A12_isothermal_drift=numbers["A12_isothermal_drift"],
+        A12_isothermal_theta_dev=numbers["A12_isothermal_theta_dev"],
+        A13_buoyancy_delta_w_ms=numbers["A13_buoyancy_delta_w_ms"],
     )
 
 
@@ -4981,6 +5088,14 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A8_door_share_spread": round(numbers["A8_door_share_spread"], 4),
         "A10_monotone": round(numbers["A10_monotone"], 1),
         "A10_worst_slope": round(numbers["A10_worst_slope"], 4),
+        "A11_thermal_bounds_violation": round(
+            numbers["A11_thermal_bounds_violation"], 4
+        ),
+        "A12_isothermal_drift": round(numbers["A12_isothermal_drift"], 4),
+        "A12_isothermal_theta_dev": round(
+            numbers["A12_isothermal_theta_dev"], 4
+        ),
+        "A13_buoyancy_delta_w_ms": round(numbers["A13_buoyancy_delta_w_ms"], 4),
     }
 
 

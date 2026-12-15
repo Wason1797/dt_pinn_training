@@ -5,12 +5,14 @@ from __future__ import annotations
 from functools import lru_cache
 
 import numpy as np
+import pyvista as pv
 import pytest
 import torch
 
 from training.train_rans_temperature import (
     GEOMETRY_DIR,
     LOSS_KEYS,
+    SNAPSHOT_PARAMS,
     FluidMask,
     FourierMLP,
     LossBalancer,
@@ -237,3 +239,47 @@ def test_balancer_floors_include_thermal_terms_from_the_first_step():
     balancer = LossBalancer(["energy", "windows_t", "walls_t"], floors=floors)
     weights = balancer.initial_weights()
     assert weights == {"energy": 2.0, "windows_t": 4.0, "walls_t": 1.0}
+
+
+def test_export_snapshot_writes_temperature_arrays_in_celsius(tmp_path):
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    path = export_snapshot(
+        model,
+        mask,
+        scales,
+        grids.mask,
+        fluid,
+        (48, 32, 16),
+        SNAPSHOT_PARAMS,
+        300.0,
+        tmp_path / "thermal.vtu",
+    )
+    cloud = pv.read(path)
+    assert "temperature_dimless" in cloud.point_data
+    assert "temperature_c" in cloud.point_data
+    dimless = np.asarray(cloud["temperature_dimless"], dtype=np.float64)
+    celsius = np.asarray(cloud["temperature_c"], dtype=np.float64)
+    assert np.allclose(celsius, scales.t_min + scales.t_span * dimless, atol=1e-5)
+    assert float(celsius.min()) >= 8.5 - 1e-4
+    assert float(celsius.max()) <= 41.5 + 1e-4
+
+
+def test_audit_reports_the_thermal_numbers():
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    numbers = audit_field(
+        model, mask, scales, geometry, grids.mask, fluid, RunConfig(), samples=120
+    )
+    for key in (
+        "A11_thermal_bounds_violation",
+        "A12_isothermal_drift",
+        "A12_isothermal_theta_dev",
+        "A13_buoyancy_delta_w_ms",
+    ):
+        assert key in numbers, key
+        assert numbers[key] == numbers[key]
