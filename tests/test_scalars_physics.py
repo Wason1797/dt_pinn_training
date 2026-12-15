@@ -1,0 +1,491 @@
+"""Unit checks for the coupled-scalar PINN: constants, thermo, basis, residuals."""
+
+import math
+from functools import lru_cache
+
+import numpy as np
+import torch
+
+from training.train_rans_temperature import (
+    GEOMETRY_DIR,
+    DistanceGrid,
+    build_grids,
+    fluid_seeds,
+    fluid_voxels,
+    load_geometry,
+)
+from training.train_scalars_pinn import (
+    ALPHA_M,
+    ANCHOR_COORDS_M,
+    D_CO2_M2_S,
+    D_H2O_M2_S,
+    GAMMA_WALL,
+    SENSOR_COORDS_M,
+    SENSOR_NAMES,
+    SOURCE_CO2,
+    SOURCE_H2O,
+    SOURCE_HEAT,
+    InitialFieldBasis,
+    ModuleAReconstructor,
+    basis_matrix_np,
+    buoyancy_velocity,
+    co2_dry_from_wet,
+    co2_wet_from_dry,
+    d_occ,
+    damping_factor,
+    effective_diffusivity_parallel,
+    evaluate_initial_field,
+    magnus_psat_hpa,
+    rh_to_xh2o,
+    richardson_number,
+    sample_scenario_coefficients,
+    virtual_temp_kelvin,
+    xh2o_to_rh,
+    xh2o_to_rh_np,
+)
+
+
+@lru_cache(maxsize=1)
+def _smoke_room():
+    geometry = load_geometry(GEOMETRY_DIR)
+    grids = build_grids(geometry, dims=(96, 64, 32))
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    return geometry, grids, fluid
+
+
+def test_magnus_and_rh_conversions_round_trip():
+    t = torch.tensor([[20.0]], dtype=torch.float64)
+    assert abs(float(magnus_psat_hpa(t)) - 23.33440623) < 1e-5
+    x = rh_to_xh2o(
+        torch.tensor([[22.0]], dtype=torch.float64),
+        torch.tensor([[55.0]], dtype=torch.float64),
+    )
+    assert abs(float(x) - 0.0143222647) < 1e-9
+    assert (
+        abs(float(xh2o_to_rh(torch.tensor([[22.0]], dtype=torch.float64), x)) - 55.0)
+        < 1e-4
+    )
+    assert (
+        float(
+            xh2o_to_rh(
+                torch.tensor([[22.0]], dtype=torch.float64),
+                torch.tensor([[5.0]], dtype=torch.float64),
+            )
+        )
+        == 100.0
+    )
+
+
+def test_source_rates_and_wall_coefficient_match_the_hand_calculation():
+    assert SOURCE_CO2 == 5.5
+    assert math.isclose(SOURCE_HEAT, 70.0 / (1.204 * 1005.0), rel_tol=1e-12)
+    assert math.isclose(SOURCE_H2O, 1.8861908e-5, rel_tol=1e-6)
+    assert math.isclose(GAMMA_WALL, 0.0033057305, rel_tol=1e-6)
+    assert math.isclose(ALPHA_M, 2.1267606e-5, rel_tol=1e-6)
+
+
+def test_dry_wet_co2_and_virtual_temperature_are_consistent():
+    x = torch.tensor([[0.012]], dtype=torch.float64)
+    wet = torch.tensor([[700.0]], dtype=torch.float64)
+    dry = co2_dry_from_wet(wet, x)
+    assert abs(float(dry) - 700.0 / 0.988) < 1e-3
+    assert torch.allclose(co2_wet_from_dry(dry, x), wet)
+    dry_air = virtual_temp_kelvin(
+        torch.tensor([[20.0]], dtype=torch.float64), torch.zeros_like(x)
+    )
+    assert abs(float(dry_air) - 293.15) < 1e-6
+
+
+def _synthetic_grid() -> DistanceGrid:
+    return DistanceGrid(
+        values=np.zeros((60, 36, 14), dtype=np.float32),
+        origin=(0.0, 0.0, 0.0),
+        spacing=(0.25, 0.25, 0.25),
+    )
+
+
+def test_occupancy_kernel_normalises_each_spot_to_unit_volume():
+    from training.train_scalars_pinn import OccupancySpotField, spot_coords_m
+
+    grid = _synthetic_grid()
+    fluid = np.ones(grid.values.shape, dtype=bool)
+    field = OccupancySpotField(spot_coords_m(), grid, fluid).double()
+    nodes = np.argwhere(fluid)
+    coords = torch.as_tensor(
+        np.asarray(grid.origin) + nodes * np.asarray(grid.spacing), dtype=torch.float64
+    )
+    cell = float(np.prod(grid.spacing))
+    for k in (0, 7, 39):
+        mask = torch.zeros((len(coords), 40), dtype=torch.float64)
+        mask[:, k] = 1.0
+        total = float(field.density(coords, mask).sum()) * cell
+        assert abs(total - 1.0) < 1e-5
+
+
+def test_occupancy_density_integrates_to_active_headcount():
+    from training.train_scalars_pinn import OccupancySpotField, spot_coords_m
+
+    grid = _synthetic_grid()
+    fluid = np.ones(grid.values.shape, dtype=bool)
+    field = OccupancySpotField(spot_coords_m(), grid, fluid).double()
+    nodes = np.argwhere(fluid)
+    coords = torch.as_tensor(
+        np.asarray(grid.origin) + nodes * np.asarray(grid.spacing), dtype=torch.float64
+    )
+    cell = float(np.prod(grid.spacing))
+    mask = torch.zeros((len(coords), 40), dtype=torch.float64)
+    mask[:, [0, 7, 39]] = 1.0
+    total = float(field.density(coords, mask).sum()) * cell
+    assert abs(total - 3.0) < 1e-5
+
+
+def test_spot_coords_are_inside_the_room_and_away_from_walls():
+    from training.train_scalars_pinn import spot_coords_m
+
+    _, grids, fluid = _smoke_room()
+    spots = spot_coords_m()
+    assert spots.shape == (40, 3)
+    assert len(np.unique(spots, axis=0)) == 40
+    index = np.round(
+        (spots - np.asarray(grids.domain.origin)) / np.asarray(grids.domain.spacing)
+    ).astype(int)
+    assert bool(fluid[tuple(index.T)].all())
+    distance = grids.mask.values[tuple(index.T)]
+    assert float(distance.min()) >= 0.45
+
+
+def test_initial_basis_numpy_and_torch_agree_at_ten_points():
+    geometry, _, _ = _smoke_room()
+    from training.train_rans_temperature import reference_scales
+
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    points = np.array([[3.0, 2.0, 1.0], [8.0, 5.0, 2.0], [12.0, 7.0, 0.5]] * 3)
+    x_tilde = (points - scales.centre) / scales.l_ref
+    coeffs = sample_scenario_coefficients(np.random.default_rng(0), 1)[0]
+    np_values = basis_matrix_np(points, basis) @ coeffs.T
+    torch_values = evaluate_initial_field(
+        torch.as_tensor(x_tilde, dtype=torch.float64),
+        torch.as_tensor(coeffs, dtype=torch.float64),
+        basis,
+    ).numpy()
+    assert np.allclose(np_values, torch_values, rtol=1e-6, atol=1e-6)
+
+
+def test_initial_field_gradient_matches_finite_difference():
+    geometry, _, _ = _smoke_room()
+    from training.train_rans_temperature import reference_scales
+
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    coeffs = torch.as_tensor(
+        sample_scenario_coefficients(np.random.default_rng(1), 1)[0],
+        dtype=torch.float64,
+    )
+    x0 = torch.tensor([[0.1, -0.2, 0.05]], dtype=torch.float64, requires_grad=True)
+    values = evaluate_initial_field(x0, coeffs, basis)
+    grads = []
+    for field in range(3):
+        grads.append(
+            torch.autograd.grad(values[:, field].sum(), x0, retain_graph=True)[0]
+        )
+    analytic = torch.stack(grads, dim=1)
+    step = 1e-5
+    numeric = torch.zeros_like(analytic)
+    for axis in range(3):
+        delta = torch.zeros_like(x0)
+        delta[0, axis] = step
+        plus = evaluate_initial_field(x0.detach() + delta, coeffs, basis)
+        minus = evaluate_initial_field(x0.detach() - delta, coeffs, basis)
+        numeric[:, :, axis] = (plus - minus) / (2.0 * step)
+    assert torch.allclose(analytic, numeric, rtol=1e-4, atol=1e-6)
+
+
+def test_module_a_matches_the_nine_sensor_readings(tmp_path):
+    geometry, _, _ = _smoke_room()
+    from training.train_rans_temperature import reference_scales
+
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    coeffs = sample_scenario_coefficients(np.random.default_rng(2), 1)[0]
+    truth = basis_matrix_np(SENSOR_COORDS_M, basis) @ coeffs.T
+    readings = {
+        name: {
+            "co2_ppm": float(truth[i, 0] * (1.0 - truth[i, 1])),
+            "temp_c": float(truth[i, 2]),
+            "rh_pct": float(xh2o_to_rh_np(truth[i, 2], truth[i, 1])),
+        }
+        for i, name in enumerate(SENSOR_NAMES)
+    }
+    module = ModuleAReconstructor(basis)
+    fitted = module.fit(readings)
+    assert fitted.shape == (3, 12)
+    reconstructed = module.evaluate(fitted, SENSOR_COORDS_M)
+    assert abs(reconstructed[:, 0] - truth[:, 0]).max() < 0.5
+    assert abs(reconstructed[:, 1] - truth[:, 1]).max() < 1e-5
+    assert abs(reconstructed[:, 2] - truth[:, 2]).max() < 0.05
+    at_anchors = module.reconstruct(readings, ANCHOR_COORDS_M)
+    assert at_anchors.shape == (25, 3)
+
+
+def test_anchor_and_sensor_layouts_are_inside_the_room():
+    _, grids, fluid = _smoke_room()
+    assert ANCHOR_COORDS_M.shape == (25, 3)
+    assert SENSOR_COORDS_M.shape == (9, 3)
+    assert (ANCHOR_COORDS_M[:, 2] > 2.5).sum() == 10
+    assert (ANCHOR_COORDS_M[:, 2] < 0.5).sum() == 10
+    for points in (ANCHOR_COORDS_M, SENSOR_COORDS_M):
+        index = np.round(
+            (points - np.asarray(grids.domain.origin))
+            / np.asarray(grids.domain.spacing)
+        ).astype(int)
+        assert bool(fluid[tuple(index.T)].all())
+
+
+def test_conditioned_network_has_186_inputs_and_exact_t0_constraint():
+    from training.train_scalars_pinn import ConditionedScalarsRFFMLP
+
+    torch.manual_seed(0)
+    net = ConditionedScalarsRFFMLP()
+    assert net.cond_dim == 89
+    assert net.in_dim == 186
+    assert net.first.in_features == 186
+    assert sum(p.numel() for p in net.parameters()) == 390_531
+    n = 7
+    x = torch.randn(n, 3, dtype=torch.float64)
+    tau0 = torch.zeros(n, 1, dtype=torch.float64)
+    tau1 = torch.ones(n, 1, dtype=torch.float64)
+    cond = torch.randn(n, 89, dtype=torch.float64)
+    phi0 = torch.randn(n, 3, dtype=torch.float64)
+    net64 = net.double()
+    assert torch.allclose(net64(x, tau0, cond, phi0), phi0)
+    out = net64(x, tau1, cond, phi0)
+    assert out.shape == (n, 3)
+    assert torch.isfinite(out).all()
+
+
+def test_conditioning_vector_has_the_documented_89_columns():
+    from training.train_scalars_pinn import build_conditioning_vectors
+
+    anchors = torch.zeros((2, 25, 3), dtype=torch.float64)
+    anchors[:, :, 0] = 920.0
+    anchors[:, :, 1] = 0.010
+    anchors[:, :, 2] = 20.0
+    areas = torch.tensor(
+        [1.7587, 1.7587, 1.7587, 1.7587, 1.7587, 1.7587], dtype=torch.float64
+    )
+    cond = build_conditioning_vectors(
+        n_people=torch.tensor([0.0, 20.0], dtype=torch.float64),
+        window_mus=torch.tensor([[0.0] * 6, [1.0] * 6], dtype=torch.float64),
+        c_amb_ppm=torch.tensor([420.0, 440.0], dtype=torch.float64),
+        t_in_c=torch.tensor([10.0, 16.0], dtype=torch.float64),
+        x_in=torch.tensor([0.010, 0.009], dtype=torch.float64),
+        phi0_anchors_phys=anchors,
+        window_areas_m2=areas,
+    )
+    assert cond.shape == (2, 89)
+    assert float(cond[0, 0]) == 0.0 and float(cond[1, 0]) == 0.5
+    assert torch.allclose(cond[0, 7], torch.tensor(0.0, dtype=torch.float64))
+    assert torch.allclose(cond[1, 7], torch.tensor(1.0, dtype=torch.float64))
+    assert float(cond[1, 8]) == 1.0
+    assert float(cond[1, 9]) == (440.0 - 420.0) / 1000.0
+    assert abs(float(cond[1, 10]) - (0.009 - 0.010) / 0.015) < 1e-12
+    assert float(cond[1, 11]) == (16.0 - 10.0) / 30.0
+    assert float(cond[0, 12]) == 0.0  # uniform field: no stratification
+    tv = (20.0 + 273.15) * (1.0 + 0.378 * 0.010)
+    assert abs(float(cond[0, 13]) - (tv - 293.15) / 15.0) < 1e-10
+    assert torch.allclose(cond[0, 14:39], torch.full((25,), 0.5, dtype=torch.float64))
+    assert torch.allclose(cond[0, 39:64], torch.zeros(25, dtype=torch.float64))
+    assert torch.allclose(
+        cond[0, 64:89], torch.full((25,), 1.0 / 3.0, dtype=torch.float64), atol=1e-6
+    )
+
+
+def test_effective_diffusivity_sums_molecular_turbulent_and_occupancy():
+    nu_t = torch.zeros((1, 1), dtype=torch.float64)
+    zero_people = torch.zeros((1, 1), dtype=torch.float64)
+    d = effective_diffusivity_parallel(nu_t, zero_people)
+    assert torch.allclose(
+        d, torch.tensor([[D_CO2_M2_S, D_H2O_M2_S, ALPHA_M]], dtype=torch.float64)
+    )
+    nu = torch.full((1, 1), 1e-3, dtype=torch.float64)
+    full = torch.full((1, 1), 40.0, dtype=torch.float64)
+    d2 = effective_diffusivity_parallel(nu, full)
+    expected = torch.tensor(
+        [
+            [
+                D_CO2_M2_S + 1e-3 / 0.70 + 0.008,
+                D_H2O_M2_S + 1e-3 / 0.70 + 0.008,
+                ALPHA_M + 1e-3 / 0.85 + 0.008,
+            ]
+        ],
+        dtype=torch.float64,
+    )
+    assert torch.allclose(d2, expected, rtol=1e-12)
+    assert (
+        abs(float(d_occ(torch.tensor([[40.0]], dtype=torch.float64))) - 0.008) < 1e-12
+    )
+    assert float(d_occ(torch.tensor([[-5.0]], dtype=torch.float64))) == 0.0
+
+
+def test_buoyancy_is_upward_for_warm_air_and_zero_for_uniform():
+    temp = torch.tensor([[20.0], [22.0]], dtype=torch.float64)
+    x = torch.full((2, 1), 0.01, dtype=torch.float64)
+    tv_mean = torch.tensor(
+        [[(21.0 + 273.15) * (1.0 + 0.378 * 0.01)]], dtype=torch.float64
+    )
+    w = buoyancy_velocity(temp, x, tv_mean)
+    assert float(w[0]) < 0.0 and float(w[1]) > 0.0
+    uniform = buoyancy_velocity(
+        torch.full((2, 1), 21.0, dtype=torch.float64), x, tv_mean
+    )
+    assert torch.allclose(uniform, torch.zeros_like(uniform), atol=1e-9)
+
+
+def test_richardson_damping_reduces_the_vertical_factor_only():
+    dtv_dz = torch.tensor([[0.05]], dtype=torch.float64)
+    tv_bar = torch.tensor([[293.0]], dtype=torch.float64)
+    shear = torch.tensor([[0.02]], dtype=torch.float64)
+    ri = richardson_number(dtv_dz, tv_bar, shear)
+    expected = (9.81 / 293.0) * 0.05 / (0.02 + 1e-4)
+    assert abs(float(ri) - expected) < 1e-12
+    assert abs(float(damping_factor(ri)) - 1.0 / (1.0 + 5.0 * expected)) < 1e-12
+    stable = torch.tensor([[-1.0]], dtype=torch.float64)
+    assert float(damping_factor(stable)) == 1.0
+
+
+def test_cdr_residual_balances_transient_advection_and_source():
+    from training.train_scalars_pinn import cdr_residual
+
+    l_ref = 7.735878
+    t_ref, delta = 300.0, 1000.0
+    u0, slope, source_value = 2.0, 10.0, 5.5
+    d_tau = torch.tensor(
+        [[-(t_ref / l_ref) * u0 * slope + t_ref * source_value]], dtype=torch.float64
+    )
+    grad = torch.tensor([[slope, 0.0, 0.0]], dtype=torch.float64)
+    hess = torch.zeros((1, 3), dtype=torch.float64)
+    u = torch.tensor([[u0, 0.0, 0.0]], dtype=torch.float64)
+    d = torch.tensor([[1e-4]], dtype=torch.float64)
+    source = torch.tensor([[source_value]], dtype=torch.float64)
+    balanced = cdr_residual(
+        d_tau, grad, hess, u, d, d, source, delta, l_ref, t_ref=t_ref
+    )
+    assert abs(float(balanced)) < 1e-9
+    pure_diffusion = cdr_residual(
+        torch.zeros((1, 1), dtype=torch.float64),
+        torch.zeros((1, 3), dtype=torch.float64),
+        torch.tensor([[2.0, 4.0, 8.0]], dtype=torch.float64),
+        torch.zeros((1, 3), dtype=torch.float64),
+        torch.tensor([[0.1]], dtype=torch.float64),
+        torch.tensor([[0.2]], dtype=torch.float64),
+        torch.zeros((1, 1), dtype=torch.float64),
+        delta,
+        l_ref,
+        t_ref=t_ref,
+    )
+    expected = -(t_ref / l_ref**2) * (0.1 * (2.0 + 4.0) + 0.2 * 8.0) / delta
+    assert abs(float(pure_diffusion) - expected) < 1e-12
+
+
+def test_window_residual_collapses_to_zero_flux_when_shut():
+    from training.train_scalars_pinn import window_scalar_residual
+
+    l_ref = 7.735878
+    phi = torch.tensor([[500.0]], dtype=torch.float64)
+    phi_in = torch.tensor([[420.0]], dtype=torch.float64)
+    normal_grad = torch.tensor([[0.3]], dtype=torch.float64)
+    d_parallel = torch.tensor([[1e-4]], dtype=torch.float64)
+    closed = window_scalar_residual(
+        phi,
+        phi_in,
+        normal_grad,
+        torch.zeros((1, 1), dtype=torch.float64),
+        d_parallel,
+        1000.0,
+        l_ref,
+    )
+    expected = -(300.0 / l_ref**2) * 1e-4 * 0.3 / 1000.0
+    assert abs(float(closed) - expected) < 1e-12
+    open_zero = window_scalar_residual(
+        phi_in,
+        phi_in,
+        torch.zeros((1, 1), dtype=torch.float64),
+        torch.tensor([[0.5]], dtype=torch.float64),
+        d_parallel,
+        1000.0,
+        l_ref,
+    )
+    assert float(open_zero) == 0.0
+
+
+def test_wall_robin_and_neumann_residuals_have_the_right_signs():
+    from training.train_scalars_pinn import neumann_residual, robin_temp_residual
+
+    gradient = torch.tensor([[0.4]], dtype=torch.float64)
+    assert abs(float(neumann_residual(gradient, 1000.0)) - 0.0004) < 1e-12
+    l_ref = 7.735878
+    alpha = torch.tensor([[1e-4]], dtype=torch.float64)
+    zero_grad = torch.zeros((1, 1), dtype=torch.float64)
+    uniform = robin_temp_residual(
+        torch.tensor([[20.0]], dtype=torch.float64),
+        torch.tensor([[20.0]], dtype=torch.float64),
+        zero_grad,
+        alpha,
+        l_ref=l_ref,
+    )
+    assert float(uniform) == 0.0
+    hot = robin_temp_residual(
+        torch.tensor([[25.0]], dtype=torch.float64),
+        torch.tensor([[20.0]], dtype=torch.float64),
+        zero_grad,
+        alpha,
+        l_ref=l_ref,
+    )
+    assert float(hot) > 0.0
+    conductive = robin_temp_residual(
+        torch.tensor([[20.0]], dtype=torch.float64),
+        torch.tensor([[20.0]], dtype=torch.float64),
+        torch.tensor([[1.0]], dtype=torch.float64),
+        alpha,
+        l_ref=l_ref,
+    )
+    assert float(conductive) > 0.0
+
+
+def test_global_conservation_balances_sources_inflow_and_wall_loss():
+    from training.train_scalars_pinn import global_conservation_residual
+
+    volume = 413.4378
+    thirty = torch.tensor([30.0], dtype=torch.float64)
+    zero = torch.zeros(1, dtype=torch.float64)
+    accumulating = global_conservation_residual(
+        torch.tensor([30.0 * 5.5 / volume], dtype=torch.float64),
+        thirty,
+        5.5,
+        zero,
+        zero,
+        volume,
+        1000.0,
+    )
+    assert abs(float(accumulating)) < 1e-12
+    exchange = torch.tensor([-50.0], dtype=torch.float64)
+    flushing = global_conservation_residual(
+        torch.tensor([-50.0 / volume], dtype=torch.float64),
+        torch.zeros(1, dtype=torch.float64),
+        5.5,
+        exchange,
+        zero,
+        volume,
+        1000.0,
+    )
+    assert abs(float(flushing)) < 1e-12
+
+
+def test_closed_room_expected_delta_matches_measured_accumulation():
+    from training.train_scalars_pinn import closed_room_expected_delta
+
+    expected = closed_room_expected_delta(30, 300.0, 413.4378)
+    assert abs(expected["co2_ppm"] - 119.7278) < 1e-3
+    assert abs(expected["x_h2o"] - 4.10599e-4) < 1e-8
+    assert abs(expected["temp_c"] - 1.25933) < 1e-4

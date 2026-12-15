@@ -1,0 +1,366 @@
+"""Wiring checks for the coupled-scalar trainer: backbone, batches, stages, checkpoints."""
+
+import numpy as np
+import torch
+
+from tests.scalars_support import tiny_flow_checkpoint
+from training.train_rans_temperature import Scales
+from training.train_scalars_pinn import (
+    FrozenFlowBackbone,
+    file_sha256,
+    scales_from_payload,
+)
+
+
+def test_frozen_flow_backbone_returns_detached_physical_fields(tmp_path):
+    path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(path, device="cpu")
+    n = 6
+    x = torch.zeros((n, 3), dtype=torch.float32)
+    mu = torch.full((n, 6), 0.5, dtype=torch.float32)
+    theta_in = torch.full((n, 1), 0.3, dtype=torch.float32)
+    theta_room = torch.full((n, 1), 0.4, dtype=torch.float32)
+    u, nu, shear = flow.query(x, mu, theta_in, theta_room)
+    assert u.shape == (n, 3) and nu.shape == (n, 1) and shear.shape == (n, 1)
+    assert not u.requires_grad and not nu.requires_grad and not shear.requires_grad
+    assert bool(torch.isfinite(u).all())
+    assert bool((nu >= 0).all()) and bool((shear >= 0).all())
+    assert flow.fingerprint == file_sha256(path)
+    assert isinstance(flow.scales, Scales)
+
+
+def test_scales_from_payload_round_trips(tmp_path):
+    path, scales = tiny_flow_checkpoint(tmp_path)
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    restored = scales_from_payload(payload)
+    assert np.allclose(restored.centre, scales.centre)
+    assert restored.l_ref == scales.l_ref
+    assert restored.window_edges == scales.window_edges
+    assert restored.h_room == scales.h_room
+
+
+def test_scalar_config_defaults_and_smoke_overrides():
+    from training.train_scalars_pinn import parse_args
+
+    cfg = parse_args(["--flow-checkpoint", "f.pth"])
+    assert cfg.tag == "scalars_pinn"
+    assert (cfg.stage1_steps, cfg.stage2_steps) == (5000, 20000)
+    assert (cfg.stage1_interior, cfg.stage2_interior) == (4096, 8192)
+    assert (cfg.stage1_lr_start, cfg.stage1_lr_end) == (1e-3, 5e-4)
+    assert (cfg.stage2_lr_start, cfg.stage2_lr_end) == (5e-4, 2.5e-5)
+    assert (cfg.rar_every, cfg.rar_pool, cfg.rar_fraction) == (1000, 12000, 0.15)
+    assert (cfg.floor_pde, cfg.floor_window, cfg.floor_bc, cfg.floor_global) == (
+        2.0,
+        4.0,
+        1.5,
+        3.0,
+    )
+    smoke = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
+    assert smoke.max_iters == 2 and smoke.grid_dims == (96, 64, 32)
+    assert smoke.points_interior == 256 and smoke.points_per_window == 16
+    assert (smoke.stage1_interior, smoke.stage2_interior) == (256, 256)
+    assert smoke.rar_pool == 64 and smoke.rar_every == 1
+    assert (
+        parse_args(["--flow-checkpoint", "f.pth", "--static-weights"]).balance_enabled
+        is False
+    )
+
+
+def test_wall_normals_point_out_of_the_room():
+    from training.train_rans_temperature import DistanceGrid
+    from training.train_scalars_pinn import wall_normals
+
+    spacing = (0.25, 0.25, 0.25)
+    z = np.arange(12) * spacing[2]
+    values = np.broadcast_to(z[None, None, :], (10, 8, 12)).astype(np.float32).copy()
+    grid = DistanceGrid(values=values, origin=(0.0, 0.0, 0.0), spacing=spacing)
+    points = np.array([[1.0, 1.0, 0.0], [1.0, 1.0, 1.0]])
+    normals = wall_normals(points, grid)
+    assert np.allclose(normals, np.array([[0.0, 0.0, -1.0], [0.0, 0.0, -1.0]]))
+
+
+def test_occupancy_points_sit_near_active_spots():
+    from tests.scalars_support import smoke_room
+    from training.train_scalars_pinn import sample_occupancy_points, spot_coords_m
+
+    _, grids, fluid = smoke_room()
+    spots = spot_coords_m()
+    active = np.array([3, 12, 39])
+    points = sample_occupancy_points(
+        200, spots, active, grids.domain, fluid, np.random.default_rng(1)
+    )
+    assert points.shape == (200, 3)
+    distance = np.linalg.norm(points[:, None, :] - spots[None, active, :], axis=2)
+    limit = 2.5 * np.sqrt(0.35**2 + 0.35**2 + 0.30**2)
+    assert float(distance.min(axis=1).max()) <= limit + 1e-6
+
+
+def test_sampled_initial_fields_stay_physical():
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        ANCHOR_COORDS_M,
+        InitialFieldBasis,
+        evaluate_initial_field,
+        parse_args,
+        sample_scenario_setup,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    cfg = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
+    setup = sample_scenario_setup(np.random.default_rng(2), cfg, grids, fluid)
+    assert setup.coefficients.shape == (cfg.batch_scenarios, 3, 12)
+    x_anchor = torch.as_tensor(
+        (ANCHOR_COORDS_M - scales.centre) / scales.l_ref, dtype=torch.float64
+    )
+    values = []
+    for b in range(cfg.batch_scenarios):
+        values.append(
+            evaluate_initial_field(
+                x_anchor,
+                setup.coefficients[b].double(),
+                basis,
+                setup.blob_centres_m[b].double(),
+                setup.blob_amplitudes[b].double(),
+            )
+        )
+    stacked = torch.cat(values, dim=0)
+    assert float(stacked[:, 0].min()) > 400.0 and float(stacked[:, 0].max()) < 2100.0
+    assert float(stacked[:, 1].min()) > 0.003 and float(stacked[:, 1].max()) < 0.02
+    assert float(stacked[:, 2].min()) > 8.0 and float(stacked[:, 2].max()) < 36.0
+
+
+def test_make_scalar_batch_shapes_and_scenario_rows():
+    from tests.scalars_support import smoke_room
+    from training.train_scalars_pinn import (
+        make_scalar_batch,
+        parse_args,
+        wall_normals,
+        wall_surface_pool,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    cfg = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
+    pool = wall_surface_pool(grids.mask, fluid, geometry, band=0.04)
+    normals = wall_normals(pool, grids.mask)
+    batch = make_scalar_batch(
+        cfg, geometry, grids, fluid, pool, normals, np.random.default_rng(0)
+    )
+    b, p = cfg.batch_scenarios, cfg.points_interior // cfg.batch_scenarios
+    assert batch.interior.shape == (b, p, 3)
+    assert batch.interior_tau.shape == (b, p, 1)
+    assert batch.window_points.shape == (b, 6, cfg.points_per_window, 3)
+    assert batch.window_tau.shape == (b, 6, cfg.points_per_window, 1)
+    assert batch.door_points.shape == (b, 2, cfg.points_per_door, 3)
+    assert batch.wall_points.shape == (b, cfg.points_walls, 3)
+    assert batch.wall_normals.shape == batch.wall_points.shape
+    assert batch.bulk_points.shape == (b, cfg.global_bulk_points, 3)
+    assert batch.window_global_points.shape == (b, 6, cfg.global_patch_points, 3)
+    assert batch.wall_global_points.shape == (b, cfg.global_patch_points, 3)
+    assert 460.0 < batch.wall_area < 500.0
+    assert float(batch.setup.n_people[0]) == 0.0
+    assert bool(torch.all(batch.setup.window_mus[1] == 0.0))
+    assert 25.0 <= float(batch.setup.n_people[1]) <= 40.0
+    assert bool(torch.equal(batch.setup.active_mask[0], torch.zeros(40)))
+    assert torch.allclose(
+        batch.setup.active_mask.sum(dim=1), batch.setup.n_people, atol=1e-6
+    )
+    assert float(batch.interior_tau.min()) >= 0.0
+    assert float(batch.interior_tau.max()) <= 1.0
+
+
+def test_twelve_loss_keys_are_finite_with_gradients(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        SCALAR_LOSS_KEYS,
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        OccupancySpotField,
+        balancer_floors,
+        compute_loss_terms,
+        make_scalar_batch,
+        parse_args,
+        spot_coords_m,
+        wall_normals,
+        wall_surface_pool,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    occupancy = OccupancySpotField(spot_coords_m(), grids.domain, fluid)
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    pool = wall_surface_pool(grids.mask, fluid, geometry, band=0.04)
+    batch = make_scalar_batch(
+        cfg,
+        geometry,
+        grids,
+        fluid,
+        pool,
+        wall_normals(pool, grids.mask),
+        np.random.default_rng(3),
+    )
+    torch.manual_seed(0)
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    losses = compute_loss_terms(
+        model, basis, occupancy, flow, batch, cfg, 1.0, batch.window_areas
+    )
+    assert set(losses) == set(SCALAR_LOSS_KEYS)
+    for key, value in losses.items():
+        assert value.ndim == 0, key
+        assert bool(torch.isfinite(value)), key
+    total = sum(losses[key] for key in SCALAR_LOSS_KEYS)
+    total.backward()
+    grads = [p.grad for p in model.parameters() if p.grad is not None]
+    assert grads and any(float(g.abs().sum()) > 0.0 for g in grads)
+    floors = balancer_floors(cfg)
+    assert set(floors) == set(SCALAR_LOSS_KEYS)
+    assert floors["pde_co2"] == 2.0 and floors["win_temp"] == 4.0
+    assert floors["energy_glob"] == 3.0 and floors["bc_h2o"] == 1.5
+
+
+def test_stage_plan_and_cosine_schedule():
+    from training.train_scalars_pinn import cosine_lr, parse_args, scalar_stage_plan
+
+    cfg = parse_args(["--flow-checkpoint", "f.pth"])
+    stages = scalar_stage_plan(cfg)
+    assert [stage.label for stage in stages] == ["warmup", "refine"]
+    assert [stage.steps for stage in stages] == [5000, 20000]
+    assert [stage.interior for stage in stages] == [4096, 8192]
+    assert [stage.rar for stage in stages] == [False, True]
+    assert cosine_lr(0, 100, 1e-3, 5e-4) == 1e-3
+    assert abs(cosine_lr(99, 100, 1e-3, 5e-4) - 5e-4) < 1e-12
+    assert abs(cosine_lr(50, 101, 1e-3, 5e-4) - 7.5e-4) < 1e-12
+    smoke = parse_args(["--flow-checkpoint", "f.pth", "--smoke", "--max-iters", "1"])
+    assert [stage.steps for stage in scalar_stage_plan(smoke)] == [1, 1]
+
+
+def test_select_top_pool_picks_the_highest_residuals():
+    from training.train_scalars_pinn import select_top_pool
+
+    pool = np.arange(10 * 3, dtype=np.float64).reshape(10, 3)
+    scores = np.array([0.1, 0.9, 0.3, 0.7, 0.2, 0.8, 0.4, 0.6, 0.5, 0.0])
+    chosen = select_top_pool(pool, scores, 3)
+    assert chosen.shape == (3, 3)
+    assert set(chosen[:, 0].tolist()) == {3.0, 9.0, 15.0}
+
+
+def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
+    import pytest
+
+    from tests.scalars_support import smoke_room, tiny_flow_checkpoint
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        load_scalar_checkpoint,
+        make_scalar_scales,
+        parse_args,
+        save_scalar_checkpoint,
+    )
+
+    geometry, _, _ = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    path = save_scalar_checkpoint(
+        tmp_path / "scalars.pth",
+        model,
+        cfg,
+        basis,
+        flow,
+        make_scalar_scales(geometry, cfg),
+        [],
+        3,
+        2,
+    )
+    loaded, loaded_cfg, loaded_basis, payload = load_scalar_checkpoint(path)
+    assert loaded.cond_dim == model.cond_dim
+    assert loaded.first.in_features == model.first.in_features
+    for key, value in model.state_dict().items():
+        assert torch.allclose(loaded.state_dict()[key], value)
+    assert loaded_basis.l_ref == basis.l_ref
+    assert loaded_cfg.tag == cfg.tag
+    assert payload["flow"]["sha256"] == flow.fingerprint
+    broken = torch.load(path, map_location="cpu", weights_only=False)
+    broken["model_arch"] = "other"
+    bad_path = tmp_path / "bad.pth"
+    torch.save(broken, bad_path)
+    with pytest.raises(ValueError, match="scalars_rff_mlp_v1"):
+        load_scalar_checkpoint(bad_path)
+
+
+def test_smoke_run_writes_artifacts(tmp_path):
+    from tests.scalars_support import tiny_flow_checkpoint
+    from training.train_scalars_pinn import main
+
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    code = main(
+        [
+            "--flow-checkpoint",
+            str(flow_path),
+            "--device",
+            "cpu",
+            "--smoke",
+            "--max-iters",
+            "1",
+            "--output-root",
+            str(tmp_path),
+        ]
+    )
+    assert code == 0
+    runs = list(tmp_path.glob("*/scalars_pinn"))
+    assert len(runs) == 1
+    run_dir = runs[0]
+    assert (run_dir / "model_final.pth").exists()
+    assert (run_dir / "model_latest.pth").exists()
+    assert (run_dir / "run_config.json").exists()
+    lines = (run_dir / "loss_history.csv").read_text().strip().splitlines()
+    assert len(lines) == 3  # header + one step per stage
+    assert (run_dir / "launch.log").exists()
+
+
+def test_audit_reports_all_six_gates(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        audit_scalars_field,
+        parse_args,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    areas = torch.tensor([p.area for p in geometry.inlets], dtype=torch.float32)
+    result = audit_scalars_field(
+        model, basis, flow, cfg, geometry, grids, fluid, areas, samples=24
+    )
+    for key in (
+        "S1_pass",
+        "S2_pass",
+        "S3_pass",
+        "S4_pass",
+        "S5_pass",
+        "S6_pass",
+        "all_passed",
+    ):
+        assert key in result, key
+    assert result["S6_pass"] is True
+    assert isinstance(result["all_passed"], bool)
