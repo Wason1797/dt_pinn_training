@@ -1125,6 +1125,12 @@ def wall_normals(points_m: np.ndarray, grid: DistanceGrid) -> np.ndarray:
     return -inward / np.maximum(norm, 1e-12)
 
 
+CROWDED_PEOPLE_MIN = 15
+FLUSH_WINDOW_MU_RANGE = (0.2, 0.8)
+FLUSH_SCENARIO_MIN_OPEN_SUM = 0.5
+SCENARIO_ANCHOR_ROWS = 3
+
+
 def sample_scenario_setup(
     rng: np.random.Generator,
     cfg: ScalarConfig,
@@ -1134,15 +1140,20 @@ def sample_scenario_setup(
     """Draw B scenarios: occupancy, ventilation, outdoor air and initial fields."""
     batch = int(cfg.batch_scenarios)
     params = sample_parameters(batch, rng)
+    params[0, :6] = 0.0  # row 0: empty closed-room anchor (must stay flat)
     if batch > 1:
-        params[1, :6] = 0.0  # row 1: crowded closed-room accumulation
+        params[1, :6] = 0.0  # row 1: crowded closed-room accumulation (S1)
+    if batch > 2 and params[2, :6].sum() < FLUSH_SCENARIO_MIN_OPEN_SUM:
+        params[2, :6] = rng.uniform(*FLUSH_WINDOW_MU_RANGE, size=6)
     mus = params[:, :6].copy()
     t_in = T_MIN_C + DELTA_T_C * params[:, 6]
     people = np.zeros(batch, dtype=np.int64)
     people[0] = 0
     if batch > 1:
-        people[1] = int(rng.integers(25, N_MAX + 1))
-    for index in range(2, batch):
+        people[1] = int(rng.integers(CROWDED_PEOPLE_MIN, N_MAX + 1))
+    if batch > 2:
+        people[2] = 0
+    for index in range(SCENARIO_ANCHOR_ROWS, batch):
         people[index] = int(rng.integers(0, N_MAX + 1))
     masks = np.zeros((batch, N_MAX), dtype=np.float32)
     for index in range(batch):

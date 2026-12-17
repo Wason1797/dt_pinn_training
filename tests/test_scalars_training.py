@@ -135,6 +135,26 @@ def test_sampled_initial_fields_stay_physical():
     assert float(stacked[:, 2].max()) < 36.0
 
 
+def test_sample_scenario_setup_anchors_empty_closed_and_flush_rows():
+    from tests.scalars_support import smoke_room
+    from training.train_scalars_pinn import (
+        CROWDED_PEOPLE_MIN,
+        FLUSH_WINDOW_MU_RANGE,
+        parse_args,
+        sample_scenario_setup,
+    )
+
+    _, grids, fluid = smoke_room()
+    cfg = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
+    setup = sample_scenario_setup(np.random.default_rng(7), cfg, grids, fluid)
+    assert float(setup.n_people[0]) == 0.0
+    assert bool((setup.window_mus[0] == 0.0).all())
+    assert bool((setup.window_mus[1] == 0.0).all())
+    assert float(setup.n_people[1]) >= CROWDED_PEOPLE_MIN
+    assert float(setup.n_people[2]) == 0.0
+    assert float(setup.window_mus[2].sum()) >= FLUSH_WINDOW_MU_RANGE[0]
+
+
 def test_make_scalar_batch_shapes_and_scenario_rows():
     from tests.scalars_support import smoke_room
     from training.train_scalars_pinn import (
@@ -165,7 +185,9 @@ def test_make_scalar_batch_shapes_and_scenario_rows():
     assert 460.0 < batch.wall_area < 500.0
     assert float(batch.setup.n_people[0]) == 0.0
     assert bool(torch.all(batch.setup.window_mus[1] == 0.0))
-    assert 25.0 <= float(batch.setup.n_people[1]) <= 40.0
+    from training.train_scalars_pinn import CROWDED_PEOPLE_MIN
+
+    assert CROWDED_PEOPLE_MIN <= float(batch.setup.n_people[1]) <= 40.0
     assert bool(torch.equal(batch.setup.active_mask[0], torch.zeros(40)))
     assert torch.allclose(
         batch.setup.active_mask.sum(dim=1), batch.setup.n_people, atol=1e-6
