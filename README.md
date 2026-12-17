@@ -18,7 +18,7 @@ uv sync
 Run any script with the environment's interpreter; activation is not necessary:
 
 ```bash
-.venv/bin/python training/rans_train.py --help
+uv run python training/rans_train.py --help
 ```
 
 ## Current model
@@ -34,13 +34,13 @@ The 3D RANS Navier–Stokes field of this room, conditioned on six window inlet 
 | `inference/14_inference_scalars.py` | autoregressive 5-minute scalar rollout from a flow + scalar checkpoint |
 
 ```bash
-.venv/bin/python training/rans_train.py --smoke          # 10 steps per stage, tiny grid and batch
-.venv/bin/python training/rans_train.py --tag baseline   # the real run (hours)
-.venv/bin/python training/train_rans_temperature.py --smoke
-.venv/bin/python training/train_rans_temperature.py --tag thermal
-.venv/bin/python training/train_scalars_pinn.py \
+uv run python training/rans_train.py --smoke          # 10 steps per stage, tiny grid and batch
+uv run python training/rans_train.py --tag baseline   # the real run (hours)
+uv run python training/train_rans_temperature.py --smoke
+uv run python training/train_rans_temperature.py --tag thermal
+uv run python training/train_scalars_pinn.py \
   --flow-checkpoint outputs/<date>/thermal/model_final.pth --smoke
-.venv/bin/python inference/14_inference_scalars.py \
+uv run python inference/14_inference_scalars.py \
   --flow-checkpoint outputs/<date>/thermal/model_final.pth \
   --scalars-checkpoint outputs/<date>/scalars_pinn/model_final.pth \
   --sensors-json sensors.json \
@@ -84,26 +84,26 @@ they are not developed further.
 ## Train a parked family
 
 ```bash
-.venv/bin/python training/old_protocols/01_train_steady.py
-.venv/bin/python training/old_protocols/03_finetune_initial_velocity.py \
+uv run python training/old_protocols/01_train_steady.py
+uv run python training/old_protocols/03_finetune_initial_velocity.py \
   --checkpoint outputs/2026-09-15/time_dependent/model_final.pth \
   --initial-velocity 0.0 -0.2 0.0 --iterations 3000 --lr 2e-4
-.venv/bin/python training/old_protocols/08_train_parametric_openings.py
-.venv/bin/python training/old_protocols/09_train_parametric_openings_finetune.py max_iters=60000
+uv run python training/old_protocols/08_train_parametric_openings.py
+uv run python training/old_protocols/09_train_parametric_openings_finetune.py max_iters=60000
 ```
 
 Guard the openings geometry and the probe contract before a long run:
 
 ```bash
-.venv/bin/python training/old_protocols/verify_openings_setup.py
-.venv/bin/python training/old_protocols/verify_wall_boundary.py
-.venv/bin/python training/old_protocols/verify_geometry_match.py
+uv run python training/old_protocols/verify_openings_setup.py
+uv run python training/old_protocols/verify_wall_boundary.py
+uv run python training/old_protocols/verify_geometry_match.py
 ```
 
 A smoke run is the cheap way to prove the pipeline before a night of compute:
 
 ```bash
-.venv/bin/python training/old_protocols/08_train_parametric_openings.py max_iters=2 snapshot_every=2 \
+uv run python training/old_protocols/08_train_parametric_openings.py max_iters=2 snapshot_every=2 \
   points.interior=500 points.walls=200 points.windows_per_window=60 \
   points.doors_per_door=60 points.ic=200
 ```
@@ -117,12 +117,12 @@ on a laptop.
 Each inference script takes `--checkpoint`. The full flag list is in `--help`.
 
 ```bash
-.venv/bin/python inference/08_inference_openings.py \
+uv run python inference/08_inference_openings.py \
   --checkpoint outputs/2026-11-30/parametric_openings_tanh_L6_W512/model_checkpoint_26000.pth \
   --probe-co2 700 700 700 750 800 750 700 700 700 \
   --window-velocities 1.2 1.2 0 0 1.2 0 \
   --door-velocities 0.5 0.5 --time 300 --resolution 24 --slice
-.venv/bin/python inference/10_inference_openings_occupancy.py \
+uv run python inference/10_inference_openings_occupancy.py \
   --checkpoint outputs/2026-12-07/openings_ventilation_tanh_L6_W412/model_checkpoint_31000.pth \
   --occupants 30 --probe-co2 700 700 700 750 800 750 700 700 700 \
   --window-velocities 1.2 1.2 0 0 1.2 0 \
@@ -141,10 +141,10 @@ repository's `digital_twin/checkpoints/` and register it there.
 ## Check a run
 
 ```bash
-python scripts/loss_trend.py outputs/<date>/<run>
-python scripts/eval_checkpoint.py outputs/<date>/<run>/model_checkpoint_24000.pth --occupants 30
-python scripts/verify_freeze.py SOURCE.pth FINE.pth
-python scripts/equation_audit.py outputs/<date>/<run>/model_final.pth --people 0
+uv run python scripts/loss_trend.py outputs/<date>/<run>
+uv run python scripts/eval_checkpoint.py outputs/<date>/<run>/model_checkpoint_24000.pth --occupants 30
+uv run python scripts/verify_freeze.py SOURCE.pth FINE.pth
+uv run python scripts/equation_audit.py outputs/<date>/<run>/model_final.pth --people 0
 ```
 
 `equation_audit.py` is the physicality gate for the parked families: it measures the five equations
@@ -186,10 +186,10 @@ Open `inference/flow.pvd` in ParaView and press play to watch training, or load 
 exist so a snapshot can be read without knowing the non-dimensionalisation.
 
 ```bash
-.venv/bin/python training/rans_train.py --smoke          # 4 x 10 steps, 96x64x32, ~3 min
-.venv/bin/python training/rans_train.py --dry-run        # geometry, mask and the setup figure only
-.venv/bin/python training/rans_train.py --tag baseline   # the real schedule: 30 000 steps
-.venv/bin/python training/rans_train.py --resume outputs/<date>/<tag>/model_latest.pth
+uv run python training/rans_train.py --smoke          # 4 x 10 steps, 96x64x32, ~3 min
+uv run python training/rans_train.py --dry-run        # geometry, mask and the setup figure only
+uv run python training/rans_train.py --tag baseline   # the real schedule: 30 000 steps
+uv run python training/rans_train.py --resume outputs/<date>/<tag>/model_latest.pth
 ```
 
 Four stages, each with a **fresh** optimiser, scheduler and balancer: three transient windows over
@@ -200,7 +200,7 @@ field at the end of window `m` — never the live model, or the join loss shrink
 ## Tests
 
 ```bash
-.venv/bin/python -m pytest -q
+uv run pytest -q
 ```
 
 ## Documents
