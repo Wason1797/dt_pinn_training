@@ -251,3 +251,26 @@ def test_sample_parameters_includes_a_low_speed_buoyant_row():
     open_rows = params[:, :6].sum(axis=1) > 0.0
     isothermal = params[:, 6] == params[:, 7]
     assert (open_rows & isothermal).any()
+
+
+def test_scalar_initial_sampling_covers_2000_ppm_wet():
+    module = train_scalars_pinn
+    coeffs = module.sample_scenario_coefficients(np.random.default_rng(0), 2000)
+    c_dry = coeffs[:, 0, 0]
+    x_h2o = coeffs[:, 1, 0]
+    c_wet = c_dry * (1.0 - x_h2o)
+    lo_c, hi_c = module.SCENARIO_CO2_WET_PPM_RANGE
+    lo_t, hi_t = module.SCENARIO_TEMP_C_RANGE
+    lo_rh, hi_rh = module.SCENARIO_RH_PCT_RANGE
+    assert c_wet.min() < lo_c + 0.05 * (hi_c - lo_c)
+    assert c_wet.max() > hi_c - 0.05 * (hi_c - lo_c)
+    assert float(coeffs[:, 2, 0].min()) < lo_t + 0.5
+    assert float(coeffs[:, 2, 0].max()) > hi_t - 0.5
+    assert (
+        float(x_h2o.min())
+        < float(module.rh_to_xh2o_np(np.array(lo_t), np.array(lo_rh))) * 1.5
+    )
+    assert (
+        float(x_h2o.max())
+        > float(module.rh_to_xh2o_np(np.array(hi_t), np.array(hi_rh))) * 0.5
+    )

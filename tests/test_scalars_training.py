@@ -127,9 +127,12 @@ def test_sampled_initial_fields_stay_physical():
             )
         )
     stacked = torch.cat(values, dim=0)
-    assert float(stacked[:, 0].min()) > 400.0 and float(stacked[:, 0].max()) < 2100.0
-    assert float(stacked[:, 1].min()) > 0.003 and float(stacked[:, 1].max()) < 0.02
-    assert float(stacked[:, 2].min()) > 8.0 and float(stacked[:, 2].max()) < 36.0
+    assert float(stacked[:, 0].min()) > 220.0
+    assert float(stacked[:, 0].max()) < 2600.0
+    assert float(stacked[:, 1].min()) > 0.0015
+    assert float(stacked[:, 1].max()) < 0.04
+    assert float(stacked[:, 2].min()) > 8.0
+    assert float(stacked[:, 2].max()) < 36.0
 
 
 def test_make_scalar_batch_shapes_and_scenario_rows():

@@ -475,23 +475,33 @@ class ModuleAReconstructor:
         return self.evaluate(self.fit(readings), query_coords_m)
 
 
-def sample_scenario_coefficients(rng: np.random.Generator, count: int) -> np.ndarray:
-    """(count, 3, 12) physical Phi_0 coefficients inside the documented bounds.
+SCENARIO_CO2_WET_PPM_RANGE = (400.0, 2000.0)
+SCENARIO_RH_PCT_RANGE = (25.0, 80.0)
+SCENARIO_TEMP_C_RANGE = (16.0, 30.0)
+# per field: (beta1_abs, w_abs, alpha0_abs, alpha1_abs, alpha2_abs, az_abs)
+SCENARIO_PERTURBATION_RANGES = (
+    (25.0, 35.0, 15.0, 15.0, 15.0, 30.0),
+    (5e-4, 4e-4, 3e-4, 3e-4, 3e-4, 4e-4),
+    (0.5, 0.8, 0.4, 0.4, 0.4, 1.0),
+)
 
+
+def sample_scenario_coefficients(rng: np.random.Generator, count: int) -> np.ndarray:
+    """(count, 3, 12) physical Phi_0 coefficients across the indoor envelope.
+
+    Wet CO2 400..2000 ppm, RH 25..80 %, temperature 16..30 C; x_H2O is derived from
+    temperature and RH with the Magnus relation, and C_dry = C_wet / (1 - x_H2O).
     Column order per field: beta0, beta1, w_1..w_6, alpha0, alpha1, alpha2, alpha_z.
-    Bounds keep the field in a physically plausible range: C_dry within
-    [~500, 2400] ppm, x_H2O within [~0.004, 0.02], T within [~11, 33] C; the
-    occupancy blobs added in Phase 5 stay inside those ranges too.
     """
     out = np.zeros((count, 3, 12), dtype=np.float64)
-    # (mean_low, mean_high, beta1_abs, w_abs, alpha0_abs, alpha1_abs, alpha2_abs, az_abs)
-    ranges = (
-        (900.0, 1500.0, 25.0, 35.0, 15.0, 15.0, 15.0, 30.0),
-        (0.009, 0.014, 5e-4, 4e-4, 3e-4, 3e-4, 3e-4, 4e-4),
-        (18.0, 26.0, 0.5, 0.8, 0.4, 0.4, 0.4, 1.0),
-    )
-    for field, (lo, hi, b1, w, a0, a1, a2, az) in enumerate(ranges):
-        out[:, field, 0] = rng.uniform(lo, hi, count)
+    t_mean = rng.uniform(*SCENARIO_TEMP_C_RANGE, count)
+    rh_mean = rng.uniform(*SCENARIO_RH_PCT_RANGE, count)
+    x_mean = rh_to_xh2o_np(t_mean, rh_mean)
+    c_wet_mean = rng.uniform(*SCENARIO_CO2_WET_PPM_RANGE, count)
+    c_dry_mean = c_wet_mean / (1.0 - x_mean)
+    means = (c_dry_mean, x_mean, t_mean)
+    for field, (b1, w, a0, a1, a2, az) in enumerate(SCENARIO_PERTURBATION_RANGES):
+        out[:, field, 0] = means[field]
         out[:, field, 1] = rng.uniform(-b1, b1, count)
         out[:, field, 2:8] = rng.uniform(-w, w, (count, 6))
         out[:, field, 8] = rng.uniform(-a0, a0, count)
