@@ -3550,12 +3550,11 @@ def make_batch(
         points = np.concatenate([sampled.points, anchors], axis=0)[
             : int(config.n_interior)
         ]
-        # shuffled so the anchors spread across every interior chunk of accumulate_step: a block of
-        # anchors at the end of the batch lands entirely in the last chunk, which then dominates
-        # that chunk's share of the gradient
-        rng.shuffle(points, axis=0)
     else:
-        points = sampled.points
+        points = sampled.points.copy()
+    # Always shuffle so every mu/param row in stages 1-4 sees all strata
+    # (bulk/jet/door/edge), not one geometric region per mu vector.
+    rng.shuffle(points, axis=0)
 
     # tau is a coordinate, not a constant. Pinning the interior to tau = 0.5 supervised the transient
     # PDE at one instant only, while the IC handoff, every snapshot and every audit query tau = 1 --
@@ -3666,6 +3665,7 @@ def make_batch(
         ic_points = sample_interior(
             config.n_ic, grids.mask, fluid, geometry, rng
         ).points
+        rng.shuffle(ic_points, axis=0)
         ic_mu = (
             _tile_mu(mu, len(ic_points))
             if stage.parameterised
