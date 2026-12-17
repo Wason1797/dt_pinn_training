@@ -1387,6 +1387,16 @@ def assert_patch_is_open(
     return numbers
 
 
+LOW_SPEED_MU_RANGE = (0.01, 1.0)
+LOW_SPEED_BUOYANT_MIN_SPARSE_ROWS = 2
+LOW_SPEED_BUOYANT_MU_RANGE = (0.03, 0.15)
+LOW_SPEED_BUOYANT_ROOM_RANGE = (0.2, 0.8)
+LOW_SPEED_BUOYANT_DELTA_RANGE = (0.3, 0.6)
+# np.random.Generator.integers uses an exclusive upper bound: 1..2 windows.
+LOW_SPEED_BUOYANT_WINDOW_COUNT_BOUNDS = (1, 3)
+OPEN_ISOTHERMAL_MIN_SOBOL_ROWS = 2
+
+
 def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     """(n, 8) in [0, 1]^8: [mu_1..mu_6, theta_in, theta_room].
 
@@ -1409,13 +1419,31 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     sobol = (
         engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 8))
     )
+    if n_sobol >= OPEN_ISOTHERMAL_MIN_SOBOL_ROWS:
+        # Open-window isothermal anchor so isothermal_residual supervises A12 (mu > 0)
+        sobol[0, 6] = sobol[0, 7]
 
     sparse = np.zeros((n_sparse, 8))
     for row in range(n_sparse):
         active = 1 if row % 2 == 0 else int(rng.integers(2, 4))
         chosen = rng.choice(6, size=active, replace=False)
-        sparse[row, chosen] = np.exp(rng.uniform(np.log(0.01), 0.0, size=active))
+        sparse[row, chosen] = np.exp(
+            rng.uniform(np.log(LOW_SPEED_MU_RANGE[0]), 0.0, size=active)
+        )
         sparse[row, 6:8] = rng.random(2)
+
+    if n_sparse >= LOW_SPEED_BUOYANT_MIN_SPARSE_ROWS:
+        sparse[0, :] = 0.0
+        count = int(rng.integers(*LOW_SPEED_BUOYANT_WINDOW_COUNT_BOUNDS))
+        chosen = rng.choice(6, size=count, replace=False)
+        sparse[0, chosen] = rng.uniform(*LOW_SPEED_BUOYANT_MU_RANGE, size=count)
+        t_room = float(rng.uniform(*LOW_SPEED_BUOYANT_ROOM_RANGE))
+        # Pick the direction with headroom so clipping cannot shrink the contrast.
+        sign = 1.0 if t_room <= 0.5 else -1.0
+        span = rng.uniform(*LOW_SPEED_BUOYANT_DELTA_RANGE)
+        t_in = float(np.clip(t_room + sign * span, 0.0, 1.0))
+        sparse[0, 6] = t_in
+        sparse[0, 7] = t_room
 
     anchor = np.zeros((n_anchor, 8))
     if n_anchor > 0:
@@ -2509,16 +2537,13 @@ def laplacian_from_jacobian(jac: torch.Tensor, coords: torch.Tensor) -> torch.Te
     return torch.stack(rows, dim=1)
 
 
-QUIESCENT_DELTA = 0.02
+QUIESCENT_DELTA = 0.004
 """Width of the inlet-activity gate, in units of the summed parameter vector.
 
-``psi(mu) = tanh(sum(mu) / QUIESCENT_DELTA)`` is exactly 0 at ``mu = 0`` -- which is what audit A3
-measures, a shut room must be identically still rather than nearly still -- 0.987 at a single window
-opened to mu = 0.05, and 1 - 5e-22 at any window at mu = 0.5. It is a function of mu alone, so it
-costs no autograd pass and no spatial evaluation.
-
-0.02 rather than 0.05: at 0.05 a single window at 5 % open is attenuated to 0.762, a 24 % bias in the
-weakest flow the parameter box can ask for.
+``psi(mu) = tanh(sum(mu) / QUIESCENT_DELTA)`` is exactly 0 at ``mu = 0`` -- audit A3 --
+and 0.987 at a single window opened to ``mu = 0.01``, the weakest sparse draw. The old
+value 0.02 attenuated mu = 0.01 by 54 %, inflating the learned velocity by 2.16x and
+damping low-speed inlet temperature.
 """
 
 

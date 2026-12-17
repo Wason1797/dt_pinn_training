@@ -218,3 +218,36 @@ def test_scalar_losses_reduce_thermal_bounds_and_isothermal_terms():
     )
     assert abs(float(losses["thermal_bounds"]) - (0.01 + 0.0) / 2.0) < 1e-12
     assert abs(float(losses["isothermal"]) - (0.0025 + 0.0) / 2.0) < 1e-12
+
+
+def test_thermal_quiescent_gate_keeps_low_speed_transport():
+    module = train_rans_temperature
+    zero = module.quiescent_gate(torch.zeros(1, 6))
+    assert float(zero) == 0.0
+    low = torch.zeros(1, 6)
+    low[0, 0] = module.LOW_SPEED_MU_RANGE[0]
+    gate = float(module.quiescent_gate(low))
+    assert gate > 0.98
+
+
+def test_sample_parameters_includes_a_low_speed_buoyant_row():
+    module = train_rans_temperature
+    for seed in range(5):
+        params = module.sample_parameters(8, np.random.default_rng(seed))
+        active = params[:, :6] > 0.0
+        counts = active.sum(axis=1)
+        mu_min, mu_max = module.LOW_SPEED_BUOYANT_MU_RANGE
+        in_range = np.all(
+            (~active) | ((params[:, :6] >= mu_min) & (params[:, :6] <= mu_max)),
+            axis=1,
+        )
+        low_count = (counts >= 1) & (
+            counts < module.LOW_SPEED_BUOYANT_WINDOW_COUNT_BOUNDS[1]
+        )
+        delta = np.abs(params[:, 6] - params[:, 7])
+        buoyant = delta >= module.LOW_SPEED_BUOYANT_DELTA_RANGE[0]
+        assert (low_count & in_range & buoyant).any()
+    params = module.sample_parameters(8, np.random.default_rng(0))
+    open_rows = params[:, :6].sum(axis=1) > 0.0
+    isothermal = params[:, 6] == params[:, 7]
+    assert (open_rows & isothermal).any()
