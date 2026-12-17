@@ -50,10 +50,10 @@ def test_scalar_config_defaults_and_smoke_overrides():
     assert (cfg.stage2_lr_start, cfg.stage2_lr_end) == (5e-4, 2.5e-5)
     assert (cfg.rar_every, cfg.rar_pool, cfg.rar_fraction) == (1000, 12000, 0.15)
     assert (cfg.floor_pde, cfg.floor_window, cfg.floor_bc, cfg.floor_global) == (
-        2.0,
-        4.0,
-        1.5,
-        3.0,
+        0.5,
+        1.0,
+        0.5,
+        1.0,
     )
     smoke = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
     assert smoke.max_iters == 2 and smoke.grid_dims == (96, 64, 32)
@@ -246,8 +246,20 @@ def test_twelve_loss_keys_are_finite_with_gradients(tmp_path):
     assert grads and any(float(g.abs().sum()) > 0.0 for g in grads)
     floors = balancer_floors(cfg)
     assert set(floors) == set(SCALAR_LOSS_KEYS)
-    assert floors["pde_co2"] == 2.0 and floors["win_temp"] == 4.0
-    assert floors["energy_glob"] == 3.0 and floors["bc_h2o"] == 1.5
+    assert floors["pde_co2"] == 0.5 and floors["win_temp"] == 1.0
+    assert floors["energy_glob"] == 1.0 and floors["bc_h2o"] == 0.5
+
+
+def test_scalar_balancer_floors_sum_below_the_term_count():
+    from training.train_scalars_pinn import (
+        SCALAR_LOSS_KEYS,
+        balancer_floors,
+        parse_args,
+    )
+
+    cfg = parse_args(["--flow-checkpoint", "f.pth"])
+    floors = balancer_floors(cfg)
+    assert sum(floors.values()) < len(SCALAR_LOSS_KEYS)
 
 
 def test_stage_plan_and_cosine_schedule():

@@ -898,6 +898,11 @@ def robin_temp_residual(
     ) / float(delta_temp)
 
 
+GLOBAL_CONSERVATION_SCALE_FLOOR = 1.0
+EMPTY_ROOM_PEOPLE = 0.0
+OPEN_WINDOW_MIN_INFLOW_M3_S = 0.0
+
+
 def global_conservation_residual(
     mean_dphi_dt: torch.Tensor,
     n_people: torch.Tensor,
@@ -906,21 +911,27 @@ def global_conservation_residual(
     wall_loss: torch.Tensor,
     volume_m3: float,
     delta_phi: float,
+    q_in_m3_s: torch.Tensor | None = None,
+    t_ref: float = HORIZON_S,
 ) -> torch.Tensor:
-    """(B,) room-mean balance: V<dphi/dt> - N q - window_exchange + wall_loss.
-
-    ``window_exchange`` = sum_k A_k <u_in,+ (phi_in - phi_bar)> (negative when the
-    room is dirtier than the inflow); ``wall_loss`` = A_wall * gamma_wall *
-    (T_bar - T_wall) for temperature and 0 for the conserved scalars. Door outflow
-    is not a separate term: the window exchange already carries the net flux, and
-    adding both double counted (see the verdict table).
-    """
-    return (
-        volume_m3 * mean_dphi_dt
-        - n_people * float(source_rate)
-        - window_exchange
-        + wall_loss
+    """(B,) dimensionless room-mean balance, normalized by max(1, t_ref * Q_in / V)."""
+    raw = (
+        t_ref * mean_dphi_dt
+        - (t_ref / volume_m3)
+        * (n_people * float(source_rate) + window_exchange - wall_loss)
     ) / float(delta_phi)
+    if q_in_m3_s is not None:
+        scale = torch.clamp(
+            (t_ref / volume_m3) * q_in_m3_s, min=GLOBAL_CONSERVATION_SCALE_FLOOR
+        ).detach()
+        raw = raw / scale
+    return raw
+
+
+DEFAULT_SCALAR_FLOOR_PDE = 0.5
+DEFAULT_SCALAR_FLOOR_WINDOW = 1.0
+DEFAULT_SCALAR_FLOOR_BC = 0.5
+DEFAULT_SCALAR_FLOOR_GLOBAL = 1.0
 
 
 @dataclass(frozen=True)
@@ -953,10 +964,10 @@ class ScalarConfig:
     rar_every: int = 1000
     rar_pool: int = 12000
     rar_fraction: float = 0.15
-    floor_pde: float = 2.0
-    floor_window: float = 4.0
-    floor_bc: float = 1.5
-    floor_global: float = 3.0
+    floor_pde: float = DEFAULT_SCALAR_FLOOR_PDE
+    floor_window: float = DEFAULT_SCALAR_FLOOR_WINDOW
+    floor_bc: float = DEFAULT_SCALAR_FLOOR_BC
+    floor_global: float = DEFAULT_SCALAR_FLOOR_GLOBAL
     balance_alpha: float = 0.95
     balance_beta: float = 0.99
     balance_enabled: bool = True
@@ -1764,6 +1775,7 @@ def compute_loss_terms(
             blobs_a,
         )[:, 2].mean()
         wall_loss_t = total_wall_area * GAMMA_WALL * (t_wall - setup.t_room_c[index])
+        q_in_g = (window_areas_t * u_in_g[:, 0]).sum().reshape(1)
         for field in range(3):
             wall_loss = wall_loss_t if field == 2 else torch.zeros_like(wall_loss_t)
             residual_glob = global_conservation_residual(
@@ -1774,6 +1786,7 @@ def compute_loss_terms(
                 wall_loss.reshape(1),
                 volume,
                 FIELD_DELTAS[field],
+                q_in_m3_s=q_in_g,
             )
             key = (
                 "mass_co2"
@@ -1782,7 +1795,19 @@ def compute_loss_terms(
                 if field == 1
                 else "energy_glob"
             )
-            collected[key].append(residual_glob.abs().mean())
+            penalty = residual_glob.abs().mean()
+            if (
+                float(setup.n_people[index]) == EMPTY_ROOM_PEOPLE
+                and float(q_in_g) > OPEN_WINDOW_MIN_INFLOW_M3_S
+            ):
+                phi0_mean = setup.coefficients[index, field, 0]
+                phi_lo = torch.minimum(phi0_mean, phi_in_all[field][index])
+                phi_hi = torch.maximum(phi0_mean, phi_in_all[field][index])
+                penalty = penalty + (
+                    F.relu(phi_lo - room_mean_phi[field])
+                    + F.relu(room_mean_phi[field] - phi_hi)
+                ) / float(FIELD_DELTAS[field])
+            collected[key].append(penalty)
     return {key: torch.stack(values).mean() for key, values in collected.items()}
 
 

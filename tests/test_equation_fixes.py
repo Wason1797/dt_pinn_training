@@ -274,3 +274,70 @@ def test_scalar_initial_sampling_covers_2000_ppm_wet():
         float(x_h2o.max())
         > float(module.rh_to_xh2o_np(np.array(hi_t), np.array(hi_rh))) * 0.5
     )
+
+
+def test_scalar_closed_room_analytic_conservation():
+    module = train_scalars_pinn
+    volume = 415.0
+    n_people = 30.0
+    expected = module.closed_room_expected_delta(
+        int(n_people), module.HORIZON_S, volume
+    )
+    sources = (module.SOURCE_CO2, module.SOURCE_H2O, module.SOURCE_HEAT)
+    deltas = (module.DELTA_C_PPM, module.DELTA_X, module.DELTA_T_C)
+    exp_vals = (expected["co2_ppm"], expected["x_h2o"], expected["temp_c"])
+    for src, delta, dphi in zip(sources, deltas, exp_vals):
+        dphi_dtau = torch.tensor([[dphi]], dtype=torch.float64)
+        zeros3 = torch.zeros((1, 3), dtype=torch.float64)
+        d_eff = torch.tensor([[1e-3]], dtype=torch.float64)
+        src_density = torch.tensor([[n_people * src / volume]], dtype=torch.float64)
+        l_ref = _dummy_scales().l_ref
+        r_cdr = module.cdr_residual(
+            dphi_dtau,
+            zeros3,
+            zeros3,
+            zeros3,
+            d_eff,
+            d_eff,
+            src_density,
+            delta,
+            l_ref,
+        )
+        assert float(r_cdr.abs()) < 1e-9
+        r_glob = module.global_conservation_residual(
+            mean_dphi_dt=torch.tensor([dphi / module.HORIZON_S], dtype=torch.float64),
+            n_people=torch.tensor([n_people], dtype=torch.float64),
+            source_rate=src,
+            window_exchange=torch.tensor([0.0], dtype=torch.float64),
+            wall_loss=torch.tensor([0.0], dtype=torch.float64),
+            volume_m3=volume,
+            delta_phi=delta,
+            q_in_m3_s=torch.tensor([0.0], dtype=torch.float64),
+        )
+        assert abs(float(r_glob)) < 1e-9
+
+
+def test_global_conservation_normalization_balances_open_and_closed():
+    module = train_scalars_pinn
+    volume = 415.0
+    closed = module.global_conservation_residual(
+        mean_dphi_dt=torch.tensor([0.0]),
+        n_people=torch.tensor([30.0]),
+        source_rate=module.SOURCE_CO2,
+        window_exchange=torch.tensor([0.0]),
+        wall_loss=torch.tensor([0.0]),
+        volume_m3=volume,
+        delta_phi=module.DELTA_C_PPM,
+        q_in_m3_s=torch.tensor([0.0]),
+    )
+    open_residual = module.global_conservation_residual(
+        mean_dphi_dt=torch.tensor([0.0]),
+        n_people=torch.tensor([0.0]),
+        source_rate=module.SOURCE_CO2,
+        window_exchange=torch.tensor([-10_000.0]),
+        wall_loss=torch.tensor([0.0]),
+        volume_m3=volume,
+        delta_phi=module.DELTA_C_PPM,
+        q_in_m3_s=torch.tensor([10.0]),
+    )
+    assert abs(float(open_residual)) / abs(float(closed)) < 10.0
