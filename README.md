@@ -23,21 +23,34 @@ Run any script with the environment's interpreter; activation is not necessary:
 
 ## Current model
 
-One self-contained trainer and one inference script, for the 3D RANS Navier–Stokes field of this room
-conditioned on six window inlet speeds over `t ∈ [0, 300] s`:
+The 3D RANS Navier–Stokes field of this room, conditioned on six window inlet speeds over
+`t ∈ [0, 300] s`, with a temperature field and the CO₂/moisture scalars on top:
 
 | Script | Role |
 | --- | --- |
-| `training/rans_train.py` | geometry → distance grids → fluid volume → Network (6×256 MFN) → residuals → losses → training loop |
-| `inference/rans_inference.py` | checkpoint → interior grid → `.vtu`/`.pvd` for ParaView, plus point probes |
+| `training/rans_train.py` | airflow RANS: geometry → distance grids → fluid volume → FourierMLP (6×256) → residuals → losses → training loop; writes `inference/*.vtu` + `flow.pvd` |
+| `training/train_rans_temperature.py` | the same flow plus a temperature head and buoyancy coupling; `--warm-start` an airflow checkpoint |
+| `training/train_scalars_pinn.py` | CO₂, water vapour and temperature on a frozen thermal flow checkpoint (`--flow-checkpoint`, required) |
+| `inference/14_inference_scalars.py` | autoregressive 5-minute scalar rollout from a flow + scalar checkpoint |
 
 ```bash
-.venv/bin/python training/rans_train.py --smoke          # 20 steps per stage, tiny grid and batch
+.venv/bin/python training/rans_train.py --smoke          # 10 steps per stage, tiny grid and batch
 .venv/bin/python training/rans_train.py --tag baseline   # the real run (hours)
-.venv/bin/python inference/rans_inference.py \
-  --checkpoint outputs/<date>/baseline/model_final.pth \
-  --window-velocities 2.5 2.5 2.5 2.5 2.5 2.5 --time 300
+.venv/bin/python training/train_rans_temperature.py --smoke
+.venv/bin/python training/train_rans_temperature.py --tag thermal
+.venv/bin/python training/train_scalars_pinn.py \
+  --flow-checkpoint outputs/<date>/thermal/model_final.pth --smoke
+.venv/bin/python inference/14_inference_scalars.py \
+  --flow-checkpoint outputs/<date>/thermal/model_final.pth \
+  --scalars-checkpoint outputs/<date>/scalars_pinn/model_final.pth \
+  --sensors-json sensors.json \
+  --window-velocities 1.2 1.2 0 0 1.2 0 --outdoor-co2 420 --outdoor-temp 16 \
+  --outdoor-rh 45 --people 15,15,25 --resolution 24 --output-dir rollout/
 ```
+
+`--dry-run` builds the geometry and mask only; `--resume` continues a checkpoint's own stage
+exactly; `--warm-start` seeds a new run at stage 1 from another checkpoint's weights. There is no
+separate RANS inference script: the trainer writes its own `.vtu` snapshots (see below).
 
 A run writes `run_config.json`, `geometry_manifest.json`, `geometry_and_conditions.png`,
 `loss_history.csv`, `loss.png`, `model_latest.pth`, `model_final.pth`, `audit.json`, `launch.log` and
@@ -173,7 +186,7 @@ Open `inference/flow.pvd` in ParaView and press play to watch training, or load 
 exist so a snapshot can be read without knowing the non-dimensionalisation.
 
 ```bash
-.venv/bin/python training/rans_train.py --smoke          # 4 x 20 steps, 96x64x32, ~3 min
+.venv/bin/python training/rans_train.py --smoke          # 4 x 10 steps, 96x64x32, ~3 min
 .venv/bin/python training/rans_train.py --dry-run        # geometry, mask and the setup figure only
 .venv/bin/python training/rans_train.py --tag baseline   # the real schedule: 30 000 steps
 .venv/bin/python training/rans_train.py --resume outputs/<date>/<tag>/model_latest.pth
@@ -194,5 +207,7 @@ field at the end of window `m` — never the live model, or the join loss shrink
 
 * `training/old_protocols/docs/` — one page per parked family: inputs, equations, boundary conditions,
   loss terms, the function reference and the checkpoint contract.
+* `../dt_monitoring_server/docs/models/` — one concise HTML page per current family (protocol +
+  equations), built by that repo's `docs/build_model_docs.py`.
 * `.hermes/plans/` — the implementation plan of record for the current model, with every measured
   constant and the gate each one is pinned by.
