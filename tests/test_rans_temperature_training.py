@@ -190,6 +190,8 @@ def test_loss_keys_and_steady_stage_drop_both_ic_terms():
         "momentum_z",
         "continuity",
         "energy",
+        "thermal_bounds",
+        "isothermal",
         "windows",
         "windows_t",
         "doors",
@@ -205,7 +207,7 @@ def test_loss_keys_and_steady_stage_drop_both_ic_terms():
     steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
     assert "ic" in stage_keys(transient) and "ic_t" in stage_keys(transient)
     assert "ic" not in stage_keys(steady) and "ic_t" not in stage_keys(steady)
-    assert len(stage_keys(steady)) == 13
+    assert len(stage_keys(steady)) == 15
 
 
 def test_scalar_losses_include_thermal_terms_with_declared_norms():

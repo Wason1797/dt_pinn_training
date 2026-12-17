@@ -13,9 +13,7 @@ from training import rans_train, train_rans_temperature, train_scalars_pinn
 
 @lru_cache(maxsize=1)
 def _thermal_scene():
-    geometry = train_rans_temperature.load_geometry(
-        train_rans_temperature.GEOMETRY_DIR
-    )
+    geometry = train_rans_temperature.load_geometry(train_rans_temperature.GEOMETRY_DIR)
     scales = train_rans_temperature.reference_scales(
         geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0)
     )
@@ -120,9 +118,7 @@ def test_rans_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
         points=module.SampleConfig(n_points, 0, 0, n_points),
     )
     points = _two_strata(n_points)
-    params = np.array(
-        [[0.1, 0, 0, 0, 0, 0], [0.9, 0, 0, 0, 0, 0]], dtype=np.float64
-    )
+    params = np.array([[0.1, 0, 0, 0, 0, 0], [0.9, 0, 0, 0, 0, 0]], dtype=np.float64)
     monkeypatch.setattr(
         module,
         "sample_interior",
@@ -157,3 +153,68 @@ def test_rans_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
             selected = np.all(np.isclose(features[:, 4:], row), axis=1)
             assert np.isclose(xs[selected], left).any()
             assert np.isclose(xs[selected], right).any()
+
+
+def _dummy_scales() -> train_rans_temperature.Scales:
+    return train_rans_temperature.Scales(
+        centre=np.zeros(3),
+        l_ref=7.7355,
+        u_ref=12.510,
+        re_0=6.4e6,
+        u_max=5.0,
+        window_edges=(0.0, 15.0, 75.0, 300.0),
+        d_tau=(24.26, 97.03, 363.87),
+        ri_0=0.0488,
+    )
+
+
+def test_momentum_force_scale_amplifies_low_speed_buoyancy():
+    module = train_rans_temperature
+    scales = _dummy_scales()
+    features = torch.zeros((3, 12), dtype=torch.float64)
+    features[0, 4:10] = 0.9
+    features[1, 4] = 0.08
+    features[1, 10] = 1.0
+    features[1, 11] = 0.5
+    scale = module.momentum_force_scale(features, scales)
+    ref_inertia = (scales.u_max / scales.u_ref) ** 2
+    assert torch.isclose(scale[0], torch.tensor(1.0 * 0.9**2, dtype=torch.float64))
+    assert torch.isclose(
+        scale[2],
+        torch.tensor(
+            module.MOMENTUM_FORCE_SCALE_FLOOR / ref_inertia, dtype=torch.float64
+        ),
+    )
+    assert float(scale[0]) > float(scale[1]) > float(scale[2])
+    assert not scale.requires_grad
+
+
+def test_thermal_bounds_and_isothermal_penalties():
+    module = train_rans_temperature
+    theta_in = torch.tensor([[0.2], [0.6], [0.5], [0.8]])
+    theta_room = torch.tensor([[0.4], [0.4], [0.5], [0.8]])
+    theta = torch.tensor([[0.3], [0.7], [0.5], [0.75]])
+    bounds = module.thermal_bounds_residual(theta, theta_in, theta_room)
+    assert torch.allclose(bounds, torch.tensor([[0.0], [0.1], [0.0], [0.05]]))
+    iso = module.isothermal_residual(theta, theta_in, theta_room)
+    assert iso.shape == (2, 1)
+    assert torch.allclose(iso, torch.tensor([[0.0], [-0.05]]))
+
+
+def test_scalar_losses_reduce_thermal_bounds_and_isothermal_terms():
+    stage = train_rans_temperature.Stage(
+        "w1",
+        1,
+        1,
+        5e-4,
+        True,
+        True,
+        train_rans_temperature.SampleConfig(1, 1, 1, 1),
+    )
+    bounds = torch.tensor([[0.1], [0.0]], dtype=torch.float64)
+    iso = torch.tensor([[-0.05], [0.0]], dtype=torch.float64)
+    losses = train_rans_temperature.scalar_losses(
+        {"thermal_bounds": bounds, "isothermal": iso}, stage
+    )
+    assert abs(float(losses["thermal_bounds"]) - (0.01 + 0.0) / 2.0) < 1e-12
+    assert abs(float(losses["isothermal"]) - (0.0025 + 0.0) / 2.0) < 1e-12

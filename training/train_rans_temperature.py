@@ -45,6 +45,9 @@ OUTPUT_ROOT = REPO_ROOT / "outputs"
 
 log = logging.getLogger("rans")
 
+FLOOR_THERMAL_BOUNDS = 0.5
+FLOOR_ISOTHERMAL = 0.5
+
 
 @dataclass(frozen=True)
 class RunConfig:
@@ -67,6 +70,8 @@ class RunConfig:
     floor_energy: float = 2.0
     floor_windows_t: float = 4.0
     floor_walls_t: float = 1.0
+    floor_thermal_bounds: float = FLOOR_THERMAL_BOUNDS
+    floor_isothermal: float = FLOOR_ISOTHERMAL
     delta_wall: float = 0.12  # m, hard no-slip layer thickness
     delta_frame: float = 0.05  # m, inlet taper at the window frame
     # time horizon: three GEOMETRIC windows (section 2.4), one source of truth for every consumer
@@ -3117,6 +3122,8 @@ LossKey = Literal[
     "momentum_z",
     "continuity",
     "energy",
+    "thermal_bounds",
+    "isothermal",
     "windows",
     "windows_t",
     "doors",
@@ -3128,7 +3135,7 @@ LossKey = Literal[
     "ic",
     "ic_t",
 ]
-"""The fifteen term names, as a type: a bare ``str`` key is how a typo becomes a silent weight."""
+"""The seventeen term names, as a type: a bare ``str`` key is how a typo becomes a silent weight."""
 
 LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_x",
@@ -3136,6 +3143,8 @@ LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_z",
     "continuity",
     "energy",
+    "thermal_bounds",
+    "isothermal",
     "windows",
     "windows_t",
     "doors",
@@ -3164,6 +3173,8 @@ class Residuals(TypedDict, total=False):
     momentum: "torch.Tensor"  # (N, 3) dimensionless momentum residual
     continuity: "torch.Tensor"  # (N,)
     energy: "torch.Tensor"  # (N, 1) thermal transport residual
+    thermal_bounds: "torch.Tensor"  # (N, 1) maximum-principle violation
+    isothermal: "torch.Tensor"  # (K, 1) isothermal deviation
     windows: "torch.Tensor"  # (N, 3)
     windows_t: "torch.Tensor"  # (N, 1) window temperature target residual
     doors: "torch.Tensor"  # (N, 5): gauge, 3 velocity gradients, thermal gradient
@@ -3184,6 +3195,8 @@ class ScalarLosses(TypedDict, total=False):
     momentum_z: "torch.Tensor"
     continuity: "torch.Tensor"
     energy: "torch.Tensor"
+    thermal_bounds: "torch.Tensor"
+    isothermal: "torch.Tensor"
     windows: "torch.Tensor"
     windows_t: "torch.Tensor"
     doors: "torch.Tensor"
@@ -3276,6 +3289,8 @@ class StepRow(TypedDict, total=False):
     momentum_z: float
     continuity: float
     energy: float
+    thermal_bounds: float
+    isothermal: float
     windows: float
     windows_t: float
     doors: float
@@ -3328,6 +3343,10 @@ def scalar_losses(
         losses["continuity"] = residuals["continuity"].pow(2).mean()
     if "energy" in residuals:
         losses["energy"] = residuals["energy"].pow(2).mean()
+    if "thermal_bounds" in residuals:
+        losses["thermal_bounds"] = residuals["thermal_bounds"].pow(2).mean()
+    if "isothermal" in residuals:
+        losses["isothermal"] = residuals["isothermal"].pow(2).mean()
     if "windows" in residuals:
         # Squared, not L1. Measured in stage 4: `windows` fell 1.3x in 2 000 steps while the squared
         # terms fell 14-21x, because an L1 gradient has magnitude 1 whether an inlet is 0.05 or
@@ -3587,6 +3606,46 @@ def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
     return total
 
 
+MOMENTUM_FORCE_SCALE_FLOOR = 0.008  # raw force units (~0.05 * (u_max / u_ref) ** 2)
+ISOTHERMAL_TOLERANCE = 1e-6
+
+
+def momentum_force_scale(
+    features: torch.Tensor,
+    scales: Scales,
+    min_scale: float = MOMENTUM_FORCE_SCALE_FLOOR,
+) -> torch.Tensor:
+    """(N, 1) detached per-row force scale normalized to 1.0 at mu=1.0."""
+    ref_inertia = (float(scales.u_max) / float(scales.u_ref)) ** 2
+    mu_max = features[:, 4:10].amax(dim=1, keepdim=True)
+    inertia = (mu_max**2) * ref_inertia
+    buoyancy = float(scales.ri_0) * (features[:, 10:11] - features[:, 11:12]).abs()
+    raw = torch.maximum(
+        torch.maximum(inertia, buoyancy),
+        torch.full_like(inertia, float(min_scale)),
+    )
+    return (raw / ref_inertia).detach()
+
+
+def thermal_bounds_residual(
+    theta: torch.Tensor, theta_in: torch.Tensor, theta_room: torch.Tensor
+) -> torch.Tensor:
+    """(N, 1) maximum-principle violation outside [min(theta_in, theta_room), max(...)]."""
+    low = torch.minimum(theta_in, theta_room)
+    high = torch.maximum(theta_in, theta_room)
+    return F.relu(low - theta) + F.relu(theta - high)
+
+
+def isothermal_residual(
+    theta: torch.Tensor, theta_in: torch.Tensor, theta_room: torch.Tensor
+) -> torch.Tensor:
+    """(K, 1) deviation from theta_room on isothermal rows where theta_in == theta_room."""
+    iso_mask = (theta_in - theta_room).abs().reshape(-1) < ISOTHERMAL_TOLERANCE
+    if not iso_mask.any():
+        return torch.zeros((1, 1), dtype=theta.dtype, device=theta.device)
+    return theta[iso_mask] - theta_room[iso_mask]
+
+
 def interior_residuals(
     model: nn.Module,
     mask_module: FluidMask,
@@ -3605,20 +3664,23 @@ def interior_residuals(
     dt_tau = float(scales.dt_tau(stage.window - 1)) if stage.transient else None
     interior = evaluate(model, mask_module, features, scales, stage.transient)
     alpha_eff = _effective_diffusivity(interior, scales, stage.nu_floor)
+    mom = momentum_residual(
+        interior.uvw,
+        interior.pressure,
+        interior.coords,
+        _effective_viscosity(interior, scales, stage.nu_floor),
+        dt_tau=dt_tau,
+        du_dtau=interior.du_dtau,
+        jac=interior.jacobian,
+        lap=interior.laplacian,
+        theta=interior.theta,
+        theta_room=interior.theta_room,
+        ri_0=scales.ri_0,
+    )
+    force_scale = momentum_force_scale(features, scales)
+    theta_in = features[:, 10:11]
     return {
-        "momentum": momentum_residual(
-            interior.uvw,
-            interior.pressure,
-            interior.coords,
-            _effective_viscosity(interior, scales, stage.nu_floor),
-            dt_tau=dt_tau,
-            du_dtau=interior.du_dtau,
-            jac=interior.jacobian,
-            lap=interior.laplacian,
-            theta=interior.theta,
-            theta_room=interior.theta_room,
-            ri_0=scales.ri_0,
-        ),
+        "momentum": mom / force_scale,
         "continuity": continuity(interior),
         "energy": energy_residual(
             interior.uvw,
@@ -3631,6 +3693,12 @@ def interior_residuals(
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
+        ),
+        "thermal_bounds": thermal_bounds_residual(
+            interior.theta, theta_in, interior.theta_room
+        ),
+        "isothermal": isothermal_residual(
+            interior.theta, theta_in, interior.theta_room
         ),
     }
 
@@ -5965,6 +6033,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             "momentum_y": cfg.floor_momentum,
             "momentum_z": cfg.floor_momentum,
             "energy": cfg.floor_energy,
+            "thermal_bounds": cfg.floor_thermal_bounds,
+            "isothermal": cfg.floor_isothermal,
             "walls_t": cfg.floor_walls_t,
             "flux": cfg.floor_flux,
             "slab_flux": cfg.floor_slab_flux,
@@ -6118,7 +6188,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log.info(
                     "Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
                     "cont %.1e en %.1e | win %.1e wint %.1e door %.1e wallt %.1e "
-                    "seal %.1e flux %.1e slab %.1e dflux %.1e ic %.1e ict %.1e | "
+                    "tbnd %.1e iso %.1e seal %.1e flux %.1e slab %.1e dflux %.1e "
+                    "ic %.1e ict %.1e | "
                     "lr %.2e | %.2f s/step | ETA %s",
                     index + 1,
                     stage.label,
@@ -6134,6 +6205,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     row.get("windows_t", 0.0),
                     row.get("doors", 0.0),
                     row.get("walls_t", 0.0),
+                    row.get("thermal_bounds", 0.0),
+                    row.get("isothermal", 0.0),
                     row.get("sealed", 0.0),
                     row.get("flux", 0.0),
                     row.get("slab_flux", 0.0),
