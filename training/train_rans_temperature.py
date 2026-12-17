@@ -3220,7 +3220,7 @@ class Residuals(TypedDict, total=False):
 
 
 class ScalarLosses(TypedDict, total=False):
-    """The fifteen scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
+    """The seventeen scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
 
     momentum_x: "torch.Tensor"
     momentum_y: "torch.Tensor"
@@ -3353,7 +3353,7 @@ def _step_row(
 def scalar_losses(
     residuals: Residuals, stage: Stage, window_scale: float = 1.0
 ) -> TermTensors:
-    """The fifteen (or thirteen) numbers the optimiser sees, with stable keys.
+    """The seventeen (or fifteen) numbers the optimiser sees, with stable keys.
 
     Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
     L1 norm over the three components (a boundary that is 0.1 m/s wrong everywhere must not be worth
@@ -3438,9 +3438,9 @@ class LossBalancer(Generic[BalancerKey]):
         beta: float = 0.99,
         temperature: float = 1.0,
         eps: float = 1e-12,
-        warmup_steps: int = BALANCER_WARMUP_STEPS,
         ref_floor: float = 1e-4,
         ratio_cap: float = 10.0,
+        warmup_steps: int = BALANCER_WARMUP_STEPS,
         enabled: bool = True,
         generator: torch.Generator | None = None,
         floors: Mapping[BalancerKey, float] | None = None,
@@ -4135,7 +4135,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
 
 
 def stage_keys(stage: Stage) -> List[LossKey]:
-    """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 15 -> 13."""
+    """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 17 -> 15."""
     return [key for key in LOSS_KEYS if key not in ("ic", "ic_t") or stage.transient]
 
 
