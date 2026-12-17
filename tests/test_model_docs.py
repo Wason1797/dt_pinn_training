@@ -142,3 +142,24 @@ def test_each_page_explains_its_symbols(tmp_path: Path) -> None:
         }
         for symbol in expected[name]:
             assert symbol in page, (name, symbol)
+
+
+def test_equations_render_as_mathml(tmp_path: Path) -> None:
+    pages = _pages(tmp_path)
+    for name in ("rans-flow.html", "rans-thermal.html", "coupled-scalars.html"):
+        page = pages[name]
+        blocks = [chunk.split("</div>", 1)[0] for chunk in page.split('class="eq"')[1:]]
+        assert blocks, name
+        for block in blocks:
+            assert "<math" in block, (name, block[:80])
+            assert "</math>" in block
+        assert "<mfrac>" in page, name
+
+
+def test_latex_converter_handles_fractions_accents_and_scripts() -> None:
+    module = _builder()
+    out = module.mathml(r"\frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} = 0")
+    assert out.startswith("<math")
+    assert "<mfrac>" in out
+    assert "<mover" in out
+    assert "<msub>" in out

@@ -38,6 +38,8 @@ th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;
 .eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 16px;
 margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;font-size:15.5px;line-height:1.9;
 overflow-x:auto}
+math{font-size:1.08em}
+.eq math{font-size:1.06em;padding:2px 0}
 .eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
 letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
 .note{border-left:3px solid var(--accent);background:var(--accent-soft);padding:9px 13px;
@@ -59,6 +61,188 @@ TWIN_STATUS = (
 class Command:
     line: str
     does: str
+
+
+GREEK = {
+    "alpha": "α",
+    "beta": "β",
+    "gamma": "γ",
+    "delta": "δ",
+    "Delta": "Δ",
+    "epsilon": "ε",
+    "theta": "θ",
+    "kappa": "κ",
+    "lambda": "λ",
+    "mu": "μ",
+    "nu": "ν",
+    "pi": "π",
+    "rho": "ρ",
+    "sigma": "σ",
+    "tau": "τ",
+    "phi": "φ",
+    "varphi": "φ",
+}
+
+OPERATORS = {
+    "partial": "∂",
+    "nabla": "∇",
+    "cdot": "·",
+    "times": "×",
+    "le": "≤",
+    "ge": "≥",
+    "in": "∈",
+    "to": "→",
+    "rightarrow": "→",
+    "approx": "≈",
+    "pm": "±",
+    "langle": "⟨",
+    "rangle": "⟩",
+}
+
+FUNCTIONS = ("max", "min", "tanh", "exp", "log", "sin", "cos")
+
+ACCENTS = {"tilde": "~", "hat": "^"}
+
+SPACES = {"quad": "1em", ",": "0.167em"}
+
+
+def _tokens(source: str) -> list[str]:
+    """Split LaTeX source into command tokens, numbers, letters and single symbols."""
+    tokens: list[str] = []
+    i = 0
+    while i < len(source):
+        ch = source[i]
+        if ch.isspace():
+            i += 1
+        elif ch == "\\":
+            j = i + 1
+            while j < len(source) and source[j].isalpha():
+                j += 1
+            if j == i + 1:
+                j = i + 2
+            tokens.append(source[i:j])
+            i = j
+        elif ch.isdigit():
+            j = i
+            while j < len(source) and (source[j].isdigit() or source[j] == "."):
+                j += 1
+            tokens.append(source[i:j])
+            i = j
+        else:
+            tokens.append(ch)
+            i += 1
+    return tokens
+
+
+class _Parser:
+    def __init__(self, tokens: list[str]) -> None:
+        self.tokens = tokens
+        self.i = 0
+
+    def sequence(self) -> str:
+        parts: list[str] = []
+        while self.i < len(self.tokens) and self.tokens[self.i] != "}":
+            parts.append(self.atom())
+        return "".join(parts)
+
+    def group(self) -> str:
+        if self.tokens[self.i] != "{":
+            return self.atom()
+        self.i += 1
+        inner = self.sequence()
+        self.i += 1
+        return f"<mrow>{inner}</mrow>"
+
+    def raw_group(self) -> str:
+        self.i += 1
+        parts: list[str] = []
+        while self.tokens[self.i] != "}":
+            parts.append(self.tokens[self.i].lstrip("\\"))
+            self.i += 1
+        self.i += 1
+        return "".join(parts)
+
+    def atom(self) -> str:
+        token = self.tokens[self.i]
+        self.i += 1
+        if token == "{":
+            inner = self.sequence()
+            self.i += 1
+            node = f"<mrow>{inner}</mrow>"
+        elif token.startswith("\\"):
+            node = self.command(token[1:])
+        elif token[0].isdigit():
+            node = f"<mn>{token}</mn>"
+        elif token.isalpha():
+            node = f"<mi>{token}</mi>"
+        else:
+            node = "<mo>" + token.replace("&", "&amp;").replace("<", "&lt;") + "</mo>"
+        sub = sup = None
+        while self.i < len(self.tokens) and self.tokens[self.i] in ("_", "^"):
+            kind = self.tokens[self.i]
+            self.i += 1
+            argument = self.group()
+            if kind == "_":
+                sub = argument
+            else:
+                sup = argument
+        if sub is not None and sup is not None:
+            node = f"<msubsup>{node}{sub}{sup}</msubsup>"
+        elif sub is not None:
+            node = f"<msub>{node}{sub}</msub>"
+        elif sup is not None:
+            node = f"<msup>{node}{sup}</msup>"
+        return node
+
+    def command(self, name: str) -> str:
+        if name == "frac":
+            return f"<mfrac>{self.group()}{self.group()}</mfrac>"
+        if name in ACCENTS:
+            return (
+                f'<mover accent="true">{self.group()}<mo>{ACCENTS[name]}</mo></mover>'
+            )
+        if name == "sqrt":
+            return f"<msqrt>{self.group()}</msqrt>"
+        if name == "mathrm":
+            return f'<mi mathvariant="normal">{self.raw_group()}</mi>'
+        if name == "mathbf":
+            return f'<mi mathvariant="bold">{self.raw_group()}</mi>'
+        if name == "text":
+            return f"<mtext>{self.raw_group()}</mtext>"
+        if name == "left" or name == "right":
+            delimiter = self.tokens[self.i]
+            self.i += 1
+            delimiter = delimiter.removeprefix("\\")
+            return f"<mo>{delimiter}</mo>"
+        if name in SPACES:
+            return f'<mspace width="{SPACES[name]}"/>'
+        if name in GREEK:
+            return f"<mi>{GREEK[name]}</mi>"
+        if name in OPERATORS:
+            return f"<mo>{OPERATORS[name]}</mo>"
+        if name in FUNCTIONS:
+            return f"<mi>{name}</mi>"
+        return f"<mi>{name}</mi>"
+
+
+def mathml(source: str, display: bool = True) -> str:
+    """LaTeX subset -> MathML markup (native in every modern browser, no assets)."""
+    parser = _Parser(_tokens(source))
+    body = parser.sequence()
+    attribute = ' display="block"' if display else ""
+    return f"<math{attribute}>{body}</math>"
+
+
+def with_inline_math(text: str) -> str:
+    """Replace each $...$ segment of a string with inline MathML."""
+    parts = text.split("$")
+    if len(parts) % 2 == 0:
+        raise ValueError(f"unbalanced $ in {text!r}")
+    out = [parts[0]]
+    for index in range(1, len(parts), 2):
+        out.append(mathml(parts[index], display=False))
+        out.append(parts[index + 1])
+    return "".join(out)
 
 
 @dataclass(frozen=True)
@@ -150,47 +334,53 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         equations=(
             Equation(
                 "1 &middot; continuity",
-                "&nabla;&#771;&middot;u&#771; = &part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub> = 0",
+                r"\nabla\cdot\tilde{\mathbf{u}} = "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} = 0",
             ),
             Equation(
                 "2 &middot; momentum (i = x, y, z; first term in transient windows only)",
-                "(1/&Delta;&tau;) &part;u&#771;<sub>i</sub>/&part;&tau; + "
-                "u&#771;<sub>j</sub> &part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + "
-                "&frac12; u&#771;<sub>i</sub> &part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub> + &part;p&#771;/&part;x&#771;<sub>i</sub> &minus; 2 "
-                "(&part;&nu;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) "
-                "S&#771;<sub>ij</sub> &minus; &nu;&#771;<sub>eff</sub> "
-                "(&part;&sup2;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub>&sup2; + "
-                "&part;/&part;x&#771;<sub>i</sub> (&part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub>)) = 0",
+                r"\frac{1}{\Delta\tau}\frac{\partial \tilde{u}_i}{\partial \tau} + "
+                r"\tilde{u}_j \frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} + "
+                r"\frac{1}{2}\tilde{u}_i \frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} + "
+                r"\frac{\partial \tilde{p}}{\partial \tilde{x}_i} - "
+                r"2 \frac{\partial \tilde{\nu}_{\mathrm{eff}}}{\partial \tilde{x}_j} "
+                r"\tilde{S}_{ij} - \tilde{\nu}_{\mathrm{eff}} \left( "
+                r"\frac{\partial^2 \tilde{u}_i}{\partial \tilde{x}_j^2} + "
+                r"\frac{\partial}{\partial \tilde{x}_i} "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} \right) = 0",
             ),
             Equation(
                 "3 &middot; strain and eddy viscosity",
-                "S&#771;<sub>ij</sub> = &frac12; (&part;u&#771;<sub>i</sub>/&part;"
-                "x&#771;<sub>j</sub> + &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)<br>"
-                "&nu;&#771;<sub>eff</sub> = 1/Re<sub>0</sub> + &nu;&#771;<sub>t</sub>, "
-                "&nu;&#771;<sub>t</sub> = 0.03874 |u&#771;|<sub>&epsilon;</sub> "
-                "l<sub>m</sub> / L_ref, l<sub>m</sub> = (H/10) tanh(0.41 d<sub>wall</sub> / "
-                "(H/10)), H = 3.136 m, &epsilon; = 1e-3",
+                r"\tilde{S}_{ij} = \frac{1}{2} \left( "
+                r"\frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} + "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_i} \right)",
             ),
             Equation(
-                "4 &middot; hard wall mask and quiescent gate (inside the forward pass)",
-                "u&#771; = &psi;(&mu;) &#8467;(x) &middot; raw_uvw; "
-                "&#8467;(x) = tanh(d<sub>wall</sub> / 0.12 m); "
-                "&psi;(&mu;) = tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02)",
+                "4 &middot; eddy viscosity (mixing-length closure)",
+                r"\tilde{\nu}_{\mathrm{eff}} = \frac{1}{\mathrm{Re}_0} + \tilde{\nu}_t, "
+                r"\quad \tilde{\nu}_t = 0.03874 \, |\tilde{u}|_{\epsilon} \, "
+                r"\frac{l_m}{L_{\mathrm{ref}}}, \quad "
+                r"l_m = \frac{H}{10} \tanh \left( 0.41 \frac{d_{\mathrm{wall}}}{H/10} \right), "
+                r"\quad H = 3.136\,\mathrm{m}, \quad \epsilon = 10^{-3}",
             ),
             Equation(
-                "5 &middot; window inlet (Dirichlet, normal to the aperture)",
-                "u&#771;<sub>win</sub> = (u_max/U_ref) &mu;<sub>k</sub> frame(x) ramp(&tau;) "
-                "n<sub>in</sub>; frame(x) = tanh(d<sub>edge</sub> / 0.05 m); "
-                "ramp(&tau;) = tanh(5&tau;) in window 1, 1 in windows 2-3 and steady",
+                "5 &middot; hard wall mask and quiescent gate (inside the forward pass)",
+                r"\tilde{\mathbf{u}} = \psi(\mu) \, \ell(x) \, \mathbf{u}_{\mathrm{raw}}, "
+                r"\quad \ell(x) = \tanh \left( \frac{d_{\mathrm{wall}}}{0.12\,\mathrm{m}} \right), "
+                r"\quad \psi(\mu) = \tanh \left( \frac{\sum_k \mu_k}{0.02} \right)",
             ),
             Equation(
-                "6 &middot; time windows and local time",
-                "&Delta;&tau; = (t<sub>hi</sub> &minus; t<sub>lo</sub>) U_ref / L_ref; "
-                "windows [0, 15], [15, 75], [75, 300] s &rarr; &Delta;&tau; = 24.26, 97.03, "
-                "363.86; steady stage has no transient term",
+                "6 &middot; window inlet (Dirichlet, normal to the aperture)",
+                r"\tilde{\mathbf{u}}_{\mathrm{win}} = \frac{u_{\max}}{U_{\mathrm{ref}}} \, "
+                r"\mu_k \, \mathrm{frame}(x) \, \mathrm{ramp}(\tau) \, \mathbf{n}_{\mathrm{in}}, "
+                r"\quad \mathrm{frame}(x) = \tanh \left( \frac{d_{\mathrm{edge}}}{0.05\,\mathrm{m}} \right), "
+                r"\quad \mathrm{ramp}(\tau) = \tanh(5\tau)",
+            ),
+            Equation(
+                "7 &middot; time windows and local time",
+                r"\Delta\tau = \frac{(t_{\mathrm{hi}} - t_{\mathrm{lo}}) \, U_{\mathrm{ref}}}"
+                r"{L_{\mathrm{ref}}}; \quad [0, 15],\ [15, 75],\ [75, 300]\,\mathrm{s} "
+                r"\;\to\; \Delta\tau = 24.26,\ 97.03,\ 363.86",
             ),
         ),
         symbols=(
@@ -501,80 +691,85 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         equations=(
             Equation(
                 "1 &middot; continuity",
-                "&nabla;&#771;&middot;u&#771; = &part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub> = 0",
+                r"\nabla\cdot\tilde{\mathbf{u}} = "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} = 0",
             ),
             Equation(
                 "2 &middot; momentum (i = x, y, z; transient term in windows 1-3 only, "
                 "buoyancy in z only)",
-                "(1/&Delta;&tau;) &part;u&#771;<sub>i</sub>/&part;&tau; + "
-                "u&#771;<sub>j</sub> &part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + "
-                "&frac12; u&#771;<sub>i</sub> &part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub> + &part;p&#771;/&part;x&#771;<sub>i</sub> &minus; 2 "
-                "(&part;&nu;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) "
-                "S&#771;<sub>ij</sub> &minus; &nu;&#771;<sub>eff</sub> "
-                "(&part;&sup2;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub>&sup2; + "
-                "&part;/&part;x&#771;<sub>i</sub> (&part;u&#771;<sub>j</sub>/&part;"
-                "x&#771;<sub>j</sub>)) &minus; Ri<sub>0</sub> (&theta; &minus; "
-                "&theta;<sub>room</sub>) &delta;<sub>iz</sub> = 0",
+                r"\frac{1}{\Delta\tau}\frac{\partial \tilde{u}_i}{\partial \tau} + "
+                r"\tilde{u}_j \frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} + "
+                r"\frac{1}{2}\tilde{u}_i \frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} + "
+                r"\frac{\partial \tilde{p}}{\partial \tilde{x}_i} - "
+                r"2 \frac{\partial \tilde{\nu}_{\mathrm{eff}}}{\partial \tilde{x}_j} "
+                r"\tilde{S}_{ij} - \tilde{\nu}_{\mathrm{eff}} \left( "
+                r"\frac{\partial^2 \tilde{u}_i}{\partial \tilde{x}_j^2} + "
+                r"\frac{\partial}{\partial \tilde{x}_i} "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} \right) - "
+                r"\mathrm{Ri}_0 (\theta - \theta_{\mathrm{room}}) \, \delta_{iz} = 0",
             ),
             Equation(
                 "3 &middot; strain and eddy viscosity",
-                "S&#771;<sub>ij</sub> = &frac12; (&part;u&#771;<sub>i</sub>/&part;"
-                "x&#771;<sub>j</sub> + &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)"
-                "<br>&nu;&#771;<sub>eff</sub> = 1/Re<sub>0</sub> + &nu;&#771;<sub>t</sub>, "
-                "&nu;&#771;<sub>t</sub> = 0.03874 |u&#771;|<sub>&epsilon;</sub> "
-                "l<sub>m</sub> / L_ref, l<sub>m</sub> = (H/10) tanh(0.41 d<sub>wall</sub> / "
-                "(H/10)), H = 3.136 m, &epsilon; = 1e-3",
+                r"\tilde{S}_{ij} = \frac{1}{2} \left( "
+                r"\frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} + "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_i} \right), "
+                r"\quad \tilde{\nu}_{\mathrm{eff}} = \frac{1}{\mathrm{Re}_0} + \tilde{\nu}_t, "
+                r"\quad \tilde{\nu}_t = 0.03874 \, |\tilde{u}|_{\epsilon} \, "
+                r"\frac{l_m}{L_{\mathrm{ref}}}",
             ),
             Equation(
-                "4 &middot; hard wall mask and quiescent gate (inside the forward pass)",
-                "u&#771; = &psi;(&mu;) &#8467;(x) &middot; raw_uvw; "
-                "&#8467;(x) = tanh(d<sub>wall</sub> / 0.12 m); "
-                "&psi;(&mu;) = tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02); "
-                "p&#771; is not masked",
+                "4 &middot; mixing length, wall mask and quiescent gate (inside the forward "
+                "pass)",
+                r"l_m = \frac{H}{10} \tanh \left( 0.41 \frac{d_{\mathrm{wall}}}{H/10} \right), "
+                r"\quad \tilde{\mathbf{u}} = \psi(\mu) \, \ell(x) \, \mathbf{u}_{\mathrm{raw}}, "
+                r"\quad \ell(x) = \tanh \left( \frac{d_{\mathrm{wall}}}{0.12\,\mathrm{m}} \right), "
+                r"\quad \psi(\mu) = \tanh \left( \frac{\sum_k \mu_k}{0.02} \right)",
             ),
             Equation(
                 "5 &middot; energy (temperature transport)",
-                "&part;&theta;/&part;&tau; / &Delta;&tau; + u&#771;<sub>j</sub> "
-                "&part;&theta;/&part;x&#771;<sub>j</sub> + &frac12; (&theta; &minus; "
-                "&theta;<sub>room</sub>) &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub> "
-                "&minus; (&part;&alpha;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) "
-                "&part;&theta;/&part;x&#771;<sub>j</sub> &minus; &alpha;&#771;<sub>eff</sub> "
-                "&part;&sup2;&theta;/&part;x&#771;<sub>j</sub>&sup2; = 0",
+                r"\frac{1}{\Delta\tau}\frac{\partial \theta}{\partial \tau} + "
+                r"\tilde{u}_j \frac{\partial \theta}{\partial \tilde{x}_j} + "
+                r"\frac{1}{2} (\theta - \theta_{\mathrm{room}}) "
+                r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} - "
+                r"\frac{\partial \tilde{\alpha}_{\mathrm{eff}}}{\partial \tilde{x}_j} "
+                r"\frac{\partial \theta}{\partial \tilde{x}_j} - "
+                r"\tilde{\alpha}_{\mathrm{eff}} "
+                r"\frac{\partial^2 \theta}{\partial \tilde{x}_j^2} = 0",
             ),
             Equation(
                 "6 &middot; thermal diffusivity",
-                "&alpha;&#771;<sub>eff</sub> = &alpha;&#771;<sub>lam</sub> + "
-                "&nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>, "
-                "&alpha;&#771;<sub>lam</sub> = &nu;&#771;<sub>lam</sub>/Pr<sub>lam</sub>, "
-                "Pr<sub>lam</sub> = 0.71, Pr<sub>turb</sub> = 0.85",
+                r"\tilde{\alpha}_{\mathrm{eff}} = \tilde{\alpha}_{\mathrm{lam}} + "
+                r"\frac{\tilde{\nu}_t}{\mathrm{Pr}_{\mathrm{turb}}}, \quad "
+                r"\tilde{\alpha}_{\mathrm{lam}} = "
+                r"\frac{\tilde{\nu}_{\mathrm{lam}}}{\mathrm{Pr}_{\mathrm{lam}}}, \quad "
+                r"\mathrm{Pr}_{\mathrm{lam}} = 0.71, \quad "
+                r"\mathrm{Pr}_{\mathrm{turb}} = 0.85",
             ),
             Equation(
                 "7 &middot; window inlet velocity (Dirichlet, normal to the aperture)",
-                "u&#771;<sub>win</sub> = (u_max/U_ref) &mu;<sub>k</sub> frame(x) ramp(&tau;) "
-                "n<sub>in</sub>; frame(x) = tanh(d<sub>edge</sub> / 0.05 m); "
-                "ramp(&tau;) = tanh(5&tau;) in window 1, 1 in windows 2-3 and steady",
+                r"\tilde{\mathbf{u}}_{\mathrm{win}} = \frac{u_{\max}}{U_{\mathrm{ref}}} \, "
+                r"\mu_k \, \mathrm{frame}(x) \, \mathrm{ramp}(\tau) \, \mathbf{n}_{\mathrm{in}}, "
+                r"\quad \mathrm{frame}(x) = \tanh \left( \frac{d_{\mathrm{edge}}}{0.05\,\mathrm{m}} \right), "
+                r"\quad \mathrm{ramp}(\tau) = \tanh(5\tau)",
             ),
             Equation(
                 "8 &middot; window inlet temperature (self-switching blend)",
-                "&theta;<sub>win</sub> = &gamma;<sub>k</sub> &theta;<sub>in</sub> + "
-                "(1 &minus; &gamma;<sub>k</sub>) &theta;<sub>room</sub>, "
-                "&gamma;<sub>k</sub> = tanh(drive &middot; ramp(&tau;)/0.02) frame(x); the "
-                "same frame taper gives &gamma;<sub>k</sub> = 0 on the sash and when shut",
+                r"\theta_{\mathrm{win}} = \gamma_k \theta_{\mathrm{in}} + "
+                r"(1 - \gamma_k) \theta_{\mathrm{room}}, \quad "
+                r"\gamma_k = \tanh \left( \frac{\mu_k \, \mathrm{ramp}(\tau)}{0.02} \right) "
+                r"\mathrm{frame}(x)",
             ),
             Equation(
                 "9 &middot; bounded temperature head",
-                "&theta; = 0.05 + 1.10 &middot; sigmoid(logit) &isin; (&minus;0.05, 1.05); "
-                "the head reads the first hidden layer and the nine parameter columns, so a "
-                "warm-started trunk begins at &theta; = &theta;<sub>room</sub>",
+                r"\theta = 0.05 + 1.10 \, \sigma(\mathrm{logit}) \in (-0.05, 1.05)",
             ),
             Equation(
                 "10 &middot; buoyancy number and time windows",
-                "Ri<sub>0</sub> = g &beta; &Delta;T L_ref / U_ref&sup2; (shipped value "
-                "0.0488); &Delta;&tau; = (t<sub>hi</sub> &minus; t<sub>lo</sub>) U_ref / "
-                "L_ref; windows [0, 15], [15, 75], [75, 300] s &rarr; &Delta;&tau; = 24.26, "
-                "97.03, 363.86; the steady stage has no transient term",
+                r"\mathrm{Ri}_0 = \frac{g \beta \, \Delta T \, L_{\mathrm{ref}}}"
+                r"{U_{\mathrm{ref}}^2} = 0.0488, \quad "
+                r"\Delta\tau = \frac{(t_{\mathrm{hi}} - t_{\mathrm{lo}}) \, U_{\mathrm{ref}}}"
+                r"{L_{\mathrm{ref}}}; \quad [0, 15],\ [15, 75],\ [75, 300]\,\mathrm{s} "
+                r"\;\to\; \Delta\tau = 24.26,\ 97.03,\ 363.86",
             ),
         ),
         symbols=(
@@ -990,49 +1185,62 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         equations=(
             Equation(
-                "1 &middot; scalar transport (per field &phi;: CO&#8322;, H&#8322;O, T)",
-                "&part;&phi;&#770;/&part;&tau; + (t<sub>ref</sub>/L<sub>ref</sub>) "
-                "u&#770;&middot;&nabla;&#771;&phi;&#770; &minus; "
-                "(t<sub>ref</sub>/L<sub>ref</sub>&sup2;) &nabla;&#771;&middot;(D&#770; "
-                "&nabla;&#771;&phi;&#770;) = t<sub>ref</sub> S&#770; + n<sub>people</sub> "
-                "S<sub>person</sub>&#770;, t<sub>ref</sub> = 300 s",
+                "1 &middot; scalar transport (per field: CO2, H2O, T)",
+                r"\frac{\partial \hat{\phi}}{\partial \tau} + "
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}} \, "
+                r"\tilde{\mathbf{u}} \cdot \nabla \hat{\phi} - "
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2} \, "
+                r"\nabla \cdot (\hat{\mathbf{D}} \nabla \hat{\phi}) = "
+                r"t_{\mathrm{ref}} \hat{S} + n_{\mathrm{people}} \hat{S}_{\mathrm{person}}, "
+                r"\quad t_{\mathrm{ref}} = 300\,\mathrm{s}",
             ),
             Equation(
-                "2 &middot; anisotropic diffusivity (vertical damping by Richardson number)",
-                "D&#770;<sub>par</sub> = (D<sub>mol</sub> + "
-                "&nu;<sub>t</sub>/Sc<sub>turb</sub>) / (L<sub>ref</sub>&sup2; U<sub>ref</sub>), "
-                "D&#770;<sub>z</sub> = D&#770;<sub>par</sub> / (1 + 5 max(0, Ri)), "
-                "Ri = (g/T<sub>v</sub>) (&part;T<sub>v</sub>/&part;z)/"
-                "((&part;u/&part;z)&sup2; + (&part;v/&part;z)&sup2; + 1e-4); "
-                "Sc<sub>turb</sub> = 0.70 for CO&#8322; and H&#8322;O, Pr<sub>turb</sub> = "
-                "0.85 for T",
+                "2 &middot; anisotropic diffusivity",
+                r"\hat{D}_{\mathrm{par}} = \frac{D_{\mathrm{mol}} + "
+                r"\nu_t / \mathrm{Sc}_{\mathrm{turb}}}"
+                r"{L_{\mathrm{ref}}^2 \, U_{\mathrm{ref}}}, \quad "
+                r"\hat{D}_z = \frac{\hat{D}_{\mathrm{par}}}{1 + 5 \max(0, \mathrm{Ri})}",
             ),
             Equation(
-                "3 &middot; window inlet (Danckwerts, self-switching)",
-                "(t<sub>ref</sub>/L<sub>ref</sub>) u<sub>n</sub> (&phi;&#770; &minus; "
-                "&phi;<sub>in</sub>&#770;) &minus; (t<sub>ref</sub>/L<sub>ref</sub>&sup2;) "
-                "D<sub>par</sub> &part;&phi;&#770;/&part;n = 0, u<sub>n</sub> = "
-                "max(0, u&middot;n<sub>in</sub>); a shut window reduces to zero flux",
+                "3 &middot; Richardson number (stable stratification damps vertical mixing)",
+                r"\mathrm{Ri} = \frac{g}{T_v} \, "
+                r"\frac{\partial T_v / \partial z}{(\partial u / \partial z)^2 + "
+                r"(\partial v / \partial z)^2 + 10^{-4}}",
             ),
             Equation(
-                "4 &middot; walls and doors",
-                "CO&#8322; and H&#8322;O: n&middot;&nabla;&#771;&phi;&#770; = 0. "
-                "Temperature: Robin wall, (t<sub>ref</sub>/L<sub>ref</sub>&sup2;) "
-                "&alpha;<sub>par</sub> &part;T/&part;n + (t<sub>ref</sub>/L<sub>ref</sub>) "
-                "&gamma;<sub>wall</sub> (T &minus; T<sub>wall</sub>) = 0, "
-                "&gamma;<sub>wall</sub> = h/(&rho; c<sub>p</sub>), h = 4 W/m&sup2;K",
+                "4 &middot; window inlet (Danckwerts, self-switching)",
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}} u_n "
+                r"(\hat{\phi} - \hat{\phi}_{\mathrm{in}}) - "
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2} D_{\mathrm{par}} "
+                r"\frac{\partial \hat{\phi}}{\partial n} = 0, \quad "
+                r"u_n = \max(0, \mathbf{u} \cdot \mathbf{n}_{\mathrm{in}})",
             ),
             Equation(
-                "5 &middot; room-mean conservation (global budget, per scenario)",
-                "t<sub>ref</sub> d&lt;&phi;&gt;/dt = (t<sub>ref</sub>/V) (n<sub>people</sub> "
-                "S<sub>person</sub> + Q<sub>win</sub>(&phi;<sub>in</sub> &minus; "
-                "&lt;&phi;&gt;) &minus; wall loss), V = 444.8 m&sup3;, normalised by "
-                "max(1, t<sub>ref</sub> Q<sub>in</sub>/V)",
+                "5 &middot; walls and door outlets, CO2 and H2O (zero normal flux)",
+                r"\mathbf{n} \cdot \nabla \hat{\phi} = 0",
             ),
             Equation(
-                "6 &middot; per-person sources",
-                "CO&#8322; 5.5 ppm&middot;m&sup3;/s, sensible heat 70 W, water vapour 50 g/h, "
-                "0 &le; n<sub>people</sub> &le; 40, at the seating spots",
+                "6 &middot; walls and door outlets, temperature (Robin condition)",
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2} \alpha_{\mathrm{par}} "
+                r"\frac{\partial T}{\partial n} + "
+                r"\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}} \gamma_{\mathrm{wall}} "
+                r"(T - T_{\mathrm{wall}}) = 0, \quad "
+                r"\gamma_{\mathrm{wall}} = \frac{h}{\rho c_p}, \quad "
+                r"h = 4\,\mathrm{W/m^2 K}",
+            ),
+            Equation(
+                "7 &middot; room-mean conservation (global budget, per scenario)",
+                r"t_{\mathrm{ref}} \frac{d\langle \phi \rangle}{dt} = "
+                r"\frac{t_{\mathrm{ref}}}{V} \left( n_{\mathrm{people}} S_{\mathrm{person}} + "
+                r"Q_{\mathrm{win}} (\phi_{\mathrm{in}} - \langle \phi \rangle) - "
+                r"\mathrm{loss}_{\mathrm{wall}} \right), \quad V = 444.8\,\mathrm{m^3}",
+            ),
+            Equation(
+                "8 &middot; per-person sources",
+                r"\mathrm{CO}_2:\ 5.5\,\mathrm{ppm\,m^3/s}, \quad "
+                r"\mathrm{heat}:\ 70\,\mathrm{W}, \quad "
+                r"\mathrm{H_2O}:\ 50\,\mathrm{g/h}, \quad "
+                r"0 \le n_{\mathrm{people}} \le 40",
             ),
         ),
         symbols=(
@@ -1239,7 +1447,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
 
 
 def _rows(pairs: tuple[tuple[str, str], ...]) -> str:
-    return "".join(f"<tr><td>{key}</td><td>{value}</td></tr>" for key, value in pairs)
+    return "".join(
+        f"<tr><td>{key}</td><td>{with_inline_math(value)}</td></tr>"
+        for key, value in pairs
+    )
 
 
 def render_page(page: ModelPage) -> str:
@@ -1248,7 +1459,7 @@ def render_page(page: ModelPage) -> str:
         for item in page.commands
     )
     equations = "".join(
-        f'<div class="eq"><span class="tag">{item.tag}</span>{item.body}</div>'
+        f'<div class="eq"><span class="tag">{item.tag}</span>{mathml(item.body)}</div>'
         for item in page.equations
     )
     limits = "".join(f"<li>{item}</li>" for item in page.limits)
