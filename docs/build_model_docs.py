@@ -243,16 +243,20 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         slug="rans-thermal",
         title="Thermal RANS model",
         subtitle=(
-            "training/train_rans_temperature.py &mdash; the airflow model with a temperature "
-            "field, buoyancy-coupled, inlet and room temperatures as inputs."
+            "training/train_rans_temperature.py &mdash; 3D RANS airflow and temperature in one "
+            "room, six window opening fractions and the inlet and room temperatures to "
+            "(u, v, w, p, &theta;). Data-free."
         ),
         overview=(
-            "<p>Same network and hard constraints as the airflow model, with a temperature head "
-            "that predicts the dimensionless temperature <code>&theta; = (T &minus; 10 &deg;C) / "
-            "30 &deg;C</code>. Two extra columns, <code>&theta;<sub>in</sub></code> and "
-            "<code>&theta;<sub>room</sub></code>, let one network cover any inlet/room "
-            "temperature pair; the temperature field feeds back into momentum through the "
-            "Richardson number (buoyancy in z).</p>"
+            "<p>One Fourier-lifted MLP maps a point in the room, the local time, six window "
+            "opening fractions and the inlet and room temperatures to the velocity, pressure and "
+            "temperature fields. Velocity is zero on every wall by construction (a mask inside "
+            "the forward pass, not a penalty) and exactly zero when every window is shut (a gate "
+            "on the opening fractions). The temperature head is a bounded sigmoid, and the "
+            "temperature field feeds back into the vertical momentum through the Richardson "
+            "number (buoyancy). Training uses only the STL geometry and the sampled conditions: "
+            "no measured data enters the loss, and the audit measures internal physical "
+            "consistency.</p>"
         ),
         commands=(
             Command(
@@ -275,37 +279,81 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Command(
                 "uv run python training/train_rans_temperature.py --warm-start "
                 "outputs/<date>/rans_ns/model_final.pth",
-                "Seed the airflow trunk from an airflow checkpoint (v3 accepted for warm "
+                "Seed the trunk from an airflow checkpoint (fourier_mlp_v3 accepted for warm "
                 "start only); fresh optimiser, stage 1.",
             ),
         ),
         inputs=(
             "<code>[x&#771;, y&#771;, z&#771;, &tau;, &mu;<sub>1</sub> &hellip; "
             "&mu;<sub>6</sub>, &theta;<sub>in</sub>, &theta;<sub>room</sub>]</code> &mdash; 12 "
-            "columns; <code>&theta; = (T &minus; 10 &deg;C)/30 &deg;C</code> (20 &deg;C is "
-            "1/3, 40 &deg;C is 1)."
+            "dimensionless columns: room coordinates scaled by <code>L_ref = 7.7359 m</code>, "
+            "local time <code>&tau; &isin; [0, 1]</code> inside the current time window, the "
+            "six window opening fractions in <code>[0, 1]</code>, and the inlet and room "
+            "temperatures as <code>&theta; = (T &minus; 10 &deg;C)/30 &deg;C</code> (20 &deg;C "
+            "is 1/3, 40 &deg;C is 1)."
         ),
         outputs=(
-            "<code>[u&#771;, v&#771;, w&#771;, p&#771;, &theta;]</code> &mdash; the airflow "
-            "plus temperature from a bounded sigmoid head in (&minus;0.05, 1.05)."
+            "<code>[u&#771;, v&#771;, w&#771;, p&#771;, &theta;]</code> &mdash; velocity "
+            "(multiplied by the wall mask and the quiescent gate), pressure, and temperature "
+            "from the bounded head. Physical units: <code>u = U_ref u&#771;</code> "
+            "(<code>U_ref = 12.5101 m/s</code>), <code>p = &rho; U_ref&sup2; p&#771;</code> "
+            "(<code>&rho; = 1.204 kg/m&sup3;</code>), <code>T = 10 &deg;C + 30 &deg;C "
+            "&middot; &theta;</code>."
         ),
         checkpoint=(
-            "Written by the same <code>save_checkpoint</code> shape as the airflow model, key "
-            "<code>model_arch</code> = <code>fourier_mlp_v5_thermal_branch</code>. Same key "
-            "list as the airflow page; <code>config</code> adds <code>t_min</code>, "
-            "<code>t_max</code>, <code>t_ref_kelvin</code>, <code>pr_laminar</code>, "
-            "<code>pr_turbulent</code> and the thermal floors, and <code>scales</code> adds "
-            "<code>ri_0</code>."
+            "Written by <code>save_checkpoint</code>, key <code>model_arch</code> = "
+            "<code>fourier_mlp_v5_thermal_branch</code>. Keys: <code>model</code> (state dict), "
+            "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code>, "
+            "<code>width</code>, <code>layers</code>, <code>in_features</code> = 12, "
+            "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
+            "spacing, dims, delta_wall, sealed_low, sealed_high), <code>config</code> (the "
+            "whole RunConfig: u_max, nu, t_min, t_max, t_ref_kelvin, gravity, pr_laminar, "
+            "pr_turbulent, window_edges, grid_dims, network sizes, stage lengths, floors, "
+            "seed, tag), <code>scales</code> (centre, l_ref, u_ref, re_0, u_max, window_edges, "
+            "d_tau, h_room, delta_wall, delta_frame, t_min, t_span, ri_0, pr_laminar, "
+            "pr_turbulent), <code>stage_index</code>, <code>stage_step</code>, "
+            "<code>iteration</code>, <code>previous_state</code> (the frozen field at the end "
+            "of the previous window), <code>optimiser</code>, <code>balancer_weights</code>, "
+            "<code>history</code>. It is a resume file, not a serving file."
         ),
         equations=(
             Equation(
-                "1 &middot; momentum, identical to the airflow model plus buoyancy (z only)",
-                "&hellip; &minus; Ri<sub>0</sub> (&theta; &minus; &theta;<sub>room</sub>) "
-                "e<sub>z</sub> in the momentum residual, where "
-                "Ri<sub>0</sub> = g &beta; &Delta;T L_ref / U_ref&sup2;",
+                "1 &middot; continuity",
+                "&nabla;&#771;&middot;u&#771; = &part;u&#771;<sub>j</sub>/&part;"
+                "x&#771;<sub>j</sub> = 0",
             ),
             Equation(
-                "2 &middot; energy (temperature transport)",
+                "2 &middot; momentum (i = x, y, z; transient term in windows 1-3 only, "
+                "buoyancy in z only)",
+                "(1/&Delta;&tau;) &part;u&#771;<sub>i</sub>/&part;&tau; + "
+                "u&#771;<sub>j</sub> &part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + "
+                "&frac12; u&#771;<sub>i</sub> &part;u&#771;<sub>j</sub>/&part;"
+                "x&#771;<sub>j</sub> + &part;p&#771;/&part;x&#771;<sub>i</sub> &minus; 2 "
+                "(&part;&nu;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) "
+                "S&#771;<sub>ij</sub> &minus; &nu;&#771;<sub>eff</sub> "
+                "(&part;&sup2;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub>&sup2; + "
+                "&part;/&part;x&#771;<sub>i</sub> (&part;u&#771;<sub>j</sub>/&part;"
+                "x&#771;<sub>j</sub>)) &minus; Ri<sub>0</sub> (&theta; &minus; "
+                "&theta;<sub>room</sub>) &delta;<sub>iz</sub> = 0",
+            ),
+            Equation(
+                "3 &middot; strain and eddy viscosity",
+                "S&#771;<sub>ij</sub> = &frac12; (&part;u&#771;<sub>i</sub>/&part;"
+                "x&#771;<sub>j</sub> + &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)"
+                "<br>&nu;&#771;<sub>eff</sub> = 1/Re<sub>0</sub> + &nu;&#771;<sub>t</sub>, "
+                "&nu;&#771;<sub>t</sub> = 0.03874 |u&#771;|<sub>&epsilon;</sub> "
+                "l<sub>m</sub> / L_ref, l<sub>m</sub> = (H/10) tanh(0.41 d<sub>wall</sub> / "
+                "(H/10)), H = 3.136 m, &epsilon; = 1e-3",
+            ),
+            Equation(
+                "4 &middot; hard wall mask and quiescent gate (inside the forward pass)",
+                "u&#771; = &psi;(&mu;) &#8467;(x) &middot; raw_uvw; "
+                "&#8467;(x) = tanh(d<sub>wall</sub> / 0.12 m); "
+                "&psi;(&mu;) = tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02); "
+                "p&#771; is not masked",
+            ),
+            Equation(
+                "5 &middot; energy (temperature transport)",
                 "&part;&theta;/&part;&tau; / &Delta;&tau; + u&#771;<sub>j</sub> "
                 "&part;&theta;/&part;x&#771;<sub>j</sub> + &frac12; (&theta; &minus; "
                 "&theta;<sub>room</sub>) &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub> "
@@ -314,41 +362,45 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "&part;&sup2;&theta;/&part;x&#771;<sub>j</sub>&sup2; = 0",
             ),
             Equation(
-                "3 &middot; thermal diffusivity",
+                "6 &middot; thermal diffusivity",
                 "&alpha;&#771;<sub>eff</sub> = &alpha;&#771;<sub>lam</sub> + "
-                "&nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>, Pr<sub>lam</sub> = 0.71, "
-                "Pr<sub>turb</sub> = 0.85",
+                "&nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>, "
+                "&alpha;&#771;<sub>lam</sub> = &nu;&#771;<sub>lam</sub>/Pr<sub>lam</sub>, "
+                "Pr<sub>lam</sub> = 0.71, Pr<sub>turb</sub> = 0.85",
             ),
             Equation(
-                "4 &middot; window temperature (self-switching blend)",
+                "7 &middot; window inlet velocity (Dirichlet, normal to the aperture)",
+                "u&#771;<sub>win</sub> = (u_max/U_ref) &mu;<sub>k</sub> frame(x) ramp(&tau;) "
+                "n<sub>in</sub>; frame(x) = tanh(d<sub>edge</sub> / 0.05 m); "
+                "ramp(&tau;) = tanh(5&tau;) in window 1, 1 in windows 2-3 and steady",
+            ),
+            Equation(
+                "8 &middot; window inlet temperature (self-switching blend)",
                 "&theta;<sub>win</sub> = &gamma;<sub>k</sub> &theta;<sub>in</sub> + "
                 "(1 &minus; &gamma;<sub>k</sub>) &theta;<sub>room</sub>, "
-                "&gamma;<sub>k</sub> = tanh(drive &middot; ramp(&tau;)/0.02) frame(x)",
+                "&gamma;<sub>k</sub> = tanh(drive &middot; ramp(&tau;)/0.02) frame(x); the "
+                "same frame taper gives &gamma;<sub>k</sub> = 0 on the sash and when shut",
             ),
             Equation(
-                "5 &middot; hard constraints on &theta;",
-                "&theta; = 0.05 + 1.10 &middot; sigmoid(logit) (bounded head); "
-                "near-wall band: &theta; &minus; &theta;<sub>room</sub> = 0; "
-                "maximum principle: penalise &theta; outside "
-                "[min(&theta;<sub>in</sub>, &theta;<sub>room</sub>), "
-                "max(&theta;<sub>in</sub>, &theta;<sub>room</sub>)]; isothermal room: "
-                "&theta; &minus; &theta;<sub>room</sub> = 0 when "
-                "&theta;<sub>in</sub> = &theta;<sub>room</sub>",
+                "9 &middot; bounded temperature head",
+                "&theta; = 0.05 + 1.10 &middot; sigmoid(logit) &isin; (&minus;0.05, 1.05); "
+                "the head reads the first hidden layer and the nine parameter columns, so a "
+                "warm-started trunk begins at &theta; = &theta;<sub>room</sub>",
+            ),
+            Equation(
+                "10 &middot; buoyancy number and time windows",
+                "Ri<sub>0</sub> = g &beta; &Delta;T L_ref / U_ref&sup2; (shipped value "
+                "0.0488); &Delta;&tau; = (t<sub>hi</sub> &minus; t<sub>lo</sub>) U_ref / "
+                "L_ref; windows [0, 15], [15, 75], [75, 300] s &rarr; &Delta;&tau; = 24.26, "
+                "97.03, 363.86; the steady stage has no transient term",
             ),
         ),
         conditions=(
             (
-                "velocity, walls, doors, windows",
+                "walls and sealed panes",
                 (
-                    "Same as the airflow model: mask, p&#771; = 0 at doors, Dirichlet inflow at "
-                    "windows."
-                ),
-            ),
-            (
-                "window temperature",
-                (
-                    "Blend above: full &theta;<sub>in</sub> in the open core, "
-                    "&theta;<sub>room</sub> on the sash and when the window is shut."
+                    "u&#771; = 0 by the mask &#8467;(x); the two sealed panes also carry an "
+                    "explicit &ldquo;sealed&rdquo; loss term."
                 ),
             ),
             (
@@ -356,30 +408,79 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "&theta; = &theta;<sub>room</sub> (term walls_t).",
             ),
             (
+                "six windows (y = 8.836 m)",
+                (
+                    "velocity: Dirichlet inflow along n<sub>in</sub> at the speed of equation 7, "
+                    "tangential target 0; temperature: the blend of equation 8 (full "
+                    "&theta;<sub>in</sub> in the open core, &theta;<sub>room</sub> on the sash and "
+                    "when the window is shut)."
+                ),
+            ),
+            (
+                "two doors (y = 0.095 m)",
+                (
+                    "p&#771; = 0 and &part;u&#771;<sub>i</sub>/&part;n<sub>out</sub> = 0 (the "
+                    "gradient row scaled 0.05)."
+                ),
+            ),
+            (
+                "inlet mass balance",
+                (
+                    "q<sub>in</sub> = imposed window inflow; six interior y planes and the door "
+                    "throat must carry the same q<sub>in</sub> (terms flux, slab_flux, door_flux)."
+                ),
+            ),
+            (
                 "initial condition",
                 (
-                    "Same frozen-previous-window rule, applied to all five outputs including "
-                    "&theta;."
+                    "velocity: window 1 starts from zero, windows 2 and 3 from the frozen field at "
+                    "&tau; = 1 of the previous window; temperature: window 1 starts at &theta; = "
+                    "&theta;<sub>room</sub>, windows 2 and 3 from the frozen previous-window "
+                    "&theta; at &tau; = 1 (term ic / ic_t over all five outputs)."
+                ),
+            ),
+            (
+                "maximum principle",
+                (
+                    "penalise &theta; outside [min(&theta;<sub>in</sub>, &theta;<sub>room</sub>), "
+                    "max(&theta;<sub>in</sub>, &theta;<sub>room</sub>)] (term thermal_bounds)."
                 ),
             ),
             (
                 "isothermal rows",
                 (
-                    "&theta;<sub>in</sub> = &theta;<sub>room</sub> rows must keep &theta; at "
-                    "&theta;<sub>room</sub> (the temperature must not respond to flow alone)."
+                    "when &theta;<sub>in</sub> = &theta;<sub>room</sub>, &theta; must stay at "
+                    "&theta;<sub>room</sub> (term isothermal): the temperature must not respond to "
+                    "flow alone."
                 ),
             ),
         ),
         limits=(
-            "Same data-free status as the airflow model: no measured temperature is used.",
-            "Temperature is one scalar field; humidity is not part of this model.",
+            (
+                "Data-free: the audit checks continuity, mass flux, wall asymptotics, the "
+                "temperature bounds and parameter sensitivity, not measured air or temperature."
+            ),
+            "Temperature is one scalar field; humidity (water vapour) is not predicted here.",
             (
                 "The near-wall band sets wall temperature to the room baseline; a real window or "
-                "floor temperature difference is not modelled here (the scalar model adds it)."
+                "floor temperature difference is not modelled."
             ),
             (
-                "Checkpoints from v4/v3 architectures are refused by --resume; --warm-start "
-                "accepts them for weights only."
+                "A boundary layer thinner than a grid cell (192x128x64, cell &asymp; 8 cm) is not "
+                "representable; the wall layer is a modelled ramp, not a resolved layer."
+            ),
+            (
+                "The quiescent gate makes the all-closed case exactly zero flow; a barely open "
+                "window is still a full flow problem."
+            ),
+            (
+                "Admissible inputs: &mu; &isin; [0, 1]<sup>6</sup> and &theta;<sub>in</sub>, "
+                "&theta;<sub>room</sub> &isin; [0, 1] (10 to 40 &deg;C); outside them the model "
+                "extrapolates."
+            ),
+            (
+                "Checkpoints with model_arch fourier_mlp_v4_thermal or fourier_mlp_v3 are refused "
+                "by --resume; --warm-start accepts them for weights only."
             ),
         ),
     ),

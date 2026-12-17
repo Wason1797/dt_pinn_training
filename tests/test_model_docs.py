@@ -104,3 +104,19 @@ def test_readme_links_to_every_model_page() -> None:
         "training/train_scalars_pinn.py",
     ):
         assert script in readme, script
+
+
+def test_each_model_page_is_a_complete_document(tmp_path: Path) -> None:
+    pages = _pages(tmp_path)
+    banned = (
+        "airflow page",
+        "airflow model",
+        "same as the",
+        "same key list",
+        "see above",
+    )
+    for name in ("rans-flow.html", "rans-thermal.html", "coupled-scalars.html"):
+        low = pages[name].lower()
+        for phrase in banned:
+            assert phrase not in low, (name, phrase)
+        assert pages[name].count('class="eq"') >= 5
