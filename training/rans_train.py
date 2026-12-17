@@ -2889,6 +2889,8 @@ def scalar_losses(
 
 BalancerKey = TypeVar("BalancerKey")
 
+BALANCER_WARMUP_STEPS = 100
+
 
 class LossBalancer(Generic[BalancerKey]):
     """ReLoBraLo (Bischof & Kraus): weights follow the relative progress of each term.
@@ -2913,6 +2915,7 @@ class LossBalancer(Generic[BalancerKey]):
         beta: float = 0.99,
         temperature: float = 1.0,
         eps: float = 1e-12,
+        warmup_steps: int = BALANCER_WARMUP_STEPS,
         enabled: bool = True,
         generator: torch.Generator | None = None,
         floors: Mapping[BalancerKey, float] | None = None,
@@ -2922,6 +2925,8 @@ class LossBalancer(Generic[BalancerKey]):
         self.beta = float(beta)
         self.temperature = float(temperature)
         self.eps = float(eps)
+        self.warmup_steps = int(warmup_steps)
+        self.steps = 0
         self.enabled = bool(enabled)
         self.generator = generator
         # A floor overrides the balancer's judgement: relative progress cannot see that a term is flat
@@ -2946,13 +2951,17 @@ class LossBalancer(Generic[BalancerKey]):
     ) -> Dict[BalancerKey, float]:
         """Called once per step with the detached scalar terms; returns the next step's weights."""
         if not self.enabled:
-            return {key: 1.0 for key in self.keys}
+            return dict(self.weights)
         values = {
             key: max(float(value), 0.0)
             for key, value in terms.items()
             if key in self.weights
         }
         if not values:
+            return dict(self.weights)
+        self.steps += 1
+        if self.steps <= self.warmup_steps:
+            self.previous = dict(values)
             return dict(self.weights)
         if self.initial is None:
             self.initial = dict(values)

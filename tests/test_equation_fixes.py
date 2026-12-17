@@ -92,7 +92,7 @@ def test_thermal_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
     )
     for tensor in (batch.interior, batch.initial):
         assert tensor is not None
-        features = tensor.detach().cpu().numpy()
+        features = tensor.detach().numpy()
         xs = features[:, 0]
         assert len(np.unique(np.round(xs, 6))) == 2
         left, right = float(xs.min()), float(xs.max())
@@ -147,7 +147,7 @@ def test_rans_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
     )
     for tensor in (batch.interior, batch.initial):
         assert tensor is not None
-        features = tensor.detach().cpu().numpy()
+        features = tensor.detach().numpy()
         xs = features[:, 0]
         assert len(np.unique(np.round(xs, 6))) == 2
         left, right = float(xs.min()), float(xs.max())

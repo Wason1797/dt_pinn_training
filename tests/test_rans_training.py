@@ -40,7 +40,7 @@ def _need(value: float) -> torch.Tensor:
 
 
 def test_equal_terms_get_equal_weights():
-    balancer = LossBalancer(["a", "b", "c"])
+    balancer = LossBalancer(["a", "b", "c"], warmup_steps=0)
     equal = {"a": _need(1e-2), "b": _need(1e-2), "c": _need(1e-2)}
     balancer.update(equal)  # first call only records L_init
     weights = balancer.update(equal)
@@ -57,7 +57,7 @@ def test_a_stagnating_term_is_up_weighted():
     the situation the scheme was designed for -- so the test now keeps them improving and pins the
     value the formula delivers (measured 1.58 with a 5x/step decay).
     """
-    balancer = LossBalancer(["stuck", "a", "b"])
+    balancer = LossBalancer(["stuck", "a", "b"], warmup_steps=0)
     balancer.update({"stuck": _need(1e-2), "a": _need(1e-2), "b": _need(1e-2)})
     decay = 1.0
     for _ in range(50):
@@ -77,8 +77,12 @@ def test_weights_are_scale_invariant():
     without that the two runs would take different rho decisions and the comparison would measure the
     RNG rather than the scaling.
     """
-    one = LossBalancer(["a", "b", "c"], generator=torch.Generator().manual_seed(0))
-    ten = LossBalancer(["a", "b", "c"], generator=torch.Generator().manual_seed(0))
+    one = LossBalancer(
+        ["a", "b", "c"], warmup_steps=0, generator=torch.Generator().manual_seed(0)
+    )
+    ten = LossBalancer(
+        ["a", "b", "c"], warmup_steps=0, generator=torch.Generator().manual_seed(0)
+    )
     one.update({"a": _need(1e-2), "b": _need(3e-2), "c": _need(5e-3)})
     ten.update({"a": _need(1e-1), "b": _need(3e-1), "c": _need(5e-2)})
     for index in range(5):
@@ -102,7 +106,7 @@ def test_weights_are_scale_invariant():
 
 
 def test_weights_sum_to_the_number_of_terms():
-    balancer = LossBalancer(["a", "b", "c", "d"])
+    balancer = LossBalancer(["a", "b", "c", "d"], warmup_steps=0)
     balancer.update(
         {"a": _need(1.0), "b": _need(1.0), "c": _need(1.0), "d": _need(1.0)}
     )
@@ -124,6 +128,21 @@ def test_a_static_balancer_is_all_ones():
     balancer = LossBalancer(["a", "b"], enabled=False)
     balancer.update({"a": _need(1.0), "b": _need(1e-9)})
     assert balancer.update({"a": _need(1.0), "b": _need(1e-9)}) == {"a": 1.0, "b": 1.0}
+
+
+def test_the_balancer_waits_for_warmup_before_recording_its_initial_reference():
+    balancer = LossBalancer(["a", "b"], warmup_steps=2)
+    first = balancer.update({"a": torch.tensor(1.0), "b": torch.tensor(1.0)})
+    second = balancer.update({"a": torch.tensor(1.0), "b": torch.tensor(1e-9)})
+    assert first == {"a": 1.0, "b": 1.0}
+    assert second == {"a": 1.0, "b": 1.0}
+    assert balancer.initial is None
+
+
+def test_a_static_balancer_respects_its_floors():
+    balancer = LossBalancer(["a", "b"], enabled=False, floors={"a": 2.0})
+    weights = balancer.update({"a": torch.tensor(1.0), "b": torch.tensor(1.0)})
+    assert weights == {"a": 2.0, "b": 1.0}
 
 
 # --------------------------------------------------------------------------- losses
@@ -541,7 +560,9 @@ def test_a_balancer_without_floors_still_sums_to_k():
 
     from training.rans_train import LossBalancer
 
-    balancer = LossBalancer(["a", "b", "c"], generator=torch.Generator().manual_seed(0))
+    balancer = LossBalancer(
+        ["a", "b", "c"], warmup_steps=0, generator=torch.Generator().manual_seed(0)
+    )
     for _ in range(5):
         weights = balancer.update(
             {"a": torch.tensor(2.0), "b": torch.tensor(1.0), "c": torch.tensor(0.5)}

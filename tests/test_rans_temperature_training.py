@@ -403,7 +403,7 @@ def test_loss_balancer_does_not_starve_terms_after_a_near_zero_start():
     # The baseline temperature init makes walls_t ~ 1e-14 and energy ~ 1e-16 at step 0 while
     # windows_t is ~ 8e-2. Unpatched, the ratio against the near-zero reference is ~1e8, the
     # softmax puts the whole K = 3 budget on the term that rose and zeroes the other two.
-    balancer = LossBalancer(["a", "b", "c"], beta=0.0)
+    balancer = LossBalancer(["a", "b", "c"], warmup_steps=0, beta=0.0)
     balancer.update(
         {
             "a": torch.tensor(1.0),
@@ -420,6 +420,15 @@ def test_loss_balancer_does_not_starve_terms_after_a_near_zero_start():
     )
     assert min(weights.values()) > 0.5, weights
     assert max(weights.values()) < 2.0, weights
+
+
+def test_the_thermal_balancer_waits_for_warmup_before_recording_its_initial_reference():
+    balancer = LossBalancer(["a", "b"], warmup_steps=2)
+    first = balancer.update({"a": torch.tensor(1.0), "b": torch.tensor(1.0)})
+    second = balancer.update({"a": torch.tensor(1.0), "b": torch.tensor(1e-9)})
+    assert first == {"a": 1.0, "b": 1.0}
+    assert second == {"a": 1.0, "b": 1.0}
+    assert balancer.initial is None
 
 
 def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_fresh(
