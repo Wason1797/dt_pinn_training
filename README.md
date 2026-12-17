@@ -207,7 +207,8 @@ uv run pytest -q
 
 * `training/old_protocols/docs/` — one page per parked family: inputs, equations, boundary conditions,
   loss terms, the function reference and the checkpoint contract.
-* `../dt_monitoring_server/docs/models/` — one concise HTML page per current family (protocol +
-  equations), built by that repo's `docs/build_model_docs.py`.
+* `docs/` — standalone HTML pages for the current families (protocol, commands, equations,
+  limits), built by `docs/build_model_docs.py`: `docs/index.html`, `docs/rans-flow.html`,
+  `docs/rans-thermal.html`, `docs/coupled-scalars.html`.
 * `.hermes/plans/` — the implementation plan of record for the current model, with every measured
   constant and the gate each one is pinned by.

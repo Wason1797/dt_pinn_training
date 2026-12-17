@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Thermal RANS model</title>
+<style>
+:root{--ink:#16202b;--muted:#55636f;--line:#dde4eb;--bg:#fff;--panel:#f5f8fa;--accent:#0f6b62;
+--accent-soft:#e7f3f1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:960px;padding:30px 26px 90px;background:var(--bg);color:var(--ink);
+font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:36px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:22px 0 6px}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);border:1px solid var(--line);
+border-radius:4px;padding:1px 4px}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 16px;
+margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;font-size:15.5px;line-height:1.9;
+overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);padding:9px 13px;
+border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<p><a href="index.html">&larr; All models</a></p>
+<h1>Thermal RANS model</h1>
+<p class="sub">training/train_rans_temperature.py &mdash; the airflow model with a temperature field, buoyancy-coupled, inlet and room temperatures as inputs.</p>
+
+<h2 id="overview">Overview</h2>
+<p>Same network and hard constraints as the airflow model, with a temperature head that predicts the dimensionless temperature <code>&theta; = (T &minus; 10 &deg;C) / 30 &deg;C</code>. Two extra columns, <code>&theta;<sub>in</sub></code> and <code>&theta;<sub>room</sub></code>, let one network cover any inlet/room temperature pair; the temperature field feeds back into momentum through the Richardson number (buoyancy in z).</p>
+
+<h2 id="protocol">Protocol</h2>
+<h3>Train</h3>
+<p>Run from the <code>pinn_training</code> repository root:</p>
+<table><thead><tr><th>Command</th><th>What it does</th></tr></thead>
+<tbody><tr><td><code>uv run python training/train_rans_temperature.py --dry-run</code></td><td>Geometry, mask and setup figure; no training.</td></tr><tr><td><code>uv run python training/train_rans_temperature.py --smoke</code></td><td>10 iterations per stage on a 96x64x32 grid.</td></tr><tr><td><code>uv run python training/train_rans_temperature.py --tag thermal</code></td><td>The thermal schedule (4 stages, 20 000 iterations in the shipped config).</td></tr><tr><td><code>uv run python training/train_rans_temperature.py --resume outputs/&lt;date&gt;/&lt;tag&gt;/model_latest.pth</code></td><td>Continue exactly; the architecture string is checked first.</td></tr><tr><td><code>uv run python training/train_rans_temperature.py --warm-start outputs/&lt;date&gt;/rans_ns/model_final.pth</code></td><td>Seed the airflow trunk from an airflow checkpoint (v3 accepted for warm start only); fresh optimiser, stage 1.</td></tr></tbody></table>
+<h3>Inputs and outputs</h3>
+<p><b>In:</b> <code>[x&#771;, y&#771;, z&#771;, &tau;, &mu;<sub>1</sub> &hellip; &mu;<sub>6</sub>, &theta;<sub>in</sub>, &theta;<sub>room</sub>]</code> &mdash; 12 columns; <code>&theta; = (T &minus; 10 &deg;C)/30 &deg;C</code> (20 &deg;C is 1/3, 40 &deg;C is 1).</p>
+<p><b>Out:</b> <code>[u&#771;, v&#771;, w&#771;, p&#771;, &theta;]</code> &mdash; the airflow plus temperature from a bounded sigmoid head in (&minus;0.05, 1.05).</p>
+<h3>Checkpoint</h3>
+<p>Written by the same <code>save_checkpoint</code> shape as the airflow model, key <code>model_arch</code> = <code>fourier_mlp_v5_thermal_branch</code>. Same key list as the airflow page; <code>config</code> adds <code>t_min</code>, <code>t_max</code>, <code>t_ref_kelvin</code>, <code>pr_laminar</code>, <code>pr_turbulent</code> and the thermal floors, and <code>scales</code> adds <code>ri_0</code>.</p>
+<div class="note"><b>The twin does not serve this family.</b> <code>dt_models.model_type</code> has no kind for it, the checkpoint carries no <code>model_config</code>/<code>input_layout</code>/<code>output_layout</code>, and it is not a <code>weights_only</code> payload, so an upload on the Models page is refused. The served kinds today are <code>openings</code>, <code>openings_ventilation</code>, <code>openings_ventilation_time_induced</code> and <code>decoupled_openings</code>.</div>
+
+<h2 id="equations">Equations</h2>
+<div class="eq"><span class="tag">1 &middot; momentum, identical to the airflow model plus buoyancy (z only)</span>&hellip; &minus; Ri<sub>0</sub> (&theta; &minus; &theta;<sub>room</sub>) e<sub>z</sub> in the momentum residual, where Ri<sub>0</sub> = g &beta; &Delta;T L_ref / U_ref&sup2;</div><div class="eq"><span class="tag">2 &middot; energy (temperature transport)</span>&part;&theta;/&part;&tau; / &Delta;&tau; + u&#771;<sub>j</sub> &part;&theta;/&part;x&#771;<sub>j</sub> + &frac12; (&theta; &minus; &theta;<sub>room</sub>) &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub> &minus; (&part;&alpha;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) &part;&theta;/&part;x&#771;<sub>j</sub> &minus; &alpha;&#771;<sub>eff</sub> &part;&sup2;&theta;/&part;x&#771;<sub>j</sub>&sup2; = 0</div><div class="eq"><span class="tag">3 &middot; thermal diffusivity</span>&alpha;&#771;<sub>eff</sub> = &alpha;&#771;<sub>lam</sub> + &nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>, Pr<sub>lam</sub> = 0.71, Pr<sub>turb</sub> = 0.85</div><div class="eq"><span class="tag">4 &middot; window temperature (self-switching blend)</span>&theta;<sub>win</sub> = &gamma;<sub>k</sub> &theta;<sub>in</sub> + (1 &minus; &gamma;<sub>k</sub>) &theta;<sub>room</sub>, &gamma;<sub>k</sub> = tanh(drive &middot; ramp(&tau;)/0.02) frame(x)</div><div class="eq"><span class="tag">5 &middot; hard constraints on &theta;</span>&theta; = 0.05 + 1.10 &middot; sigmoid(logit) (bounded head); near-wall band: &theta; &minus; &theta;<sub>room</sub> = 0; maximum principle: penalise &theta; outside [min(&theta;<sub>in</sub>, &theta;<sub>room</sub>), max(&theta;<sub>in</sub>, &theta;<sub>room</sub>)]; isothermal room: &theta; &minus; &theta;<sub>room</sub> = 0 when &theta;<sub>in</sub> = &theta;<sub>room</sub></div>
+
+<h2 id="conditions">Boundary and initial conditions</h2>
+<table><thead><tr><th>Surface / statement</th><th>Condition</th></tr></thead>
+<tbody><tr><td>velocity, walls, doors, windows</td><td>Same as the airflow model: mask, p&#771; = 0 at doors, Dirichlet inflow at windows.</td></tr><tr><td>window temperature</td><td>Blend above: full &theta;<sub>in</sub> in the open core, &theta;<sub>room</sub> on the sash and when the window is shut.</td></tr><tr><td>near-wall temperature band (0.04 m)</td><td>&theta; = &theta;<sub>room</sub> (term walls_t).</td></tr><tr><td>initial condition</td><td>Same frozen-previous-window rule, applied to all five outputs including &theta;.</td></tr><tr><td>isothermal rows</td><td>&theta;<sub>in</sub> = &theta;<sub>room</sub> rows must keep &theta; at &theta;<sub>room</sub> (the temperature must not respond to flow alone).</td></tr></tbody></table>
+
+<h2 id="limits">Limits</h2>
+<ul><li>Same data-free status as the airflow model: no measured temperature is used.</li><li>Temperature is one scalar field; humidity is not part of this model.</li><li>The near-wall band sets wall temperature to the room baseline; a real window or floor temperature difference is not modelled here (the scalar model adds it).</li><li>Checkpoints from v4/v3 architectures are refused by --resume; --warm-start accepts them for weights only.</li></ul>
+<p><a href="index.html">&larr; All models</a></p>
+</body>
+</html>

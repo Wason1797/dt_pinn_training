@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Coupled scalar model (CO&#8322;, moisture, temperature)</title>
+<style>
+:root{--ink:#16202b;--muted:#55636f;--line:#dde4eb;--bg:#fff;--panel:#f5f8fa;--accent:#0f6b62;
+--accent-soft:#e7f3f1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:960px;padding:30px 26px 90px;background:var(--bg);color:var(--ink);
+font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:36px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:22px 0 6px}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);border:1px solid var(--line);
+border-radius:4px;padding:1px 4px}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 16px;
+margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;font-size:15.5px;line-height:1.9;
+overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);padding:9px 13px;
+border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<p><a href="index.html">&larr; All models</a></p>
+<h1>Coupled scalar model (CO&#8322;, moisture, temperature)</h1>
+<p class="sub">training/train_scalars_pinn.py &mdash; CO&#8322;, water vapour and temperature on a frozen thermal airflow backbone, from a nine-sensor initial field.</p>
+
+<h2 id="overview">Overview</h2>
+<p>A scalar network solves the three transported quantities over a 300 s horizon on a <b>frozen</b> thermal RANS checkpoint (the velocity and eddy viscosity are inputs, not outputs, so the scalar field cannot invent air). Conditions: nine probe values at t = 0, an occupancy count 0-40 that drives the spot sources, and six window inlet speeds. The model is trained against physics, not measurements; its gates S1-S6 compare it with a well-mixed box model.</p>
+
+<h2 id="protocol">Protocol</h2>
+<h3>Train</h3>
+<p>Run from the <code>pinn_training</code> repository root:</p>
+<table><thead><tr><th>Command</th><th>What it does</th></tr></thead>
+<tbody><tr><td><code>uv run python training/train_scalars_pinn.py --flow-checkpoint outputs/&lt;date&gt;/thermal/model_final.pth --smoke</code></td><td>Cheap contract check on a tiny batch (needs a thermal flow checkpoint).</td></tr><tr><td><code>uv run python training/train_scalars_pinn.py --flow-checkpoint outputs/&lt;date&gt;/thermal/model_final.pth --tag scalars_pinn</code></td><td>The scalar schedule; the flow checkpoint's sha256 is recorded in the checkpoint.</td></tr><tr><td><code>uv run python training/train_scalars_pinn.py --flow-checkpoint ... --resume outputs/&lt;date&gt;/&lt;tag&gt;/model_latest.pth</code></td><td>Continue exactly.</td></tr><tr><td><code>uv run python inference/14_inference_scalars.py --flow-checkpoint &lt;flow.pth&gt; --scalars-checkpoint &lt;scalars.pth&gt; --sensors-json sensors.json --window-velocities 1.2 1.2 0 0 1.2 0</code></td><td>Autoregressive 5-minute rollout: predictions.csv, fields.npz, manifest.json.</td></tr></tbody></table>
+<h3>Inputs and outputs</h3>
+<p><b>In:</b> Point coordinates (x&#771;, y&#771;, z&#771;), &tau;, the frozen flow's velocity and eddy viscosity, the nine-sensor initial field (per sensor CO&#8322;, temperature, RH), the occupancy count <code>n_people &isin; [0, 40]</code>, the six window speeds and the outdoor boundary values (CO&#8322; 420 ppm, temperature, RH).</p>
+<p><b>Out:</b> Three scalar fields on the 300 s horizon: dry CO&#8322; in ppm (<code>c = 420 + 1000 &middot; c&#770;</code>), water-vapour mole fraction <code>x<sub>H2O</sub> = 0.010 + 0.015 x&#770;</code>, and temperature <code>T = 10 + 30 &theta;</code> &deg;C. The inference script also exports RH (Magnus-Tetens from T and x) and a wet CO&#8322; view.</p>
+<h3>Checkpoint</h3>
+<p>Written by <code>save_scalar_checkpoint</code>, key <code>model_arch</code> = <code>scalars_rff_mlp_v1</code>. Keys: <code>model_arch</code>, <code>model</code>, <code>model_shape</code> (cond_dim, n_rff, width, layers, seed), <code>config</code>, <code>basis</code> (initial-field basis), <code>scales</code> (the three field scales), <code>flow</code> (path, sha256, scales of the frozen backbone), <code>spots</code>, <code>anchor_coords</code>, <code>sensor_coords</code>, <code>iteration</code>, <code>stage_index</code>, <code>history</code>, <code>data_free</code>.</p>
+<div class="note"><b>The twin does not serve this family.</b> <code>dt_models.model_type</code> has no kind for it, the checkpoint carries no <code>model_config</code>/<code>input_layout</code>/<code>output_layout</code>, and it is not a <code>weights_only</code> payload, so an upload on the Models page is refused. The served kinds today are <code>openings</code>, <code>openings_ventilation</code>, <code>openings_ventilation_time_induced</code> and <code>decoupled_openings</code>.</div>
+
+<h2 id="equations">Equations</h2>
+<div class="eq"><span class="tag">1 &middot; scalar transport (per field &phi;: CO&#8322;, H&#8322;O, T)</span>&part;&phi;&#770;/&part;&tau; + (t<sub>ref</sub>/L<sub>ref</sub>) u&#770;&middot;&nabla;&#771;&phi;&#770; &minus; (t<sub>ref</sub>/L<sub>ref</sub>&sup2;) &nabla;&#771;&middot;(D&#770; &nabla;&#771;&phi;&#770;) = t<sub>ref</sub> S&#770; + n<sub>people</sub> S<sub>person</sub>&#770;, t<sub>ref</sub> = 300 s</div><div class="eq"><span class="tag">2 &middot; anisotropic diffusivity (vertical damping by Richardson number)</span>D&#770;<sub>par</sub> = (D<sub>mol</sub> + &nu;<sub>t</sub>/Sc<sub>turb</sub>) / (L<sub>ref</sub>&sup2; U<sub>ref</sub>), D&#770;<sub>z</sub> = D&#770;<sub>par</sub> / (1 + 5 max(0, Ri)), Ri = (g/T<sub>v</sub>) (&part;T<sub>v</sub>/&part;z)/((&part;u/&part;z)&sup2; + (&part;v/&part;z)&sup2; + 1e-4); Sc<sub>turb</sub> = 0.70 for CO&#8322; and H&#8322;O, Pr<sub>turb</sub> = 0.85 for T</div><div class="eq"><span class="tag">3 &middot; window inlet (Danckwerts, self-switching)</span>(t<sub>ref</sub>/L<sub>ref</sub>) u<sub>n</sub> (&phi;&#770; &minus; &phi;<sub>in</sub>&#770;) &minus; (t<sub>ref</sub>/L<sub>ref</sub>&sup2;) D<sub>par</sub> &part;&phi;&#770;/&part;n = 0, u<sub>n</sub> = max(0, u&middot;n<sub>in</sub>); a shut window reduces to zero flux</div><div class="eq"><span class="tag">4 &middot; walls and doors</span>CO&#8322; and H&#8322;O: n&middot;&nabla;&#771;&phi;&#770; = 0. Temperature: Robin wall, (t<sub>ref</sub>/L<sub>ref</sub>&sup2;) &alpha;<sub>par</sub> &part;T/&part;n + (t<sub>ref</sub>/L<sub>ref</sub>) &gamma;<sub>wall</sub> (T &minus; T<sub>wall</sub>) = 0, &gamma;<sub>wall</sub> = h/(&rho; c<sub>p</sub>), h = 4 W/m&sup2;K</div><div class="eq"><span class="tag">5 &middot; room-mean conservation (global budget, per scenario)</span>t<sub>ref</sub> d&lt;&phi;&gt;/dt = (t<sub>ref</sub>/V) (n<sub>people</sub> S<sub>person</sub> + Q<sub>win</sub>(&phi;<sub>in</sub> &minus; &lt;&phi;&gt;) &minus; wall loss), V = 444.8 m&sup3;, normalised by max(1, t<sub>ref</sub> Q<sub>in</sub>/V)</div><div class="eq"><span class="tag">6 &middot; per-person sources</span>CO&#8322; 5.5 ppm&middot;m&sup3;/s, sensible heat 70 W, water vapour 50 g/h, 0 &le; n<sub>people</sub> &le; 40, at the seating spots</div>
+
+<h2 id="conditions">Boundary and initial conditions</h2>
+<table><thead><tr><th>Surface / statement</th><th>Condition</th></tr></thead>
+<tbody><tr><td>initial condition (t = 0)</td><td>Nine probe values anchor the initial field through the checkpoint's basis; the basis and sensor coordinates are stored in the checkpoint.</td></tr><tr><td>windows</td><td>Danckwerts inflow above, or zero flux when the window speed is zero.</td></tr><tr><td>walls and door outlets</td><td>Zero normal gradient for CO&#8322; and H&#8322;O; Robin for temperature.</td></tr><tr><td>occupancy</td><td>Count is a scenario parameter (no sensor reports it); sources are spots weighted by the count.</td></tr><tr><td>room-mean budget</td><td>Global conservation term per scenario (term global_conservation).</td></tr></tbody></table>
+
+<h2 id="limits">Limits</h2>
+<ul><li>The flow is frozen: scalar feedback on buoyancy is only the Richardson-number diffusivity damping, not a re-solved velocity field.</li><li>The spatial gradient of the effective diffusivity is not differentiated (recorded approximation).</li><li>The nine-point initial field does not constrain the room interior; the global conservation term is the bulk constraint.</li><li>Trained only over the sampled envelope (n_people 0-40, the recorded humidity and temperature ranges); values outside it are extrapolation.</li></ul>
+<p><a href="index.html">&larr; All models</a></p>
+</body>
+</html>

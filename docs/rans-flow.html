@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Airflow RANS model</title>
+<style>
+:root{--ink:#16202b;--muted:#55636f;--line:#dde4eb;--bg:#fff;--panel:#f5f8fa;--accent:#0f6b62;
+--accent-soft:#e7f3f1;--mono:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;}
+*{box-sizing:border-box}
+body{margin:0 auto;max-width:960px;padding:30px 26px 90px;background:var(--bg);color:var(--ink);
+font:15.5px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI",Helvetica,Arial,sans-serif}
+h1{font-size:28px;line-height:1.22;margin:0 0 8px}
+.sub{color:var(--muted);font-size:14.5px;margin:0 0 22px}
+h2{font-size:20px;margin:36px 0 8px;padding-top:8px;border-top:1px solid var(--line)}
+h3{font-size:15.5px;margin:22px 0 6px}
+code{font-family:var(--mono);font-size:.87em;background:var(--panel);border:1px solid var(--line);
+border-radius:4px;padding:1px 4px}
+table{border-collapse:collapse;width:100%;margin:12px 0;font-size:13.6px}
+th,td{text-align:left;vertical-align:top;padding:6px 9px;border-bottom:1px solid var(--line)}
+th{font-weight:600;color:var(--muted);font-size:11.5px;text-transform:uppercase;letter-spacing:.05em}
+.eq{background:var(--panel);border:1px solid var(--line);border-radius:8px;padding:13px 16px;
+margin:12px 0;font-family:"Iowan Old Style",Georgia,serif;font-size:15.5px;line-height:1.9;
+overflow-x:auto}
+.eq .tag{display:block;font-family:var(--mono);font-size:11px;color:var(--muted);
+letter-spacing:.04em;text-transform:uppercase;margin-bottom:2px}
+.note{border-left:3px solid var(--accent);background:var(--accent-soft);padding:9px 13px;
+border-radius:0 6px 6px 0;margin:12px 0;font-size:14px}
+a{color:var(--accent)}
+</style>
+</head>
+<body>
+<p><a href="index.html">&larr; All models</a></p>
+<h1>Airflow RANS model</h1>
+<p class="sub">training/rans_train.py &mdash; 3D incompressible RANS airflow in one room, six window opening fractions to (u, v, w, p). Data-free.</p>
+
+<h2 id="overview">Overview</h2>
+<p>One Fourier-lifted MLP maps a point in the room, the local time and six window opening fractions to the velocity and pressure fields. Velocity is zero on every wall by construction (a mask, not a penalty): the no-slip condition is built into the forward pass. Training uses only the STL geometry and the opening fractions; the audit measures internal consistency, not agreement with measured air.</p>
+
+<h2 id="protocol">Protocol</h2>
+<h3>Train</h3>
+<p>Run from the <code>pinn_training</code> repository root:</p>
+<table><thead><tr><th>Command</th><th>What it does</th></tr></thead>
+<tbody><tr><td><code>uv run python training/rans_train.py --dry-run</code></td><td>Geometry, distance grid, mask and the setup figure; no training.</td></tr><tr><td><code>uv run python training/rans_train.py --smoke</code></td><td>10 iterations per stage on a 96x64x32 grid (cheap contract check, minutes).</td></tr><tr><td><code>uv run python training/rans_train.py --tag baseline</code></td><td>The real schedule: four stages, 32 000 iterations (hours).</td></tr><tr><td><code>uv run python training/rans_train.py --resume outputs/&lt;date&gt;/&lt;tag&gt;/model_latest.pth</code></td><td>Continue the checkpoint's own stage exactly (optimiser, balancer, frozen IC).</td></tr><tr><td><code>uv run python training/rans_train.py --warm-start outputs/&lt;date&gt;/&lt;tag&gt;/model_final.pth</code></td><td>New run from stage 1 seeded by another checkpoint's weights.</td></tr></tbody></table>
+<h3>Inputs and outputs</h3>
+<p><b>In:</b> <code>[x&#771;, y&#771;, z&#771;, &tau;, &mu;<sub>1</sub> &hellip; &mu;<sub>6</sub>]</code> &mdash; 10 dimensionless columns: room coordinates scaled by <code>L_ref = 7.7359 m</code>, local time <code>&tau; &isin; [0, 1]</code> inside the current time window, and the six window opening fractions in <code>[0, 1]</code>.</p>
+<p><b>Out:</b> <code>[u&#771;, v&#771;, w&#771;, p&#771;]</code> &mdash; velocity (multiplied by the wall mask) and pressure. Physical units: <code>u = U_ref u&#771;</code>, <code>p = &rho; U_ref&sup2; p&#771;</code>, <code>U_ref = 12.5101 m/s</code>, <code>&rho; = 1.204 kg/m&sup3;</code>.</p>
+<h3>Checkpoint</h3>
+<p>Written by <code>save_checkpoint</code>, key <code>model_arch</code> = <code>fourier_mlp_v3</code>. Keys: <code>model</code> (state dict), <code>model_arch</code>, <code>model_shape</code> (n_f, width, layers, in_features), <code>mask</code> (distance volume, origin, spacing, dims, delta_wall, sealed panes), <code>config</code> (the whole RunConfig), <code>scales</code> (centre, l_ref, u_ref, re_0, u_max, window_edges, d_tau, h_room, delta_wall, delta_frame), <code>stage_index</code>, <code>stage_step</code>, <code>iteration</code>, <code>previous_state</code>, <code>optimiser</code>, <code>balancer_weights</code>, <code>history</code>. It is a resume file, not a serving file.</p>
+<div class="note"><b>The twin does not serve this family.</b> <code>dt_models.model_type</code> has no kind for it, the checkpoint carries no <code>model_config</code>/<code>input_layout</code>/<code>output_layout</code>, and it is not a <code>weights_only</code> payload, so an upload on the Models page is refused. The served kinds today are <code>openings</code>, <code>openings_ventilation</code>, <code>openings_ventilation_time_induced</code> and <code>decoupled_openings</code>.</div>
+
+<h2 id="equations">Equations</h2>
+<div class="eq"><span class="tag">1 &middot; continuity</span>&nabla;&#771;&middot;u&#771; = &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub> = 0</div><div class="eq"><span class="tag">2 &middot; momentum (i = x, y, z; first term in transient windows only)</span>(1/&Delta;&tau;) &part;u&#771;<sub>i</sub>/&part;&tau; + u&#771;<sub>j</sub> &part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + &frac12; u&#771;<sub>i</sub> &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub> + &part;p&#771;/&part;x&#771;<sub>i</sub> &minus; 2 (&part;&nu;&#771;<sub>eff</sub>/&part;x&#771;<sub>j</sub>) S&#771;<sub>ij</sub> &minus; &nu;&#771;<sub>eff</sub> (&part;&sup2;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub>&sup2; + &part;/&part;x&#771;<sub>i</sub> (&part;u&#771;<sub>j</sub>/&part;x&#771;<sub>j</sub>)) = 0</div><div class="eq"><span class="tag">3 &middot; strain and eddy viscosity</span>S&#771;<sub>ij</sub> = &frac12; (&part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + &part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)<br>&nu;&#771;<sub>eff</sub> = 1/Re<sub>0</sub> + &nu;&#771;<sub>t</sub>, &nu;&#771;<sub>t</sub> = 0.03874 |u&#771;|<sub>&epsilon;</sub> l<sub>m</sub> / L_ref, l<sub>m</sub> = (H/10) tanh(0.41 d<sub>wall</sub> / (H/10)), H = 3.136 m, &epsilon; = 1e-3</div><div class="eq"><span class="tag">4 &middot; hard wall mask and quiescent gate (inside the forward pass)</span>u&#771; = &psi;(&mu;) &#8467;(x) &middot; raw_uvw; &#8467;(x) = tanh(d<sub>wall</sub> / 0.12 m); &psi;(&mu;) = tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02)</div><div class="eq"><span class="tag">5 &middot; window inlet (Dirichlet, normal to the aperture)</span>u&#771;<sub>win</sub> = (u_max/U_ref) &mu;<sub>k</sub> frame(x) ramp(&tau;) n<sub>in</sub>; frame(x) = tanh(d<sub>edge</sub> / 0.05 m); ramp(&tau;) = tanh(5&tau;) in window 1, 1 in windows 2-3 and steady</div><div class="eq"><span class="tag">6 &middot; time windows and local time</span>&Delta;&tau; = (t<sub>hi</sub> &minus; t<sub>lo</sub>) U_ref / L_ref; windows [0, 15], [15, 75], [75, 300] s &rarr; &Delta;&tau; = 24.26, 97.03, 363.86; steady stage has no transient term</div>
+
+<h2 id="conditions">Boundary and initial conditions</h2>
+<table><thead><tr><th>Surface / statement</th><th>Condition</th></tr></thead>
+<tbody><tr><td>walls and sealed panes</td><td>u&#771; = 0 by the mask &#8467;(x); the two sealed panes also carry an explicit &ldquo;sealed&rdquo; loss term.</td></tr><tr><td>six windows (y = 8.836 m)</td><td>Dirichlet inflow along n<sub>in</sub> at the speed above; tangential target 0.</td></tr><tr><td>two doors (y = 0.095 m)</td><td>p&#771; = 0 and &part;u&#771;<sub>i</sub>/&part;n<sub>out</sub> = 0 (the gradient row scaled 0.05).</td></tr><tr><td>inlet mass balance</td><td>q<sub>in</sub> = imposed window inflow; six interior y planes and the door throat must carry the same q<sub>in</sub> (terms flux, slab_flux, door_flux).</td></tr><tr><td>initial condition (windows 2, 3)</td><td>field at &tau; = 0 equals the frozen field at &tau; = 1 of the previous window; window 1 starts from zero.</td></tr></tbody></table>
+
+<h2 id="limits">Limits</h2>
+<ul><li>Data-free: the audit checks continuity, flux and wall asymptotics, not the real air.</li><li>Inputs outside &mu; &isin; [0, 1] are extrapolation.</li><li>A boundary layer thinner than a grid cell (192x128x64, cell &asymp; 8 cm) is not representable; the wall layer is a modelled ramp, not a resolved layer.</li><li>The quiescent gate makes the all-closed case exactly zero flow; a barely open window is still a full flow problem.</li></ul>
+<p><a href="index.html">&larr; All models</a></p>
+</body>
+</html>
