@@ -45,6 +45,15 @@ OUTPUT_ROOT = REPO_ROOT / "outputs"
 
 log = logging.getLogger("rans")
 
+FLOOR_ENERGY = 0.5
+FLOOR_WINDOWS_T = 1.0
+FLOOR_WALLS_T = 0.25
+FLOOR_CONTINUITY = 1.25
+FLOOR_WINDOWS = 2.0
+FLOOR_MOMENTUM = 0.5
+FLOOR_FLUX = 0.75
+FLOOR_DOOR_FLUX = 0.25
+FLOOR_SLAB_FLUX = 0.75
 FLOOR_THERMAL_BOUNDS = 0.5
 FLOOR_ISOTHERMAL = 0.5
 
@@ -67,9 +76,9 @@ class RunConfig:
     # thermal sampling / loss weights
     wall_band: float = 0.04  # m, near-wall lattice band for walls_t
     points_walls: int = 1600  # sampled near-wall thermal nodes per step
-    floor_energy: float = 2.0
-    floor_windows_t: float = 4.0
-    floor_walls_t: float = 1.0
+    floor_energy: float = FLOOR_ENERGY
+    floor_windows_t: float = FLOOR_WINDOWS_T
+    floor_walls_t: float = FLOOR_WALLS_T
     floor_thermal_bounds: float = FLOOR_THERMAL_BOUNDS
     floor_isothermal: float = FLOOR_ISOTHERMAL
     delta_wall: float = 0.12  # m, hard no-slip layer thickness
@@ -124,18 +133,16 @@ class RunConfig:
     balance_beta: float = 0.99
     balance_temperature: float = 1.0
     balance_enabled: bool = True
-    floor_continuity: float = 5.0  # minimum weight; 0 disables the floor
-    floor_windows: float = (
-        8.0  # ABOVE door_flux: the inlets must deliver before the doors may pass air
+    floor_continuity: float = FLOOR_CONTINUITY  # minimum weight; 0 disables the floor
+    floor_windows: float = FLOOR_WINDOWS  # ABOVE door_flux: the inlets must deliver before the doors may pass air
+    floor_momentum: float = (
+        FLOOR_MOMENTUM  # momentum held 4.6 % of the total with no floor at all
     )
-    floor_momentum: float = 2.0  # momentum held 4.6 % of the total with no floor at all
     floor_flux: float = (
-        3.0  # on the q_ref-normalised statement; 0.0 was a floor on a dead term
+        FLOOR_FLUX  # on the q_ref-normalised statement; 0.0 was a floor on a dead term
     )
-    floor_door_flux: float = (
-        1.0  # was 3.0 against an imposed inflow the windows could not deliver
-    )
-    floor_slab_flux: float = 3.0
+    floor_door_flux: float = FLOOR_DOOR_FLUX  # was 3.0 against an imposed inflow the windows could not deliver
+    floor_slab_flux: float = FLOOR_SLAB_FLUX
     # warm-started thermal schedule: 6k + 4k + 4k + 6k = 20k steps
     stage1_w1: int = 6_000
     stage1_w2: int = 4_000

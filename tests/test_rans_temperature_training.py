@@ -235,16 +235,26 @@ def test_stage_plan_is_twenty_thousand_steps_with_five_e_minus_four_then_three()
     assert [stage.transient for stage in stages] == [True, True, True, False]
 
 
-def test_balancer_floors_include_thermal_terms_from_the_first_step():
+def test_balancer_floors_are_scaled_below_the_term_count():
     cfg = RunConfig()
     floors = {
-        "energy": cfg.floor_energy,
+        "windows": cfg.floor_windows,
         "windows_t": cfg.floor_windows_t,
+        "continuity": cfg.floor_continuity,
+        "momentum_x": cfg.floor_momentum,
+        "momentum_y": cfg.floor_momentum,
+        "momentum_z": cfg.floor_momentum,
+        "energy": cfg.floor_energy,
         "walls_t": cfg.floor_walls_t,
+        "flux": cfg.floor_flux,
+        "slab_flux": cfg.floor_slab_flux,
+        "door_flux": cfg.floor_door_flux,
+        "thermal_bounds": cfg.floor_thermal_bounds,
+        "isothermal": cfg.floor_isothermal,
     }
-    balancer = LossBalancer(["energy", "windows_t", "walls_t"], floors=floors)
-    weights = balancer.initial_weights()
-    assert weights == {"energy": 2.0, "windows_t": 4.0, "walls_t": 1.0}
+    steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
+    assert sum(floors.values()) < len(stage_keys(steady))
+    assert floors["windows"] > floors["continuity"] > floors["walls_t"]
 
 
 def test_export_snapshot_writes_temperature_arrays_in_celsius(tmp_path):
@@ -300,7 +310,11 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     assert round(cfg.points_interior * cfg.coarse_factor) == 5_280
     assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
-    assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (2.0, 4.0, 1.0)
+    assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (
+        0.5,
+        1.0,
+        0.25,
+    )
     assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
         6_000,
         4_000,
