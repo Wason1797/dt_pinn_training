@@ -223,7 +223,7 @@ def test_scalar_losses_include_thermal_terms_with_declared_norms():
     assert abs(float(losses["energy"]) - 4.0) < 1e-12
     assert abs(float(losses["windows_t"]) - 5.0) < 1e-12
     assert abs(float(losses["walls_t"]) - 0.625) < 1e-12
-    assert abs(float(losses["ic_t"]) - 0.30000000000000004) < 1e-12
+    assert abs(float(losses["ic_t"]) - 0.1) < 1e-12
 
 
 def test_stage_plan_is_twenty_thousand_steps_with_five_e_minus_four_then_three():
@@ -312,7 +312,7 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
     assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (
         0.5,
-        1.0,
+        2.0,
         0.25,
     )
     assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
@@ -445,6 +445,26 @@ def test_the_thermal_balancer_waits_for_warmup_before_recording_its_initial_refe
     assert first == {"a": 1.0, "b": 1.0}
     assert second == {"a": 1.0, "b": 1.0}
     assert balancer.initial is None
+
+
+def test_balancer_preserves_sub_unit_floors_and_base_weight():
+    balancer = LossBalancer(
+        ["windows", "walls_t", "ic_t"],
+        floors={"windows": 2.0, "walls_t": 0.25},
+        base_weight=0.25,
+    )
+    assert balancer.initial_weights() == {
+        "windows": 2.0,
+        "walls_t": 0.25,
+        "ic_t": 0.25,
+    }
+
+
+def test_ic_t_uses_squared_loss():
+    stage = Stage("w1", 1, 1, 5e-4, True, True, SampleConfig(1, 1, 1, 1))
+    ic_t = torch.tensor([[0.1], [-0.1]], dtype=torch.float64)
+    losses = scalar_losses({"ic_t": ic_t}, stage)
+    assert torch.isclose(losses["ic_t"], torch.tensor(0.01, dtype=torch.float64))
 
 
 def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_fresh(

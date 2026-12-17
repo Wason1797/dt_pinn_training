@@ -171,20 +171,16 @@ def _dummy_scales() -> train_rans_temperature.Scales:
 def test_momentum_force_scale_amplifies_low_speed_buoyancy():
     module = train_rans_temperature
     scales = _dummy_scales()
-    features = torch.zeros((3, 12), dtype=torch.float64)
-    features[0, 4:10] = 0.9
-    features[1, 4] = 0.08
-    features[1, 10] = 1.0
-    features[1, 11] = 0.5
+    features = torch.zeros((4, 12), dtype=torch.float64)
+    features[0, 4:10] = 0.9  # high speed
+    features[1, 4:10] = 0.5  # reference speed -> scale == 1.0
+    features[2, 4] = 0.08  # low-speed buoyant (A13 regime)
+    features[2, 10] = 1.0
+    features[2, 11] = 0.5
+    # row 3: closed room (mu == 0) -> scale == 1.0 (no amplification)
     scale = module.momentum_force_scale(features, scales)
-    ref_inertia = (scales.u_max / scales.u_ref) ** 2
-    assert torch.isclose(scale[0], torch.tensor(1.0 * 0.9**2, dtype=torch.float64))
-    assert torch.isclose(
-        scale[2],
-        torch.tensor(
-            module.MOMENTUM_FORCE_SCALE_FLOOR / ref_inertia, dtype=torch.float64
-        ),
-    )
+    assert torch.isclose(scale[1], torch.tensor(1.0, dtype=torch.float64))
+    assert torch.isclose(scale[3], torch.tensor(1.0, dtype=torch.float64))
     assert float(scale[0]) > float(scale[1]) > float(scale[2])
     assert not scale.requires_grad
 

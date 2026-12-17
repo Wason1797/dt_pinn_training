@@ -46,7 +46,7 @@ OUTPUT_ROOT = REPO_ROOT / "outputs"
 log = logging.getLogger("rans")
 
 FLOOR_ENERGY = 0.5
-FLOOR_WINDOWS_T = 1.0
+FLOOR_WINDOWS_T = 2.0
 FLOOR_WALLS_T = 0.25
 FLOOR_CONTINUITY = 1.25
 FLOOR_WINDOWS = 2.0
@@ -3406,7 +3406,7 @@ def scalar_losses(
     if stage.transient and "ic" in residuals:
         losses["ic"] = residuals["ic"].abs().sum(dim=1).mean()
     if stage.transient and "ic_t" in residuals:
-        losses["ic_t"] = residuals["ic_t"].abs().mean()
+        losses["ic_t"] = residuals["ic_t"].pow(2).mean()
     return losses
 
 
@@ -3441,6 +3441,7 @@ class LossBalancer(Generic[BalancerKey]):
         ref_floor: float = 1e-4,
         ratio_cap: float = 10.0,
         warmup_steps: int = BALANCER_WARMUP_STEPS,
+        base_weight: float = 1.0,
         enabled: bool = True,
         generator: torch.Generator | None = None,
         floors: Mapping[BalancerKey, float] | None = None,
@@ -3470,7 +3471,7 @@ class LossBalancer(Generic[BalancerKey]):
         # 1 500 of the 20 474-step run, while continuity sat at 0.70.
         self.floors: Dict[BalancerKey, float] = dict(floors or {})
         self.weights: Dict[BalancerKey, float] = {
-            key: max(1.0, float(self.floors.get(key, 0.0))) for key in self.keys
+            key: float(self.floors.get(key, base_weight)) for key in self.keys
         }
         self.initial: Dict[BalancerKey, float] | None = None
         self.previous: Dict[BalancerKey, float] = {}
@@ -3638,7 +3639,10 @@ def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
     return total
 
 
-MOMENTUM_FORCE_SCALE_FLOOR = 0.008  # raw force units (~0.05 * (u_max / u_ref) ** 2)
+MOMENTUM_FORCE_SCALE_REF_MU = 0.5
+MOMENTUM_FORCE_SCALE_FLOOR = (
+    0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
+)
 ISOTHERMAL_TOLERANCE = 1e-6
 
 
@@ -3647,16 +3651,19 @@ def momentum_force_scale(
     scales: Scales,
     min_scale: float = MOMENTUM_FORCE_SCALE_FLOOR,
 ) -> torch.Tensor:
-    """(N, 1) detached per-row force scale normalized to 1.0 at mu=1.0."""
-    ref_inertia = (float(scales.u_max) / float(scales.u_ref)) ** 2
+    """(N, 1) detached per-row force scale normalized to 1.0 at mu=0.5 and mu=0."""
+    u_ratio = float(scales.u_max) / float(scales.u_ref)
     mu_max = features[:, 4:10].amax(dim=1, keepdim=True)
-    inertia = (mu_max**2) * ref_inertia
+    inertia = (mu_max * u_ratio) ** 2
     buoyancy = float(scales.ri_0) * (features[:, 10:11] - features[:, 11:12]).abs()
+    ref_scale = (MOMENTUM_FORCE_SCALE_REF_MU * u_ratio) ** 2
     raw = torch.maximum(
         torch.maximum(inertia, buoyancy),
         torch.full_like(inertia, float(min_scale)),
     )
-    return (raw / ref_inertia).detach()
+    scale = raw / ref_scale
+    # Do not amplify closed-room (mu == 0) rows where u == 0 identically.
+    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
 def thermal_bounds_residual(
@@ -6078,6 +6085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             beta=cfg.balance_beta,
             floors=floors,
             temperature=cfg.balance_temperature,
+            base_weight=0.25,
             enabled=cfg.balance_enabled,
             generator=torch.Generator().manual_seed(cfg.seed + index),
         )
