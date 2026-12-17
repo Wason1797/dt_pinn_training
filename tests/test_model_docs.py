@@ -120,3 +120,25 @@ def test_each_model_page_is_a_complete_document(tmp_path: Path) -> None:
         for phrase in banned:
             assert phrase not in low, (name, phrase)
         assert pages[name].count('class="eq"') >= 5
+
+
+def test_each_page_explains_its_symbols(tmp_path: Path) -> None:
+    pages = _pages(tmp_path)
+    for name in ("rans-flow.html", "rans-thermal.html", "coupled-scalars.html"):
+        page = pages[name]
+        assert 'id="symbols"' in page, name
+        section = page.split('id="symbols"', 1)[1].split("</table>", 1)[0]
+        rows = section.count("<tr>") - 1
+        assert rows >= 20, (name, rows)
+        assert "Meaning" in section
+        expected = {
+            "rans-flow.html": ("L_ref", "U_ref", "Re_0"),
+            "rans-thermal.html": ("L_ref", "U_ref", "Re_0", "Ri<sub>0</sub>"),
+            "coupled-scalars.html": (
+                "t<sub>ref</sub>",
+                "D<sub>mol</sub>",
+                "Sc<sub>turb</sub>",
+            ),
+        }
+        for symbol in expected[name]:
+            assert symbol in page, (name, symbol)

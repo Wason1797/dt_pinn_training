@@ -78,6 +78,7 @@ class ModelPage:
     outputs: str
     checkpoint: str
     equations: tuple[Equation, ...]
+    symbols: tuple[tuple[str, str], ...]
     conditions: tuple[tuple[str, str], ...]
     limits: tuple[str, ...]
 
@@ -190,6 +191,187 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "&Delta;&tau; = (t<sub>hi</sub> &minus; t<sub>lo</sub>) U_ref / L_ref; "
                 "windows [0, 15], [15, 75], [75, 300] s &rarr; &Delta;&tau; = 24.26, 97.03, "
                 "363.86; steady stage has no transient term",
+            ),
+        ),
+        symbols=(
+            (
+                "x&#771;, y&#771;, z&#771;",
+                (
+                    "Point in the room: metres from the box centre divided by <code>L_ref</code> "
+                    "(dimensionless)."
+                ),
+            ),
+            (
+                "&tau;",
+                (
+                    "Local time inside the current time window: 0 at its start, 1 at its end "
+                    "(dimensionless)."
+                ),
+            ),
+            (
+                "&mu;<sub>k</sub>",
+                (
+                    "Opening fraction of window <i>k</i> (k = 1 &hellip; 6): 0 is shut, 1 fully open. "
+                    "The six opening fractions are the only scenario inputs."
+                ),
+            ),
+            (
+                "u&#771;, v&#771;, w&#771;",
+                (
+                    "Velocity components divided by <code>U_ref</code>; physical "
+                    "<code>u = U_ref &middot; u&#771;</code> in m/s. Zero on walls by the mask."
+                ),
+            ),
+            (
+                "p&#771;",
+                (
+                    "Pressure divided by <code>&rho; U_ref&sup2;</code>; physical "
+                    "<code>p = &rho; U_ref&sup2; &middot; p&#771;</code> in Pa. Not masked."
+                ),
+            ),
+            (
+                "L_ref",
+                "7.7359 m, half the long dimension of the room; the length scale.",
+            ),
+            (
+                "U_ref",
+                (
+                    "12.5101 m/s, reference speed <code>u_max &middot; A_inlet / A_door</code>: the "
+                    "same air leaves the doors as enters the windows."
+                ),
+            ),
+            (
+                "u_max",
+                (
+                    "5.0 m/s, the highest mean speed one window may carry at &mu; = 1, before the "
+                    "frame taper."
+                ),
+            ),
+            (
+                "Re_0",
+                (
+                    "6.41e6, Reynolds number <code>U_ref &middot; L_ref / &nu;</code> with "
+                    "<code>&nu; = 1.51e-5 m&sup2;/s</code>."
+                ),
+            ),
+            (
+                "&nu;",
+                "1.51e-5 m&sup2;/s, laminar kinematic viscosity of air at 20 &deg;C.",
+            ),
+            (
+                "&nu;&#771;<sub>t</sub>",
+                (
+                    "Dimensionless eddy viscosity of the mixing-length closure; physical "
+                    "<code>&nu;<sub>t</sub> = &nu;&#771;<sub>t</sub> &middot; U_ref &middot; "
+                    "L_ref</code> in m&sup2;/s."
+                ),
+            ),
+            (
+                "&nu;&#771;<sub>eff</sub>",
+                (
+                    "<code>1/Re_0 + &nu;&#771;<sub>t</sub></code>, the total dimensionless viscosity "
+                    "in the momentum stress."
+                ),
+            ),
+            (
+                "S&#771;<sub>ij</sub>",
+                (
+                    "Strain-rate tensor "
+                    "<code>&frac12; (&part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + "
+                    "&part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)</code>."
+                ),
+            ),
+            (
+                "d<sub>wall</sub>",
+                (
+                    "Metres from the point to the nearest wall or sealed pane, interpolated from the "
+                    "distance grid."
+                ),
+            ),
+            (
+                "&delta;<sub>wall</sub>",
+                "0.12 m, thickness of the hard no-slip layer.",
+            ),
+            (
+                "&#8467;(x)",
+                (
+                    "Wall mask <code>tanh(d<sub>wall</sub> / &delta;<sub>wall</sub>)</code>: 0 on "
+                    "the wall, &rarr; 1 in the core."
+                ),
+            ),
+            (
+                "&psi;(&mu;)",
+                (
+                    "Quiescent gate <code>tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02)</code>: "
+                    "exactly 0 when all six windows are shut."
+                ),
+            ),
+            (
+                "d<sub>edge</sub>",
+                "In-plane metres from the point to the nearest edge of its window aperture.",
+            ),
+            (
+                "&delta;<sub>frame</sub>",
+                "0.05 m, frame taper length.",
+            ),
+            (
+                "frame(x)",
+                (
+                    "<code>tanh(d<sub>edge</sub> / &delta;<sub>frame</sub>)</code>: 1 in the open "
+                    "core, 0 on the sash."
+                ),
+            ),
+            (
+                "ramp(&tau;)",
+                (
+                    "<code>tanh(5&tau;)</code> in window 1 (start from rest), 1 in windows 2-3 and "
+                    "the steady stage."
+                ),
+            ),
+            (
+                "n<sub>in</sub>",
+                "Unit vector normal to the window aperture, pointing into the room.",
+            ),
+            (
+                "H",
+                (
+                    "3.136 m, room height; the mixing length <code>l<sub>m</sub></code> saturates at "
+                    "<code>H/10</code>."
+                ),
+            ),
+            (
+                "&kappa;",
+                "0.41, von K&aacute;rm&aacute;n constant.",
+            ),
+            (
+                "&epsilon;",
+                (
+                    "1e-3, floor in <code>|u&#771;|<sub>&epsilon;</sub> = sqrt(|u&#771;|&sup2; + "
+                    "&epsilon;&sup2;)</code> so the closure is differentiable at zero speed."
+                ),
+            ),
+            (
+                "&Delta;&tau;",
+                (
+                    "Convective length of a window, <code>(t<sub>hi</sub> &minus; "
+                    "t<sub>lo</sub>) &middot; U_ref / L_ref</code>: 24.26, 97.03, 363.86 for the "
+                    "windows [0, 15], [15, 75], [75, 300] s."
+                ),
+            ),
+            (
+                "t<sub>lo</sub>, t<sub>hi</sub>",
+                "Start and end of a time window in seconds: 0, 15, 75, 300.",
+            ),
+            (
+                "&rho;",
+                "1.204 kg/m&sup3;, air density; used only to export Pa.",
+            ),
+            (
+                "q<sub>in</sub>, q<sub>ref</sub>",
+                (
+                    "Imposed dimensionless window inflow, and the plug inflow with every window "
+                    "fully open; normalisers of the flux terms (flux, slab_flux, door_flux)."
+                ),
             ),
         ),
         conditions=(
@@ -395,6 +577,265 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "97.03, 363.86; the steady stage has no transient term",
             ),
         ),
+        symbols=(
+            (
+                "x&#771;, y&#771;, z&#771;",
+                (
+                    "Point in the room: metres from the box centre divided by <code>L_ref</code> "
+                    "(dimensionless)."
+                ),
+            ),
+            (
+                "&tau;",
+                (
+                    "Local time inside the current time window: 0 at its start, 1 at its end "
+                    "(dimensionless)."
+                ),
+            ),
+            (
+                "&mu;<sub>k</sub>",
+                (
+                    "Opening fraction of window <i>k</i> (k = 1 &hellip; 6): 0 is shut, 1 fully open. "
+                    "The six opening fractions are the only scenario inputs."
+                ),
+            ),
+            (
+                "u&#771;, v&#771;, w&#771;",
+                (
+                    "Velocity components divided by <code>U_ref</code>; physical "
+                    "<code>u = U_ref &middot; u&#771;</code> in m/s. Zero on walls by the mask."
+                ),
+            ),
+            (
+                "p&#771;",
+                (
+                    "Pressure divided by <code>&rho; U_ref&sup2;</code>; physical "
+                    "<code>p = &rho; U_ref&sup2; &middot; p&#771;</code> in Pa. Not masked."
+                ),
+            ),
+            (
+                "L_ref",
+                "7.7359 m, half the long dimension of the room; the length scale.",
+            ),
+            (
+                "U_ref",
+                (
+                    "12.5101 m/s, reference speed <code>u_max &middot; A_inlet / A_door</code>: the "
+                    "same air leaves the doors as enters the windows."
+                ),
+            ),
+            (
+                "u_max",
+                (
+                    "5.0 m/s, the highest mean speed one window may carry at &mu; = 1, before the "
+                    "frame taper."
+                ),
+            ),
+            (
+                "Re_0",
+                (
+                    "6.41e6, Reynolds number <code>U_ref &middot; L_ref / &nu;</code> with "
+                    "<code>&nu; = 1.51e-5 m&sup2;/s</code>."
+                ),
+            ),
+            (
+                "&nu;",
+                "1.51e-5 m&sup2;/s, laminar kinematic viscosity of air at 20 &deg;C.",
+            ),
+            (
+                "&nu;&#771;<sub>t</sub>",
+                (
+                    "Dimensionless eddy viscosity of the mixing-length closure; physical "
+                    "<code>&nu;<sub>t</sub> = &nu;&#771;<sub>t</sub> &middot; U_ref &middot; "
+                    "L_ref</code> in m&sup2;/s."
+                ),
+            ),
+            (
+                "&nu;&#771;<sub>eff</sub>",
+                (
+                    "<code>1/Re_0 + &nu;&#771;<sub>t</sub></code>, the total dimensionless viscosity "
+                    "in the momentum stress."
+                ),
+            ),
+            (
+                "S&#771;<sub>ij</sub>",
+                (
+                    "Strain-rate tensor "
+                    "<code>&frac12; (&part;u&#771;<sub>i</sub>/&part;x&#771;<sub>j</sub> + "
+                    "&part;u&#771;<sub>j</sub>/&part;x&#771;<sub>i</sub>)</code>."
+                ),
+            ),
+            (
+                "d<sub>wall</sub>",
+                (
+                    "Metres from the point to the nearest wall or sealed pane, interpolated from the "
+                    "distance grid."
+                ),
+            ),
+            (
+                "&delta;<sub>wall</sub>",
+                "0.12 m, thickness of the hard no-slip layer.",
+            ),
+            (
+                "&#8467;(x)",
+                (
+                    "Wall mask <code>tanh(d<sub>wall</sub> / &delta;<sub>wall</sub>)</code>: 0 on "
+                    "the wall, &rarr; 1 in the core."
+                ),
+            ),
+            (
+                "&psi;(&mu;)",
+                (
+                    "Quiescent gate <code>tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.02)</code>: "
+                    "exactly 0 when all six windows are shut."
+                ),
+            ),
+            (
+                "d<sub>edge</sub>",
+                "In-plane metres from the point to the nearest edge of its window aperture.",
+            ),
+            (
+                "&delta;<sub>frame</sub>",
+                "0.05 m, frame taper length.",
+            ),
+            (
+                "frame(x)",
+                (
+                    "<code>tanh(d<sub>edge</sub> / &delta;<sub>frame</sub>)</code>: 1 in the open "
+                    "core, 0 on the sash."
+                ),
+            ),
+            (
+                "ramp(&tau;)",
+                (
+                    "<code>tanh(5&tau;)</code> in window 1 (start from rest), 1 in windows 2-3 and "
+                    "the steady stage."
+                ),
+            ),
+            (
+                "n<sub>in</sub>",
+                "Unit vector normal to the window aperture, pointing into the room.",
+            ),
+            (
+                "H",
+                (
+                    "3.136 m, room height; the mixing length <code>l<sub>m</sub></code> saturates at "
+                    "<code>H/10</code>."
+                ),
+            ),
+            (
+                "&kappa;",
+                "0.41, von K&aacute;rm&aacute;n constant.",
+            ),
+            (
+                "&epsilon;",
+                (
+                    "1e-3, floor in <code>|u&#771;|<sub>&epsilon;</sub> = sqrt(|u&#771;|&sup2; + "
+                    "&epsilon;&sup2;)</code> so the closure is differentiable at zero speed."
+                ),
+            ),
+            (
+                "&Delta;&tau;",
+                (
+                    "Convective length of a window, <code>(t<sub>hi</sub> &minus; "
+                    "t<sub>lo</sub>) &middot; U_ref / L_ref</code>: 24.26, 97.03, 363.86 for the "
+                    "windows [0, 15], [15, 75], [75, 300] s."
+                ),
+            ),
+            (
+                "t<sub>lo</sub>, t<sub>hi</sub>",
+                "Start and end of a time window in seconds: 0, 15, 75, 300.",
+            ),
+            (
+                "&rho;",
+                "1.204 kg/m&sup3;, air density; used only to export Pa.",
+            ),
+            (
+                "q<sub>in</sub>, q<sub>ref</sub>",
+                (
+                    "Imposed dimensionless window inflow, and the plug inflow with every window "
+                    "fully open; normalisers of the flux terms (flux, slab_flux, door_flux)."
+                ),
+            ),
+            (
+                "&theta;",
+                (
+                    "Dimensionless temperature <code>(T &minus; 10 &deg;C) / 30 &deg;C</code>: 0 is "
+                    "10 &deg;C, 1 is 40 &deg;C."
+                ),
+            ),
+            (
+                "&theta;<sub>in</sub>, &theta;<sub>room</sub>",
+                (
+                    "Inlet-air temperature (the air entering an open window) and room baseline "
+                    "temperature (the room's initial air), on the same &theta; scale."
+                ),
+            ),
+            (
+                "T",
+                (
+                    "Temperature in &deg;C: <code>T = 10 &deg;C + 30 &deg;C &middot; &theta;</code>, "
+                    "defined on 10 to 40 &deg;C."
+                ),
+            ),
+            (
+                "&alpha;&#771;<sub>lam</sub>",
+                (
+                    "Dimensionless laminar thermal diffusivity "
+                    "<code>&nu;&#771;<sub>lam</sub>/Pr<sub>lam</sub></code> with "
+                    "<code>&nu;&#771;<sub>lam</sub> = 1/Re_0</code>."
+                ),
+            ),
+            (
+                "&alpha;&#771;<sub>eff</sub>",
+                (
+                    "<code>&alpha;&#771;<sub>lam</sub> + &nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>"
+                    "</code>, the total dimensionless thermal diffusivity in the energy equation."
+                ),
+            ),
+            (
+                "Pr<sub>lam</sub>, Pr<sub>turb</sub>",
+                "0.71 and 0.85, laminar and turbulent Prandtl numbers.",
+            ),
+            (
+                "Ri<sub>0</sub>",
+                (
+                    "Richardson number <code>g &beta; &Delta;T L_ref / U_ref&sup2;</code> (shipped "
+                    "value 0.0488): strength of buoyancy in the z-momentum."
+                ),
+            ),
+            (
+                "g",
+                "9.81 m/s&sup2;, gravitational acceleration.",
+            ),
+            (
+                "&beta;",
+                "Thermal expansion coefficient <code>1/T_ref_K</code> = 1/298.15 K.",
+            ),
+            (
+                "&Delta;T",
+                "30 &deg;C, the temperature span of &theta; (<code>t_max &minus; t_min</code>).",
+            ),
+            (
+                "&gamma;<sub>k</sub>",
+                (
+                    "Opening-gated window temperature weight: "
+                    "<code>tanh(&mu;<sub>k</sub> &middot; ramp(&tau;)/0.02) &middot; frame(x)</code> "
+                    "&mdash; 1 in the open core, 0 on the sash or when the window is shut."
+                ),
+            ),
+            (
+                "logit",
+                "The raw output of the temperature head before the sigmoid.",
+            ),
+            (
+                "&delta; = 0.02",
+                (
+                    "The drive scale inside &gamma;<sub>k</sub>: the opening fraction at which the "
+                    "window temperature has switched halfway to &theta;<sub>in</sub>."
+                ),
+            ),
+        ),
         conditions=(
             (
                 "walls and sealed panes",
@@ -594,6 +1035,159 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "0 &le; n<sub>people</sub> &le; 40, at the seating spots",
             ),
         ),
+        symbols=(
+            (
+                "&phi;",
+                (
+                    "One transported field: dry CO&#8322; (ppm), water-vapour mole fraction, or "
+                    "temperature. Each is solved by the same transport equation."
+                ),
+            ),
+            (
+                "&phi;&#770;",
+                (
+                    "The dimensionless value of &phi;: <code>(&phi; &minus; &phi;<sub>ref</sub>) / "
+                    "&Delta;&phi;</code>, using the three reference/span pairs below."
+                ),
+            ),
+            (
+                "c, c&#770;",
+                (
+                    "Dry CO&#8322; in ppm: <code>c = 420 + 1000 &middot; c&#770;</code> "
+                    "(<code>c<sub>ref</sub> = 420 ppm</code>, <code>&Delta;c = 1000 ppm</code>)."
+                ),
+            ),
+            (
+                "x<sub>H2O</sub>, x&#770;",
+                (
+                    "Water-vapour mole fraction: <code>x = 0.010 + 0.015 &middot; x&#770;</code> "
+                    "(<code>x<sub>ref</sub> = 0.010</code>, <code>&Delta;x = 0.015</code>)."
+                ),
+            ),
+            (
+                "T, &theta;",
+                (
+                    "Temperature: <code>T = 10 &deg;C + 30 &deg;C &middot; &theta;</code> "
+                    "(<code>&theta; = (T &minus; 10)/30</code>, 0 to 1)."
+                ),
+            ),
+            (
+                "t<sub>ref</sub>",
+                "300 s, the horizon over which every field is solved.",
+            ),
+            (
+                "L<sub>ref</sub>",
+                "7.7359 m, the room's length scale: half the long dimension of the room.",
+            ),
+            (
+                "u, &nu;<sub>t</sub>",
+                (
+                    "Velocity (m/s) and eddy viscosity (m&sup2;/s) of the frozen flow checkpoint: "
+                    "inputs, not outputs, so the scalar network cannot change the flow."
+                ),
+            ),
+            (
+                "D<sub>mol</sub>",
+                (
+                    "Molecular diffusivity: 1.60e-5 m&sup2;/s for CO&#8322;, 2.42e-5 m&sup2;/s for "
+                    "water vapour, <code>&nu;/Pr<sub>lam</sub></code> for heat."
+                ),
+            ),
+            (
+                "D&#770;<sub>par</sub>, D&#770;<sub>z</sub>",
+                (
+                    "Dimensionless horizontal (in-plane) and vertical diffusivities: "
+                    "<code>D&#770;<sub>par</sub> = (D<sub>mol</sub> + &nu;<sub>t</sub>/"
+                    "Sc<sub>turb</sub>) / (L<sub>ref</sub>&sup2; U<sub>ref</sub>)</code>, "
+                    "<code>D&#770;<sub>z</sub> = D&#770;<sub>par</sub> / (1 + 5 max(0, Ri))</code>."
+                ),
+            ),
+            (
+                "Sc<sub>turb</sub>",
+                "0.70, turbulent Schmidt number for CO&#8322; and water vapour.",
+            ),
+            (
+                "Pr<sub>lam</sub>, Pr<sub>turb</sub>",
+                "0.71 and 0.85, laminar and turbulent Prandtl numbers (used for heat).",
+            ),
+            (
+                "Ri",
+                (
+                    "Gradient Richardson number "
+                    "<code>(g/T<sub>v</sub>)(&part;T<sub>v</sub>/&part;z) / "
+                    "((&part;u/&part;z)&sup2; + (&part;v/&part;z)&sup2; + 1e-4)</code>: stable "
+                    "stratification damps vertical mixing."
+                ),
+            ),
+            (
+                "T<sub>v</sub>",
+                (
+                    "Virtual temperature in kelvin (the temperature a dry parcel needs to have the "
+                    "same density as the moist air)."
+                ),
+            ),
+            (
+                "g",
+                "9.81 m/s&sup2;, gravitational acceleration (in Ri).",
+            ),
+            (
+                "S&#770;, S<sub>person</sub>",
+                (
+                    "Source per unit volume and the per-person source rate: CO&#8322; 5.5 "
+                    "ppm&middot;m&sup3;/s, sensible heat 70 W, water vapour 50 g/h."
+                ),
+            ),
+            (
+                "n<sub>people</sub>",
+                (
+                    "Occupancy count, 0 to 40, a scenario input (no sensor reports it); it scales "
+                    "the spot sources."
+                ),
+            ),
+            (
+                "&phi;<sub>in</sub>",
+                (
+                    "Inlet (outdoor) value of the field: CO&#8322; 420 ppm; temperature and relative "
+                    "humidity from the scenario."
+                ),
+            ),
+            (
+                "u<sub>n</sub>",
+                (
+                    "Normal inflow speed <code>max(0, u &middot; n<sub>in</sub>)</code>; zero for a "
+                    "shut or outflowing window."
+                ),
+            ),
+            (
+                "n, n<sub>in</sub>",
+                "Unit normals: outward on walls and door outlets, inward at the windows.",
+            ),
+            (
+                "Q<sub>win</sub>, Q<sub>in</sub>",
+                "Volume flow through the windows in m&sup3;/s, used by the room-mean budget.",
+            ),
+            (
+                "V",
+                "444.8 m&sup3;, the room volume.",
+            ),
+            (
+                "&gamma;<sub>wall</sub>",
+                (
+                    "Wall heat-exchange rate <code>h / (&rho; c<sub>p</sub>)</code> in "
+                    "s<sup>-1</sup>, with h = 4 W/m&sup2;K, &rho; = 1.204 kg/m&sup3;, "
+                    "c<sub>p</sub> = 1005 J/kgK."
+                ),
+            ),
+            (
+                "RH",
+                (
+                    "Relative humidity in percent, derived from T and x with Magnus-Tetens: "
+                    "<code>p<sub>ws</sub>(T) = 6.1094 exp(17.625 T / (T + 243.04))</code> hPa, "
+                    "<code>RH = 100 x p<sub>atm</sub> / p<sub>ws</sub></code>, "
+                    "p<sub>atm</sub> = 1013.25 hPa."
+                ),
+            ),
+        ),
         conditions=(
             (
                 "initial condition (t = 0)",
@@ -688,6 +1282,10 @@ def render_page(page: ModelPage) -> str:
 
 <h2 id="equations">Equations</h2>
 {equations}
+
+<h2 id="symbols">Symbols and parameters</h2>
+<table><thead><tr><th>Symbol</th><th>Meaning</th></tr></thead>
+<tbody>{_rows(page.symbols)}</tbody></table>
 
 <h2 id="conditions">Boundary and initial conditions</h2>
 <table><thead><tr><th>Surface / statement</th><th>Condition</th></tr></thead>
