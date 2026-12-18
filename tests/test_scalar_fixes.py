@@ -109,3 +109,10 @@ def test_robin_closed_room_temperature_matches_analytic_solution():
     )
     assert math.isclose(exp["temp_c"], analytic, rel_tol=1e-6)
     assert 0.70 < exp["temp_c"] < 0.78
+
+
+def test_progress_plot_uses_fixed_colour_ranges():
+    from training.train_scalars_pinn import PROGRESS_CO2_RANGE, PROGRESS_TEMP_RANGE
+
+    assert PROGRESS_CO2_RANGE == (380.0, 1500.0)
+    assert PROGRESS_TEMP_RANGE == (10.0, 35.0)

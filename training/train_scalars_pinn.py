@@ -520,6 +520,8 @@ SCALAR_LAYERS = 4
 SCALAR_SEED = 0
 TIME_GATE_BASE_RATE = 2.0
 TIME_GATE_FLOW_GAIN = 30.0
+PROGRESS_CO2_RANGE = (380.0, 1500.0)
+PROGRESS_TEMP_RANGE = (10.0, 35.0)
 
 
 class ConditionedScalarsRFFMLP(nn.Module):
@@ -2592,12 +2594,8 @@ def plot_scalars_progress(
     zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
     k = int(np.argmin(np.abs(zs - z_mid)))
 
-    co2_lo = min(float(np.min(dry)), float(np.min(wet)))
-    co2_hi = max(float(np.max(dry)), float(np.max(wet)))
-    pad = 0.02 * max(co2_hi - co2_lo, 1.0)
-    co2_lo, co2_hi = co2_lo - pad, co2_hi + pad
-    temp_lo = float(np.min(temp)) - 0.2
-    temp_hi = float(np.max(temp)) + 0.2
+    co2_lo, co2_hi = PROGRESS_CO2_RANGE
+    temp_lo, temp_hi = PROGRESS_TEMP_RANGE
 
     figure, axes = plt.subplots(
         2, 2, figsize=(16, 10), dpi=110, constrained_layout=True
