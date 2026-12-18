@@ -31,6 +31,7 @@ if str(_REPO_ROOT) not in sys.path:
 from training.train_rans_temperature import (
     GEOMETRY_DIR,
     OUTPUT_ROOT,
+    QUIESCENT_DELTA,
     DistanceGrid,
     FluidMask,
     Geometry,
@@ -616,9 +617,11 @@ def build_conditioning_vectors(
 ) -> torch.Tensor:
     """(B,) tensors + (B, 25, 3) anchor fields -> (B, 89) conditioning.
 
-    Column map: 0 N/40; 1..6 mu; 7 Q*; 8 mean(mu); 9 C_amb*; 10 x_in*; 11 T_in*;
-    12 (Tv_top-Tv_bot)/10; 13 (mean Tv-293.15)/15; 14..38 C_anchor*;
-    39..63 x_anchor*; 64..88 T_anchor*.
+    Column map: 0 N/40; 1..6 mu; 7 Q*; 8 mean(mu); 9 C_in_eff*; 10 x_in_eff*;
+    11 T_in_eff*; 12 (Tv_top-Tv_bot)/10; 13 (mean Tv-293.15)/15; 14..38 C_anchor*;
+    39..63 x_anchor*; 64..88 T_anchor*. Columns 9-11 blend the anchor-mean initial
+    state towards the outdoor value by q_gate = tanh(sum(mu) / QUIESCENT_DELTA),
+    so a room with every window shut cannot see any outdoor air.
     """
     dtype = phi0_anchors_phys.dtype
     device = phi0_anchors_phys.device
@@ -631,6 +634,13 @@ def build_conditioning_vectors(
     area_fraction = areas / areas.sum()
     q_star = (window_mus * area_fraction.unsqueeze(0)).sum(dim=1)
     mean_mu = window_mus.mean(dim=1)
+    q_gate = torch.tanh(window_mus.sum(dim=1) / float(QUIESCENT_DELTA))
+    c_mean = phi0_anchors_phys[..., 0].mean(dim=1)
+    x_mean = phi0_anchors_phys[..., 1].mean(dim=1)
+    t_mean = phi0_anchors_phys[..., 2].mean(dim=1)
+    c_in_eff = c_mean + q_gate * (c_amb_ppm - c_mean)
+    x_in_eff = x_mean + q_gate * (x_in - x_mean)
+    t_in_eff = t_mean + q_gate * (t_in_c - t_mean)
     tv = virtual_temp_kelvin(
         phi0_anchors_phys[..., 2], phi0_anchors_phys[..., 1]
     )  # (B, 25), K
@@ -647,9 +657,9 @@ def build_conditioning_vectors(
             window_mus,
             q_star.unsqueeze(1),
             mean_mu.unsqueeze(1),
-            ((c_amb_ppm - C_REF_PPM) / DELTA_C_PPM).unsqueeze(1),
-            ((x_in - X_REF) / DELTA_X).unsqueeze(1),
-            ((t_in_c - T_MIN_C) / DELTA_T_C).unsqueeze(1),
+            ((c_in_eff - C_REF_PPM) / DELTA_C_PPM).unsqueeze(1),
+            ((x_in_eff - X_REF) / DELTA_X).unsqueeze(1),
+            ((t_in_eff - T_MIN_C) / DELTA_T_C).unsqueeze(1),
             strat.unsqueeze(1),
             mean_tv.unsqueeze(1),
             anchor_c,
@@ -1960,7 +1970,7 @@ def refresh_rar_bank(
     return select_top_pool(pool, scores, keep)
 
 
-SCALAR_MODEL_ARCH = "scalars_rff_mlp_v1"
+SCALAR_MODEL_ARCH = "scalars_rff_mlp_v2"
 
 
 def make_scalar_scales(geometry: Geometry, cfg: ScalarConfig) -> Scales:

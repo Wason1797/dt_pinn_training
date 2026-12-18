@@ -333,7 +333,7 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
     broken["model_arch"] = "other"
     bad_path = tmp_path / "bad.pth"
     torch.save(broken, bad_path)
-    with pytest.raises(ValueError, match="scalars_rff_mlp_v1"):
+    with pytest.raises(ValueError, match="scalars_rff_mlp_v2"):
         load_scalar_checkpoint(bad_path)
 
 
