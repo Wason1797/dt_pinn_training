@@ -7,6 +7,8 @@ import torch
 from training.train_scalars_pinn import (
     ConditionedScalarsRFFMLP,
     build_conditioning_vectors,
+    cdr_residual,
+    window_scalar_residual,
 )
 
 
@@ -50,3 +52,33 @@ def test_flow_adapted_time_gate_is_exact_at_t0_and_faster_when_open():
     assert float(pred_early[1, 0] - phi0[1, 0]) > 4.0 * float(
         pred_early[0, 0] - phi0[0, 0]
     )
+
+
+def test_window_and_cdr_advection_normalization_bounds_high_speed_residuals():
+    u_fast = torch.tensor([[0.0, -5.0, 0.0]])
+    grad = torch.tensor([[0.0, 100.0, 0.0]])
+    zeros1 = torch.zeros((1, 1))
+    zeros3 = torch.zeros((1, 3))
+    r_cdr = cdr_residual(
+        zeros1,
+        grad,
+        zeros3,
+        u_fast,
+        torch.tensor([[1e-3]]),
+        torch.tensor([[1e-3]]),
+        zeros1,
+        1000.0,
+        l_ref=7.7355,
+    )
+    assert abs(float(r_cdr)) < 1.0  # O(0.1), not O(20)
+    r_win_t0 = window_scalar_residual(
+        torch.tensor([[1400.0]]),
+        torch.tensor([[420.0]]),
+        zeros1,
+        torch.tensor([[5.0]]),
+        torch.tensor([[1e-3]]),
+        1000.0,
+        l_ref=7.7355,
+        tau_tilde=torch.tensor([[0.0]]),
+    )
+    assert float(r_win_t0) == 0.0

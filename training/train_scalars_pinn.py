@@ -60,6 +60,7 @@ from training.train_rans_temperature import (
 from training.train_rans_temperature import evaluate as evaluate_flow
 
 HORIZON_S = 300.0
+WINDOW_STARTUP_TAU = 0.02
 N_MAX = 40
 P_ATM_HPA = 1013.25
 P_ATM_PA = 101325.0
@@ -853,7 +854,10 @@ def cdr_residual(
     All derivative arguments are w.r.t. x_tilde (and tau_tilde for ``dphi_dtau``),
     in physical units of phi_hat. ``d_parallel``/``d_z`` are evaluated locally; the
     spatial gradient of D_eff is not differentiated (the frozen backbone detaches
-    nu_t), which is recorded as an approximation in the plan's Risks.
+    nu_t), which is recorded as an approximation in the plan's Risks. The residual is
+    normalised by the detached local advection scale ``max(1, (t_ref/l_ref)|u|)`` so it
+    is O(1) at rest and in a fast jet; this is a loss scaling only, the operator is
+    unchanged.
     """
     advection = (
         u_total[:, 0:1] * grad_phi[:, 0:1]
@@ -863,12 +867,15 @@ def cdr_residual(
     diffusion = (
         d_parallel * (hess_diag[:, 0:1] + hess_diag[:, 1:2]) + d_z * hess_diag[:, 2:3]
     )
+    adv_scale = torch.clamp(
+        (t_ref / l_ref) * u_total.norm(dim=1, keepdim=True), min=1.0
+    ).detach()
     return (
         dphi_dtau
         + (t_ref / l_ref) * advection
         - (t_ref / l_ref**2) * diffusion
         - t_ref * source
-    ) / float(delta_phi)
+    ) / (float(delta_phi) * adv_scale)
 
 
 def window_scalar_residual(
@@ -880,16 +887,24 @@ def window_scalar_residual(
     delta_phi: float,
     l_ref: float,
     t_ref: float = HORIZON_S,
+    tau_tilde: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """(N, 1) self-switching Danckwerts inflow BC.
+    """(N, 1) self-switching Danckwerts inflow BC, normalised by inflow advection.
 
     ``normal_grad_phi`` is n_in . d(phi_hat)/dx_tilde. With u_normal_in = max(0, u.n_in)
-    the shut-window case (u=0) collapses to the zero-flux Neumann condition.
+    the shut-window case (u=0) collapses to the zero-flux Neumann condition. The residual
+    is divided by max(1, (t_ref/l_ref) u_normal_in); when ``tau_tilde`` is given it is
+    multiplied by tanh(tau_tilde / WINDOW_STARTUP_TAU), which relaxes the incompatible
+    jump between the hard t=0 field and the inflow value over the first 2 % of the horizon.
     """
-    return (
+    adv_scale = torch.clamp((t_ref / l_ref) * u_normal_in, min=1.0).detach()
+    res = (
         (t_ref / l_ref) * u_normal_in * (phi_hat - phi_in)
         - (t_ref / l_ref**2) * d_parallel * normal_grad_phi
-    ) / float(delta_phi)
+    ) / (float(delta_phi) * adv_scale)
+    if tau_tilde is not None:
+        res = res * torch.tanh(tau_tilde / WINDOW_STARTUP_TAU).detach()
+    return res
 
 
 def neumann_residual(normal_grad_phi: torch.Tensor, delta_phi: float) -> torch.Tensor:
@@ -1673,6 +1688,7 @@ def compute_loss_terms(
                 d_par_w[:, field : field + 1],
                 FIELD_DELTAS[field],
                 l_ref,
+                tau_tilde=tau_w,
             )
             collected[f"win_{FIELD_NAMES[field]}"].append(residual_w.abs().mean())
         # ---- doors: zero normal flux for all three fields
