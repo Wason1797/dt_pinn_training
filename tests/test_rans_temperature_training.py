@@ -6,8 +6,8 @@ import json
 from functools import lru_cache
 
 import numpy as np
-import pyvista as pv
 import pytest
+import pyvista as pv
 import torch
 
 from training.train_rans_temperature import (
@@ -190,8 +190,6 @@ def test_loss_keys_and_steady_stage_drop_both_ic_terms():
         "momentum_z",
         "continuity",
         "energy",
-        "thermal_bounds",
-        "isothermal",
         "windows",
         "windows_t",
         "doors",
@@ -207,7 +205,8 @@ def test_loss_keys_and_steady_stage_drop_both_ic_terms():
     steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
     assert "ic" in stage_keys(transient) and "ic_t" in stage_keys(transient)
     assert "ic" not in stage_keys(steady) and "ic_t" not in stage_keys(steady)
-    assert len(stage_keys(steady)) == 15
+    assert len(stage_keys(transient)) == 15
+    assert len(stage_keys(steady)) == 13
 
 
 def test_scalar_losses_include_thermal_terms_with_declared_norms():
@@ -249,12 +248,12 @@ def test_balancer_floors_are_scaled_below_the_term_count():
         "flux": cfg.floor_flux,
         "slab_flux": cfg.floor_slab_flux,
         "door_flux": cfg.floor_door_flux,
-        "thermal_bounds": cfg.floor_thermal_bounds,
-        "isothermal": cfg.floor_isothermal,
     }
     steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
+    assert sum(floors.values()) == 10.0
     assert sum(floors.values()) < len(stage_keys(steady))
-    assert floors["windows"] > floors["continuity"] > floors["walls_t"]
+    assert floors["continuity"] == 2.0
+    assert floors["windows"] >= floors["continuity"] > floors["walls_t"]
 
 
 def test_export_snapshot_writes_temperature_arrays_in_celsius(tmp_path):
@@ -315,6 +314,7 @@ def test_thermal_run_config_defaults_and_cli_overrides():
         2.0,
         0.25,
     )
+    assert cfg.floor_continuity == 2.0
     assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
         6_000,
         4_000,
@@ -376,6 +376,13 @@ def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path)
     )
     for key, value in before_temperature.items():
         assert torch.equal(new_model.state_dict()[key], value)
+    features = torch.rand(16, 12, dtype=torch.float32)
+    features[:, 10] = torch.rand(16)
+    features[:, 11] = torch.rand(16)
+    with torch.no_grad():
+        old_out = old_model(features[:, :10])
+        new_out = new_model(features)
+    assert torch.allclose(new_out[:, :4], old_out, atol=1e-6)
     with pytest.raises(ValueError, match="fourier_mlp_v3"):
         load_checkpoint(checkpoint)
 
@@ -467,23 +474,32 @@ def test_ic_t_uses_squared_loss():
     assert torch.isclose(losses["ic_t"], torch.tensor(0.01, dtype=torch.float64))
 
 
-def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_fresh(
-    tmp_path,
+@pytest.mark.parametrize(
+    "arch", ["fourier_mlp_v4_thermal", "fourier_mlp_v5_thermal_branch"]
+)
+def test_warm_start_from_accepts_older_thermal_checkpoints_and_leaves_branches_fresh(
+    tmp_path, arch
 ):
     geometry, scales, grids, _ = _scene()
     old_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
     old_state = {key: value.clone() for key, value in old_model.state_dict().items()}
-    old_state["temperature.0.weight"] = torch.randn(64, 16)
-    old_state["temperature.0.bias"] = torch.randn(64)
-    old_state["temperature.2.weight"] = torch.randn(1, 64)
-    old_state["temperature.2.bias"] = torch.randn(1)
-    # Make the theta columns of first.weight visibly non-zero: the v4 file's had norm 0.41.
-    old_state["first.weight"][:, -2:] = 0.25
+    # Old 12-column trunks carry two extra theta columns; the v6 trunk must drop them.
+    old_state["first.weight"] = torch.cat(
+        [
+            old_state["first.weight"],
+            torch.full((old_state["first.weight"].shape[0], 2), 0.25),
+        ],
+        dim=1,
+    )
+    # Sentinel values with the same shapes as the fresh v6 branches catch a missing skip.
+    for key in list(old_state):
+        if key.startswith(("temperature.", "buoyancy_vel.")):
+            old_state[key] = torch.full_like(old_state[key], 0.75)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    checkpoint = tmp_path / "v4.pth"
+    checkpoint = tmp_path / f"{arch}.pth"
     torch.save(
         {
-            "model_arch": "fourier_mlp_v4_thermal",
+            "model_arch": arch,
             "model_shape": {
                 "n_f": 8,
                 "width": 16,
@@ -519,22 +535,21 @@ def test_warm_start_from_accepts_a_v4_thermal_checkpoint_and_leaves_the_branch_f
         checkpoint,
     )
     new_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    before_temperature = {
+    before_branches = {
         key: value.clone()
         for key, value in new_model.state_dict().items()
-        if key.startswith("temperature.")
+        if key.startswith(("temperature.", "buoyancy_vel."))
     }
     warmed, _ = warm_start_from(checkpoint, new_model, mask, scales)
     state = warmed.state_dict()
     airflow_width = 2 * 8 + 7
+    assert tuple(state["first.weight"].shape) == (16, airflow_width)
     assert torch.allclose(
-        state["first.weight"][:, :airflow_width],
-        old_state["first.weight"][:, :airflow_width],
+        state["first.weight"], old_state["first.weight"][:, :airflow_width]
     )
-    assert torch.count_nonzero(state["first.weight"][:, airflow_width:]) == 0
     assert torch.allclose(state["hidden.0.weight"], old_state["hidden.0.weight"])
     assert torch.allclose(state["velocity.weight"], old_state["velocity.weight"])
-    for key, value in before_temperature.items():
+    for key, value in before_branches.items():
         assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
 
 
@@ -565,6 +580,11 @@ class _StubThermalModel(torch.nn.Module):
 def test_thermal_response_separates_collapse_room_echo_and_inlet_response():
     geometry, scales, grids, fluid = _scene()
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    torch.manual_seed(0)
+    untrained = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    flat = thermal_response(untrained, mask, scales, grids.mask, fluid, samples=64)
+    assert flat["theta_deviation_noniso"] > 0.02
+    assert flat["theta_std_noniso"] < 1e-6
     constant = thermal_response(
         _StubThermalModel(value=0.5), mask, scales, grids.mask, fluid, samples=64
     )

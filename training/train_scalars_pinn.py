@@ -704,7 +704,7 @@ def assert_compatible_geometry(flow_scales: Scales, scalar_scales: Scales) -> No
 
 
 class FrozenFlowBackbone:
-    """Pre-trained fourier_mlp_v5_thermal_branch evaluated as a frozen flow/turbulence provider."""
+    """Pre-trained fourier_mlp_v6_thermal_mixing evaluated as a frozen flow/turbulence provider."""
 
     def __init__(self, checkpoint_path: Path | str, device: str = "cpu") -> None:
         self.path = Path(checkpoint_path)

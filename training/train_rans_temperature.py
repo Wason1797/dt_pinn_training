@@ -48,14 +48,12 @@ log = logging.getLogger("rans")
 FLOOR_ENERGY = 0.5
 FLOOR_WINDOWS_T = 2.0
 FLOOR_WALLS_T = 0.25
-FLOOR_CONTINUITY = 1.25
+FLOOR_CONTINUITY = 2.0
 FLOOR_WINDOWS = 2.0
 FLOOR_MOMENTUM = 0.5
 FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
-FLOOR_THERMAL_BOUNDS = 0.5
-FLOOR_ISOTHERMAL = 0.5
 
 
 @dataclass(frozen=True)
@@ -79,8 +77,6 @@ class RunConfig:
     floor_energy: float = FLOOR_ENERGY
     floor_windows_t: float = FLOOR_WINDOWS_T
     floor_walls_t: float = FLOOR_WALLS_T
-    floor_thermal_bounds: float = FLOOR_THERMAL_BOUNDS
-    floor_isothermal: float = FLOOR_ISOTHERMAL
     delta_wall: float = 0.12  # m, hard no-slip layer thickness
     delta_frame: float = 0.05  # m, inlet taper at the window frame
     # time horizon: three GEOMETRIC windows (section 2.4), one source of truth for every consumer
@@ -1420,7 +1416,7 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
         engine.draw(n_sobol).numpy().astype(np.float64) if n_sobol else np.zeros((0, 8))
     )
     if n_sobol >= OPEN_ISOTHERMAL_MIN_SOBOL_ROWS:
-        # Open-window isothermal anchor so isothermal_residual supervises A12 (mu > 0)
+        # Open-window isothermal anchor kept for sampling coverage (A12 is exact by construction)
         sobol[0, 6] = sobol[0, 7]
 
     sparse = np.zeros((n_sparse, 8))
@@ -2353,7 +2349,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_mlp_v5_thermal_branch"
+MODEL_ARCH = "fourier_mlp_v6_thermal_mixing"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2361,30 +2357,23 @@ loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``R
 a size mismatch three frames inside torch, and the operator's next move is to guess.
 ``load_checkpoint`` compares this string first and names both architectures.
 
-v5_thermal_branch: (N, 12) -> (N, 5). The airflow trunk is unchanged from v4_thermal; the
-temperature head reads the first hidden layer and the nine parameter columns directly and predicts
-a logit deviation from the room baseline ``theta_room``. It therefore starts at ``theta = theta_room``
-and does not depend on the warm-started trunk's terminal layer (measured output std 0.010), which
-starved the v4 temperature head at ``theta == 0.500`` for a whole 20 000-step run.
-Old ``fourier_mlp_v4_thermal`` and ``fourier_mlp_v3`` checkpoints are accepted by
-``warm_start_from`` only; ``load_checkpoint`` / ``--resume`` refuse both by name.
+v6_thermal_mixing: (N, 12) -> (N, 5). The airflow trunk reads only the spatial Fourier lift plus
+tau and the six mu columns (2*n_f + 7 = 135 columns); ``theta_in``/``theta_room`` never enter the
+trunk, only the thermal and buoyancy branches. The temperature field is a mixing fraction between
+``theta_room`` and ``theta_in``:
+``theta = theta_room + (theta_in - theta_room) * quiescent_gate(mu) * sigmoid(head)``,
+so the maximum principle and isothermal invariance hold by construction. The thermal head reads
+``hidden[0]``, the nine non-spatial feature columns and the six ``tanh(mu / QUIESCENT_DELTA)``
+gate columns. Old ``fourier_mlp_v5_thermal_branch``, ``fourier_mlp_v4_thermal`` and
+``fourier_mlp_v3`` checkpoints are accepted by ``warm_start_from`` only; ``load_checkpoint`` /
+``--resume`` refuse them by name.
 """
 
-THETA_HEAD_MIN = -0.05
-THETA_HEAD_MAX = 1.05
-THETA_HEAD_SPAN = THETA_HEAD_MAX - THETA_HEAD_MIN
+AIRFLOW_PARAM_DIMS = 7  # tau + six mu; the airflow trunk never sees theta
+MU_GATE_DIMS = 6
 TEMPERATURE_HEAD_WIDTH = 128
-
-
-def bounded_theta(logit: torch.Tensor) -> torch.Tensor:
-    """Unconstrained logit -> dimensionless theta in (THETA_HEAD_MIN, THETA_HEAD_MAX)."""
-    return THETA_HEAD_SPAN * torch.sigmoid(logit) + THETA_HEAD_MIN
-
-
-def theta_logit(theta: torch.Tensor) -> torch.Tensor:
-    """Inverse of ``bounded_theta``; clamped so a theta_room slightly outside [0, 1] stays finite."""
-    fraction = ((theta - THETA_HEAD_MIN) / THETA_HEAD_SPAN).clamp(1e-4, 1.0 - 1e-4)
-    return torch.logit(fraction)
+TEMPERATURE_HEAD_BIAS_INIT = -3.0
+BUOYANCY_HEAD_WIDTH = 128
 
 
 class FourierMLP(nn.Module):
@@ -2411,25 +2400,39 @@ class FourierMLP(nn.Module):
         ) * fourier_spatial
         self.frequencies = nn.Parameter(frequencies)
 
-        self.encoded_width = 2 * int(n_f) + self.param_dims  # 128 + 9 = 137
+        self.encoded_width = 2 * int(n_f) + AIRFLOW_PARAM_DIMS  # 128 + 7 = 135
         self.first = nn.Linear(self.encoded_width, width)
         self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
         self.activations = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
+        self.temperature_input_dims = self.param_dims + MU_GATE_DIMS
         self.temperature = nn.Sequential(
-            nn.Linear(width + self.param_dims, TEMPERATURE_HEAD_WIDTH),
+            nn.Linear(width + self.temperature_input_dims, TEMPERATURE_HEAD_WIDTH),
             nn.SiLU(),
             nn.Linear(TEMPERATURE_HEAD_WIDTH, TEMPERATURE_HEAD_WIDTH),
             nn.SiLU(),
             nn.Linear(TEMPERATURE_HEAD_WIDTH, 1),
         )
-        # Zero-init the last layer: at step 0 the head deviates by exactly 0 from the room
-        # baseline theta = theta_room, so the warm-started airflow sees no buoyancy shock and the
-        # walls_t residual starts at zero. The first step gives the last layer a gradient (the
-        # pre-activations are non-zero); from the second step the whole branch trains.
-        nn.init.zeros_(self.temperature[-1].weight)
-        nn.init.zeros_(self.temperature[-1].bias)
+        # Bias -3 gives a small healthy mixing fraction at step 0 (sigmoid(-3) ~= 0.047) with a
+        # useful gradient, instead of a zero-init head whose zero-loss terms trip the balancer.
+        temperature_out = self.temperature[-1]
+        if not isinstance(temperature_out, nn.Linear):
+            raise TypeError("temperature head must end in a Linear layer")
+        nn.init.zeros_(temperature_out.weight)
+        nn.init.constant_(temperature_out.bias, TEMPERATURE_HEAD_BIAS_INIT)
+        self.buoyancy_vel = nn.Sequential(
+            nn.Linear(width + self.temperature_input_dims + 1, BUOYANCY_HEAD_WIDTH),
+            nn.SiLU(),
+            nn.Linear(BUOYANCY_HEAD_WIDTH, BUOYANCY_HEAD_WIDTH),
+            nn.SiLU(),
+            nn.Linear(BUOYANCY_HEAD_WIDTH, 3),
+        )
+        buoyancy_out = self.buoyancy_vel[-1]
+        if not isinstance(buoyancy_out, nn.Linear):
+            raise TypeError("buoyancy branch must end in a Linear layer")
+        nn.init.zeros_(buoyancy_out.weight)
+        nn.init.zeros_(buoyancy_out.bias)
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
@@ -2438,12 +2441,12 @@ class FourierMLP(nn.Module):
         self.layers = int(layers)
 
     def encode(self, features: torch.Tensor) -> torch.Tensor:
-        """(N, 12) -> (N, 2*n_f + 9): the periodic lift on space, the parameters verbatim."""
+        """(N, 12) -> (N, 2*n_f + 7): spatial lift plus tau and the six mu columns."""
         angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
-        return torch.cat(
-            [torch.sin(angle), torch.cos(angle), features[:, self.spatial_dims :]],
-            dim=-1,
-        )
+        airflow_params = features[
+            :, self.spatial_dims : self.spatial_dims + AIRFLOW_PARAM_DIMS
+        ]
+        return torch.cat([torch.sin(angle), torch.cos(angle), airflow_params], dim=-1)
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         encoded = self.encode(features)
@@ -2451,21 +2454,23 @@ class FourierMLP(nn.Module):
         hidden = hidden_first
         for index, linear in enumerate(self.hidden):
             hidden = self.activations[index + 1](linear(hidden))
-        # The temperature branch must not read the terminal hidden layer: after the airflow warm
-        # start its output std is 0.010 and a head on it cannot learn (measured: theta pinned at
-        # 0.500 +/- 0.0002 for 20 000 steps). hidden[0] keeps std ~1.3, and the nine parameter
-        # columns (tau, 6 mu, theta_in, theta_room) enter raw so theta_in/theta_room are O(1)
-        # inputs to the head.
-        # Rejected alternative: theta = theta_room + (theta_in - theta_room) * sigmoid(head)
-        # enforces the maximum principle exactly but keeps theta inside [theta_in, theta_room]
-        # everywhere, which an internal heat source (the scalar model has one) cannot represent.
+        # The temperature branch reads hidden[0] (std ~1.3), the nine non-spatial feature
+        # columns and the six tanh(mu / QUIESCENT_DELTA) gate columns. Keep theta inside
+        # [min(theta_in, theta_room), max(theta_in, theta_room)] by construction; it is not
+        # multiplied by the velocity wall mask ell.
+        mu = features[:, 4:10]
+        theta_in = features[:, 10:11]
+        theta_room = features[:, 11:12]
+        dtheta_in = theta_in - theta_room
+        mu_gate = torch.tanh(mu / QUIESCENT_DELTA)
         thermal_input = torch.cat(
-            [hidden_first, features[:, self.spatial_dims :]], dim=-1
+            [hidden_first, features[:, self.spatial_dims :], mu_gate], dim=-1
         )
-        theta = bounded_theta(
-            theta_logit(features[:, -1:]) + self.temperature(thermal_input)
-        )
-        return torch.cat([self.velocity(hidden), self.pressure(hidden), theta], dim=-1)
+        mix = quiescent_gate(mu) * torch.sigmoid(self.temperature(thermal_input))
+        theta = theta_room + dtheta_in * mix
+        buoyancy_input = torch.cat([thermal_input, mix], dim=-1)
+        uvw = self.velocity(hidden) + dtheta_in * self.buoyancy_vel(buoyancy_input)
+        return torch.cat([uvw, self.pressure(hidden), theta], dim=-1)
 
 
 def physical_temperature(theta: torch.Tensor, scales: Scales) -> torch.Tensor:
@@ -3024,6 +3029,25 @@ def window_thermal_residual(
     return theta - target
 
 
+def balanced_window_weights(drive: torch.Tensor) -> torch.Tensor:
+    """(B, W, M) or (B, W, M, 1) -> detached sqrt weights, 50/50 per mixed row."""
+    orig_shape = drive.shape
+    d = drive.squeeze(-1) if (drive.ndim == 4 and drive.shape[-1] == 1) else drive
+    if d.ndim != 3:
+        raise ValueError(f"Expected (B, W, M) or (B, W, M, 1), got {tuple(orig_shape)}")
+    is_open = (d > 0.0).to(d.dtype)
+    open_frac = is_open.mean(dim=(1, 2), keepdim=True)
+    closed_frac = 1.0 - open_frac
+    mixed = (open_frac > 0.0) & (closed_frac > 0.0)
+    w_mixed = torch.where(
+        d > 0.0,
+        0.5 / open_frac.clamp(min=1e-4),
+        0.5 / closed_frac.clamp(min=1e-4),
+    )
+    weight = torch.where(mixed, w_mixed, torch.ones_like(d))
+    return weight.sqrt().reshape(orig_shape).detach()
+
+
 # ---------------------------------------------------------------------------
 # Losses, balancing and one step (Phase 6)
 # ---------------------------------------------------------------------------
@@ -3154,8 +3178,6 @@ LossKey = Literal[
     "momentum_z",
     "continuity",
     "energy",
-    "thermal_bounds",
-    "isothermal",
     "windows",
     "windows_t",
     "doors",
@@ -3167,7 +3189,7 @@ LossKey = Literal[
     "ic",
     "ic_t",
 ]
-"""The seventeen term names, as a type: a bare ``str`` key is how a typo becomes a silent weight."""
+"""The fifteen term names, as a type: a bare ``str`` key is how a typo becomes a silent weight."""
 
 LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_x",
@@ -3175,8 +3197,6 @@ LOSS_KEYS: Tuple[LossKey, ...] = (
     "momentum_z",
     "continuity",
     "energy",
-    "thermal_bounds",
-    "isothermal",
     "windows",
     "windows_t",
     "doors",
@@ -3205,8 +3225,6 @@ class Residuals(TypedDict, total=False):
     momentum: "torch.Tensor"  # (N, 3) dimensionless momentum residual
     continuity: "torch.Tensor"  # (N,)
     energy: "torch.Tensor"  # (N, 1) thermal transport residual
-    thermal_bounds: "torch.Tensor"  # (N, 1) maximum-principle violation
-    isothermal: "torch.Tensor"  # (K, 1) isothermal deviation
     windows: "torch.Tensor"  # (N, 3)
     windows_t: "torch.Tensor"  # (N, 1) window temperature target residual
     doors: "torch.Tensor"  # (N, 5): gauge, 3 velocity gradients, thermal gradient
@@ -3220,15 +3238,13 @@ class Residuals(TypedDict, total=False):
 
 
 class ScalarLosses(TypedDict, total=False):
-    """The seventeen scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
+    """The fifteen scalars, before the weights. Same ``total=False`` reason as ``Residuals``."""
 
     momentum_x: "torch.Tensor"
     momentum_y: "torch.Tensor"
     momentum_z: "torch.Tensor"
     continuity: "torch.Tensor"
     energy: "torch.Tensor"
-    thermal_bounds: "torch.Tensor"
-    isothermal: "torch.Tensor"
     windows: "torch.Tensor"
     windows_t: "torch.Tensor"
     doors: "torch.Tensor"
@@ -3321,8 +3337,6 @@ class StepRow(TypedDict, total=False):
     momentum_z: float
     continuity: float
     energy: float
-    thermal_bounds: float
-    isothermal: float
     windows: float
     windows_t: float
     doors: float
@@ -3353,7 +3367,7 @@ def _step_row(
 def scalar_losses(
     residuals: Residuals, stage: Stage, window_scale: float = 1.0
 ) -> TermTensors:
-    """The seventeen (or fifteen) numbers the optimiser sees, with stable keys.
+    """The fifteen (or thirteen) numbers the optimiser sees, with stable keys.
 
     Momentum and continuity are mean squares; the boundary and initial-condition terms are the mean
     L1 norm over the three components (a boundary that is 0.1 m/s wrong everywhere must not be worth
@@ -3375,10 +3389,6 @@ def scalar_losses(
         losses["continuity"] = residuals["continuity"].pow(2).mean()
     if "energy" in residuals:
         losses["energy"] = residuals["energy"].pow(2).mean()
-    if "thermal_bounds" in residuals:
-        losses["thermal_bounds"] = residuals["thermal_bounds"].pow(2).mean()
-    if "isothermal" in residuals:
-        losses["isothermal"] = residuals["isothermal"].pow(2).mean()
     if "windows" in residuals:
         # Squared, not L1. Measured in stage 4: `windows` fell 1.3x in 2 000 steps while the squared
         # terms fell 14-21x, because an L1 gradient has magnitude 1 whether an inlet is 0.05 or
@@ -3643,7 +3653,16 @@ MOMENTUM_FORCE_SCALE_REF_MU = 0.5
 MOMENTUM_FORCE_SCALE_FLOOR = (
     0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
 )
-ISOTHERMAL_TOLERANCE = 1e-6
+CONTINUITY_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
+
+
+def continuity_velocity_scale(features: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached per-row speed scale normalized to 1.0 at mu=0.5 and mu=0."""
+    mu_max = features[:, 4:10].amax(dim=1, keepdim=True)
+    scale = (
+        torch.clamp(mu_max, min=CONTINUITY_SCALE_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    )
+    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
 def momentum_force_scale(
@@ -3664,25 +3683,6 @@ def momentum_force_scale(
     scale = raw / ref_scale
     # Do not amplify closed-room (mu == 0) rows where u == 0 identically.
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
-
-
-def thermal_bounds_residual(
-    theta: torch.Tensor, theta_in: torch.Tensor, theta_room: torch.Tensor
-) -> torch.Tensor:
-    """(N, 1) maximum-principle violation outside [min(theta_in, theta_room), max(...)]."""
-    low = torch.minimum(theta_in, theta_room)
-    high = torch.maximum(theta_in, theta_room)
-    return F.relu(low - theta) + F.relu(theta - high)
-
-
-def isothermal_residual(
-    theta: torch.Tensor, theta_in: torch.Tensor, theta_room: torch.Tensor
-) -> torch.Tensor:
-    """(K, 1) deviation from theta_room on isothermal rows where theta_in == theta_room."""
-    iso_mask = (theta_in - theta_room).abs().reshape(-1) < ISOTHERMAL_TOLERANCE
-    if not iso_mask.any():
-        return torch.zeros((1, 1), dtype=theta.dtype, device=theta.device)
-    return theta[iso_mask] - theta_room[iso_mask]
 
 
 def interior_residuals(
@@ -3717,10 +3717,9 @@ def interior_residuals(
         ri_0=scales.ri_0,
     )
     force_scale = momentum_force_scale(features, scales)
-    theta_in = features[:, 10:11]
     return {
         "momentum": mom / force_scale,
-        "continuity": continuity(interior),
+        "continuity": continuity(interior) / continuity_velocity_scale(features),
         "energy": energy_residual(
             interior.uvw,
             interior.theta,
@@ -3732,12 +3731,6 @@ def interior_residuals(
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
-        ),
-        "thermal_bounds": thermal_bounds_residual(
-            interior.theta, theta_in, interior.theta_room
-        ),
-        "isothermal": isothermal_residual(
-            interior.theta, theta_in, interior.theta_room
         ),
     }
 
@@ -3828,8 +3821,14 @@ def boundary_residuals(
     theta_in_win = batch.windows[..., 10].reshape(-1, 1)
     theta_room_win = batch.windows[..., 11].reshape(-1, 1)
     drive = mu_rows.gather(1, window_index.reshape(-1, 1))
-    residuals["windows_t"] = window_thermal_residual(
-        window_field.theta, drive, theta_in_win, theta_room_win, ramp, frame
+    win_t_weights = balanced_window_weights(
+        drive.reshape(batch_mu, n_windows, per_window, 1)
+    ).reshape(-1, 1)
+    residuals["windows_t"] = (
+        window_thermal_residual(
+            window_field.theta, drive, theta_in_win, theta_room_win, ramp, frame
+        )
+        * win_t_weights
     )
 
     n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
@@ -4142,7 +4141,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
 
 
 def stage_keys(stage: Stage) -> List[LossKey]:
-    """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 17 -> 15."""
+    """The loss terms this stage weights. Steady drops ``ic`` and ``ic_t``, so K falls 15 -> 13."""
     return [key for key in LOSS_KEYS if key not in ("ic", "ic_t") or stage.transient]
 
 
@@ -4449,7 +4448,7 @@ def plot_losses(history_path: Path, path: Path) -> None:
         # a term the stage does not have is written as 0: plot it as a gap, not as 1e-16, or the
         # steady stage looks as though the initial-condition loss were being driven to nothing
         values = [
-            float(row[key]) if float(row[key]) > 0.0 else float("nan") for row in rows
+            float(row[key]) if float(row[key]) > 1e-10 else float("nan") for row in rows
         ]
         if all(np.isnan(values)):
             continue
@@ -4733,27 +4732,25 @@ def load_checkpoint(
 def load_airflow_into_thermal(
     model: FourierMLP, old_state: Mapping[str, torch.Tensor]
 ) -> None:
-    """Copy the airflow tensors; always leave the temperature branch and theta columns at init.
+    """Copy the airflow tensors; always leave the temperature/buoyancy branches at init.
 
-    Accepts a v3 (10-column) or v4_thermal (12-column) state dict. Only the airflow columns of
-    ``first.weight`` -- the 2*n_f spatial lift plus tau and the 6 mu columns -- are copied; the
-    two theta columns are always zeroed afterwards, because in a collapsed thermal run they learned
-    from a spurious buoyancy residual (measured norm 0.41 in the 2026-12-15 v4 checkpoint) and
-    carrying them over would seed the isothermal drift the new run is meant to remove.
+    Accepts v3 (10-column), v4_thermal or v5_thermal_branch (12-column) state dicts. Only the
+    airflow columns of ``first.weight`` -- the 2*n_f spatial lift plus tau and the 6 mu columns --
+    are copied; any extra theta columns in an older 12-column trunk are dropped, so the airflow
+    trunk never depends on theta_in/theta_room.
     """
     own = model.state_dict()
     old_first = old_state["first.weight"]
-    new_width = int(own["first.weight"].shape[1])
-    airflow_width = 2 * int(model.n_f) + 7
+    airflow_width = 2 * int(model.n_f) + AIRFLOW_PARAM_DIMS
     old_width = int(old_first.shape[1])
     if old_first.shape[0] != own["first.weight"].shape[0] or old_width not in (
         airflow_width,
-        new_width,
+        airflow_width + 2,
     ):
         raise ValueError(
             f"warm-start first.weight has shape {tuple(old_first.shape)}, expected "
             f"({own['first.weight'].shape[0]}, {airflow_width}) or "
-            f"({own['first.weight'].shape[0]}, {new_width})"
+            f"({own['first.weight'].shape[0]}, {airflow_width + 2})"
         )
     own["first.weight"].zero_()
     own["first.weight"][:, :airflow_width].copy_(
@@ -4761,7 +4758,7 @@ def load_airflow_into_thermal(
     )
     copied = 0
     for key, tensor in old_state.items():
-        if key == "first.weight" or key.startswith("temperature."):
+        if key == "first.weight" or key.startswith(("temperature.", "buoyancy_vel.")):
             continue
         if key in own and tuple(own[key].shape) == tuple(tensor.shape):
             own[key].copy_(tensor.to(dtype=own[key].dtype))
@@ -4793,11 +4790,17 @@ def warm_start_from(
     path = Path(path)
     payload = torch.load(path, map_location="cpu", weights_only=False)
     saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
-    if saved_arch not in (MODEL_ARCH, "fourier_mlp_v4_thermal", "fourier_mlp_v3"):
+    if saved_arch not in (
+        MODEL_ARCH,
+        "fourier_mlp_v5_thermal_branch",
+        "fourier_mlp_v4_thermal",
+        "fourier_mlp_v3",
+    ):
         raise ValueError(
             f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
             f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r}, "
-            "'fourier_mlp_v4_thermal' or 'fourier_mlp_v3'."
+            "'fourier_mlp_v5_thermal_branch', 'fourier_mlp_v4_thermal' or "
+            "'fourier_mlp_v3'."
         )
     shape = payload["model_shape"]
     for name, loaded, wanted in (
@@ -4946,8 +4949,8 @@ def a4_from_jacobian(jacobian: "torch.Tensor", uvw: "torch.Tensor") -> float:
 
 
 THERMAL_GATE_ITERATION = 200
-# Dimensionless theta (0.06 C). A collapsed head reads ~0; the trainable baseline head should
-# exceed this within 200 Adam steps of stage 1.
+# Dimensionless spatial std floor for ``theta_std_noniso``. A frozen/echoing head reads 0; a
+# spatially uniform bias offset does not count as a temperature field.
 THERMAL_COLLAPSE_DEVIATION_FLOOR = 0.002
 
 
@@ -6072,8 +6075,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             "momentum_y": cfg.floor_momentum,
             "momentum_z": cfg.floor_momentum,
             "energy": cfg.floor_energy,
-            "thermal_bounds": cfg.floor_thermal_bounds,
-            "isothermal": cfg.floor_isothermal,
             "walls_t": cfg.floor_walls_t,
             "flux": cfg.floor_flux,
             "slab_flux": cfg.floor_slab_flux,
@@ -6204,12 +6205,12 @@ def main(argv: Sequence[str] | None = None) -> int:
                 thermal_gate_done = True
                 health = thermal_response(model, mask_module, scales, grids.mask, fluid)
                 log.info("thermal health at %d: %s", iteration, health)
-                if health["theta_deviation_noniso"] < THERMAL_COLLAPSE_DEVIATION_FLOOR:
+                if health["theta_std_noniso"] < THERMAL_COLLAPSE_DEVIATION_FLOOR:
                     log.error(
-                        "temperature field is collapsed at %d: theta_in response %.5f < %.5f; "
+                        "temperature field is collapsed at %d: theta_std_noniso %.5f < %.5f; "
                         "stopping",
                         iteration,
-                        health["theta_deviation_noniso"],
+                        health["theta_std_noniso"],
                         THERMAL_COLLAPSE_DEVIATION_FLOOR,
                     )
                     state["collapse"] = True
@@ -6228,7 +6229,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 log.info(
                     "Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
                     "cont %.1e en %.1e | win %.1e wint %.1e door %.1e wallt %.1e "
-                    "tbnd %.1e iso %.1e seal %.1e flux %.1e slab %.1e dflux %.1e "
+                    "seal %.1e flux %.1e slab %.1e dflux %.1e "
                     "ic %.1e ict %.1e | "
                     "lr %.2e | %.2f s/step | ETA %s",
                     index + 1,
@@ -6245,8 +6246,6 @@ def main(argv: Sequence[str] | None = None) -> int:
                     row.get("windows_t", 0.0),
                     row.get("doors", 0.0),
                     row.get("walls_t", 0.0),
-                    row.get("thermal_bounds", 0.0),
-                    row.get("isothermal", 0.0),
                     row.get("sealed", 0.0),
                     row.get("flux", 0.0),
                     row.get("slab_flux", 0.0),

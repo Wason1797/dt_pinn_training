@@ -185,35 +185,63 @@ def test_momentum_force_scale_amplifies_low_speed_buoyancy():
     assert not scale.requires_grad
 
 
-def test_thermal_bounds_and_isothermal_penalties():
-    module = train_rans_temperature
-    theta_in = torch.tensor([[0.2], [0.6], [0.5], [0.8]])
-    theta_room = torch.tensor([[0.4], [0.4], [0.5], [0.8]])
-    theta = torch.tensor([[0.3], [0.7], [0.5], [0.75]])
-    bounds = module.thermal_bounds_residual(theta, theta_in, theta_room)
-    assert torch.allclose(bounds, torch.tensor([[0.0], [0.1], [0.0], [0.05]]))
-    iso = module.isothermal_residual(theta, theta_in, theta_room)
-    assert iso.shape == (2, 1)
-    assert torch.allclose(iso, torch.tensor([[0.0], [-0.05]]))
+def test_window_thermal_weights_give_open_and_closed_points_equal_50_percent():
+    drive = torch.zeros((3, 6, 2, 1), dtype=torch.float64)
+    drive[0, 0, :, :] = 0.3  # mixed row: 1 open window, 5 closed
+    drive[1, :, :, :] = 0.5  # all-open row -> weight 1.0
+    # row 2: all-closed row -> weight 1.0
+    weights = train_rans_temperature.balanced_window_weights(drive)
+    assert not weights.requires_grad
+    assert torch.isfinite(weights).all()
+    assert torch.allclose(weights[1], torch.ones_like(weights[1]))
+    assert torch.allclose(weights[2], torch.ones_like(weights[2]))
+    assert abs(float(weights.pow(2).mean()) - 1.0) < 1e-12
 
-
-def test_scalar_losses_reduce_thermal_bounds_and_isothermal_terms():
     stage = train_rans_temperature.Stage(
-        "w1",
-        1,
-        1,
-        5e-4,
-        True,
-        True,
-        train_rans_temperature.SampleConfig(1, 1, 1, 1),
+        "w1", 1, 1, 5e-4, True, True, train_rans_temperature.SampleConfig(1, 1, 1, 1)
     )
-    bounds = torch.tensor([[0.1], [0.0]], dtype=torch.float64)
-    iso = torch.tensor([[-0.05], [0.0]], dtype=torch.float64)
-    losses = train_rans_temperature.scalar_losses(
-        {"thermal_bounds": bounds, "isothermal": iso}, stage
-    )
-    assert abs(float(losses["thermal_bounds"]) - (0.01 + 0.0) / 2.0) < 1e-12
-    assert abs(float(losses["isothermal"]) - (0.0025 + 0.0) / 2.0) < 1e-12
+    w_mixed = weights[0].reshape(-1, 1)
+    d_mixed = drive[0].reshape(-1, 1)
+    open_mask = (d_mixed > 0.0).to(torch.float64)
+    closed_mask = (d_mixed == 0.0).to(torch.float64)
+    loss_open = train_rans_temperature.scalar_losses(
+        {"windows_t": open_mask * w_mixed}, stage
+    )["windows_t"]
+    loss_closed = train_rans_temperature.scalar_losses(
+        {"windows_t": closed_mask * w_mixed}, stage
+    )["windows_t"]
+    assert abs(float(loss_open) - 0.5) < 1e-12
+    assert abs(float(loss_closed) - 0.5) < 1e-12
+
+
+def test_continuity_velocity_scale_is_normalized_and_guarded():
+    module = train_rans_temperature
+    features = torch.zeros((6, 12), dtype=torch.float64)
+    features[0, 4:10] = 0.5
+    features[1, 4:10] = 0.0
+    features[2, 4:10] = 1.0
+    features[3, 4:10] = 0.1
+    features[4, 4] = 0.05
+    features[5, 4:10] = 0.25
+    scale = module.continuity_velocity_scale(features)
+    expected = torch.tensor(
+        [1.0, 1.0, 2.0, 0.2, 0.2, 0.5], dtype=torch.float64
+    ).reshape(-1, 1)
+    assert torch.allclose(scale, expected)
+    assert not scale.requires_grad
+
+
+def test_v6_removes_soft_thermal_penalties_and_their_config_fields():
+    module = train_rans_temperature
+    assert "thermal_bounds" not in module.LOSS_KEYS
+    assert "isothermal" not in module.LOSS_KEYS
+    assert not hasattr(module, "thermal_bounds_residual")
+    assert not hasattr(module, "isothermal_residual")
+    assert not hasattr(module, "FLOOR_THERMAL_BOUNDS")
+    assert not hasattr(module, "FLOOR_ISOTHERMAL")
+    cfg = module.RunConfig()
+    assert not hasattr(cfg, "floor_thermal_bounds")
+    assert not hasattr(cfg, "floor_isothermal")
 
 
 def test_thermal_quiescent_gate_keeps_low_speed_transport():

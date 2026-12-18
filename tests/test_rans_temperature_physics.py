@@ -19,10 +19,9 @@ from training.train_rans_temperature import (
     initial_condition_theta,
     jacobian,
     laplacian_from_jacobian,
-    load_geometry,
     load_airflow_into_thermal,
+    load_geometry,
     momentum_residual,
-    physical_temperature,
     rans_parameter_count,
     reference_scales,
     window_thermal_residual,
@@ -49,36 +48,53 @@ def test_network_accepts_twelve_inputs_and_emits_five_outputs():
     assert net.in_features == 12
     assert net.out_features == 5
     assert net.frequencies.shape == (3, net.n_f)
-    assert net.encoded_width == 2 * net.n_f + 9
+    assert net.encoded_width == 2 * net.n_f + 7
     features = torch.rand(7, 12)
     out = net(features)
     assert out.shape == (7, 5)
-    assert torch.allclose(net.encode(features)[:, -9:], features[:, 3:])
-    assert rans_parameter_count(net) == 433_989
+    encoded = net.encode(features)
+    assert torch.allclose(encoded[:, -7:], features[:, 3:10])
+    changed = features.clone()
+    changed[:, 10:] = torch.rand(7, 2)
+    assert torch.equal(net.encode(changed), encoded)
+    assert rans_parameter_count(net) == 486_088
 
 
-def test_temperature_head_is_bounded_and_maps_to_8_5_41_5_celsius():
+def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
     torch.manual_seed(1)
     net = FourierMLP(n_f=8, width=16, layers=2)
-    out = net(torch.rand(512, 12))
-    theta = out[:, 4]
-    assert float(theta.min()) >= -0.05 - 1e-6
-    assert float(theta.max()) <= 1.05 + 1e-6
-    scales = Scales(
-        centre=np.zeros(3),
-        l_ref=1.0,
-        u_ref=1.0,
-        re_0=1.0,
-        u_max=1.0,
-        window_edges=(0.0, 15.0, 75.0, 300.0),
-        d_tau=(24.26, 97.03, 363.87),
-    )
-    celsius = physical_temperature(theta, scales)
-    assert float(celsius.min()) >= 8.5 - 1e-5
-    assert float(celsius.max()) <= 41.5 + 1e-5
+    params = dict(net.named_parameters())
+    bias = params["temperature.4.bias"].detach()
+    assert torch.allclose(bias, torch.full_like(bias, -3.0))
+    assert torch.count_nonzero(params["temperature.4.weight"]) == 0
+    with torch.no_grad():
+        params["temperature.4.weight"].normal_(0.0, 1.0)
+        params["temperature.4.bias"].normal_(0.0, 1.0)
+    features = torch.rand(512, 12)
+    features[:, 4:10] = 0.5
+    theta = net(features)[:, 4]
+    low = torch.minimum(features[:, 10], features[:, 11])
+    high = torch.maximum(features[:, 10], features[:, 11])
+    assert torch.all(theta >= low - 1e-6)
+    assert torch.all(theta <= high + 1e-6)
+    iso = features.clone()
+    iso[:, 10] = iso[:, 11]
+    assert torch.allclose(net(iso)[:, 4], iso[:, 11], atol=1e-6)
+    closed = features.clone()
+    closed[:, 4:10] = 0.0
+    assert torch.allclose(net(closed)[:, 4], closed[:, 11], atol=1e-6)
 
 
-def test_airflow_adapter_copies_v3_weights_and_zeroes_the_theta_columns():
+def test_airflow_encode_ignores_the_theta_columns():
+    net = FourierMLP(n_f=8, width=16, layers=2)
+    features = torch.rand(4, 12)
+    changed = features.clone()
+    changed[:, 10:] = torch.rand(4, 2)
+    assert net.encoded_width == 2 * net.n_f + 7
+    assert torch.equal(net.encode(features), net.encode(changed))
+
+
+def test_airflow_adapter_copies_v3_weights_and_leaves_thermal_branches_fresh():
     from training.rans_train import FourierMLP as OldFourierMLP
 
     torch.manual_seed(2)
@@ -93,12 +109,9 @@ def test_airflow_adapter_copies_v3_weights_and_zeroes_the_theta_columns():
     load_airflow_into_thermal(new, old_state)
     state = new.state_dict()
     old_width = 2 * old.n_f + 7
+    assert tuple(state["first.weight"].shape) == tuple(old_state["first.weight"].shape)
     assert torch.allclose(
         state["first.weight"][:, :old_width], old_state["first.weight"]
-    )
-    assert torch.equal(
-        state["first.weight"][:, old_width:],
-        torch.zeros_like(state["first.weight"][:, old_width:]),
     )
     for key, tensor in old_state.items():
         if key == "first.weight":
@@ -107,6 +120,32 @@ def test_airflow_adapter_copies_v3_weights_and_zeroes_the_theta_columns():
             assert torch.allclose(state[key], tensor), key
     for key, value in before_temperature.items():
         assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
+
+
+def test_buoyancy_branch_is_zero_at_init_and_gated_by_temperature_contrast():
+    torch.manual_seed(4)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    params = dict(net.named_parameters())
+    assert torch.count_nonzero(params["buoyancy_vel.4.weight"]) == 0
+    assert torch.count_nonzero(params["buoyancy_vel.4.bias"]) == 0
+    features = torch.rand(64, 12, dtype=DTYPE)
+    features[:, 4:10] = 0.3
+    iso_cold = features.clone()
+    iso_cold[:, 10] = 0.2
+    iso_cold[:, 11] = 0.2
+    iso_hot = features.clone()
+    iso_hot[:, 10] = 0.8
+    iso_hot[:, 11] = 0.8
+    noniso = features.clone()
+    noniso[:, 10] = 0.2
+    noniso[:, 11] = 0.8
+    with torch.no_grad():
+        assert torch.allclose(net(iso_cold)[:, :3], net(iso_hot)[:, :3], atol=1e-12)
+        assert torch.allclose(net(iso_cold)[:, :3], net(noniso)[:, :3], atol=1e-12)
+        params["buoyancy_vel.4.weight"].normal_(0.0, 1.0)
+        params["buoyancy_vel.4.bias"].normal_(0.0, 1.0)
+        assert torch.allclose(net(iso_cold)[:, :3], net(iso_hot)[:, :3], atol=1e-12)
+        assert not torch.allclose(net(iso_cold)[:, :3], net(noniso)[:, :3], atol=1e-6)
 
 
 def _scales_simple() -> Scales:
@@ -453,24 +492,24 @@ def test_initial_condition_theta_subtracts_previous_theta():
     )
 
 
-def test_theta_head_starts_at_the_room_temperature_and_stays_bounded():
+def test_v6_theta_head_starts_near_the_room_baseline_in_the_mixing_bounds():
     torch.manual_seed(3)
     net = FourierMLP(n_f=8, width=16, layers=2)
     features = torch.rand(64, 12)
+    features[:, 4:10] = 0.5
     theta = net(features)[:, 4]
-    assert torch.allclose(theta, features[:, 11], atol=1e-6)
-    with torch.no_grad():
-        net.temperature[-1].weight.normal_(0.0, 1.0)
-        net.temperature[-1].bias.normal_(0.0, 1.0)
-    theta = net(features * 50.0)[:, 4]
-    assert float(theta.min()) >= -0.05 - 1e-6
-    assert float(theta.max()) <= 1.05 + 1e-6
+    mix0 = float(torch.sigmoid(torch.tensor(-3.0)))
+    expected = features[:, 11] + (features[:, 10] - features[:, 11]) * mix0
+    assert torch.allclose(theta, expected, atol=1e-5)
+    iso = features.clone()
+    iso[:, 10] = iso[:, 11]
+    assert torch.allclose(net(iso)[:, 4], iso[:, 11], atol=1e-6)
 
 
 def test_temperature_branch_reads_hidden_zero_and_the_parameter_columns():
     net = FourierMLP(n_f=8, width=16, layers=2)
-    assert net.temperature[0].in_features == net.width + net.param_dims
-    assert net.temperature[0].in_features == 25
+    assert net.temperature[0].in_features == net.width + net.param_dims + 6
+    assert net.temperature[0].in_features == 31
 
 
 def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
