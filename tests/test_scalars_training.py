@@ -402,5 +402,9 @@ def test_audit_reports_all_six_gates(tmp_path):
         "all_passed",
     ):
         assert key in result, key
+    assert result["S2_taus"] == [0.0, 0.05, 0.2, 1.0]
+    for key in ("S2_co2_means", "S2_x_means", "S2_temp_means"):
+        values = result[key]
+        assert isinstance(values, list) and len(values) == 4
     assert result["S6_pass"] is True
     assert isinstance(result["all_passed"], bool)

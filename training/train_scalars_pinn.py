@@ -2658,13 +2658,20 @@ def audit_scalars_field(
         err_co2 < 0.04 and err_x < 0.04 and err_temp < S1_TEMP_REL_TOL
     )
 
-    # S2 empty-room flushing towards outdoor conditions
+    # S2 empty-room flushing towards outdoor conditions at observable tau values
     flush = audit_setup(0, [0.5] * 6, 420.0, 16.0, 40.0, 28.0, 1400.0, 70.0, 28.0)
-    m0 = value(flush, 0.0).mean(axis=0)
-    m5 = value(flush, 0.5).mean(axis=0)
-    m1 = value(flush, 1.0).mean(axis=0)
+    s2_taus = (0.0, 0.05, 0.20, 1.0)
+    s2_means = [value(flush, tau).mean(axis=0) for tau in s2_taus]
+    numbers["S2_taus"] = list(s2_taus)
+    numbers["S2_co2_means"] = [float(mean[0]) for mean in s2_means]
+    numbers["S2_x_means"] = [float(mean[1]) for mean in s2_means]
+    numbers["S2_temp_means"] = [float(mean[2]) for mean in s2_means]
     numbers["S2_pass"] = bool(
-        m0[0] > m5[0] > m1[0] and m0[1] > m5[1] > m1[1] and m0[2] > m5[2] > m1[2]
+        all(
+            s2_means[i][field] > s2_means[i + 1][field]
+            for field in range(3)
+            for i in range(len(s2_means) - 1)
+        )
     )
 
     # S3 selective window_4 (index 3 at mu = 0.8)
