@@ -2394,6 +2394,26 @@ def closed_room_expected_delta(
     }
 
 
+def closed_room_expected_delta_robin(
+    n_people: int, seconds: float, volume_m3: float, wall_area_m2: float
+) -> dict[str, float]:
+    """Closed-room accumulation; temperature includes the Robin wall heat loss.
+
+    dT/dt = N S/V - (A gamma_wall / V) (T - T_room) gives
+    T - T_room = N S / (A gamma_wall) * (1 - exp(-A gamma_wall t / V)).
+    """
+    base = closed_room_expected_delta(n_people, seconds, volume_m3)
+    k_wall = wall_area_m2 * GAMMA_WALL / volume_m3
+    if k_wall > 0.0:
+        base["temp_c"] = (
+            float(n_people)
+            * SOURCE_HEAT
+            / (wall_area_m2 * GAMMA_WALL)
+            * (1.0 - math.exp(-k_wall * seconds))
+        )
+    return base
+
+
 def move_scenario_setup(
     setup: ScenarioSetup, device: torch.device | str, dtype: torch.dtype
 ) -> ScenarioSetup:
@@ -2574,6 +2594,10 @@ def plot_scalars_progress(
     plt.close(figure)
 
 
+# assessment acceptance tolerance (coupled_scalar_pinn_training_fixes_and_evaluation_plan.md)
+S1_TEMP_REL_TOL = 0.10
+
+
 def audit_scalars_field(
     model: ConditionedScalarsRFFMLP,
     basis: InitialFieldBasis,
@@ -2610,21 +2634,29 @@ def audit_scalars_field(
     base = audit_setup(30, [0.0] * 6, 420.0, 16.0, 40.0, 20.0)
     before = value(base, 0.0).mean(axis=0)
     after = value(base, 1.0).mean(axis=0)
-    expected = closed_room_expected_delta(30, HORIZON_S, volume)
+    expected = closed_room_expected_delta_robin(
+        30, HORIZON_S, volume, fluid_wall_area_m2(geometry)
+    )
     delta_co2 = float(after[0] - before[0])
     delta_x = float(after[1] - before[1])
+    delta_temp = float(after[2] - before[2])
     numbers.update(
         S1_delta_co2_ppm=delta_co2,
         S1_expected_co2_ppm=expected["co2_ppm"],
         S1_delta_x_h2o=delta_x,
         S1_expected_x_h2o=expected["x_h2o"],
-        S1_delta_temp_c=float(after[2] - before[2]),
+        S1_delta_temp_c=delta_temp,
+        S1_expected_temp_c=expected["temp_c"],
     )
     err_co2 = abs(delta_co2 - expected["co2_ppm"]) / expected["co2_ppm"]
     err_x = abs(delta_x - expected["x_h2o"]) / expected["x_h2o"]
+    err_temp = abs(delta_temp - expected["temp_c"]) / expected["temp_c"]
     numbers["S1_co2_rel_err"] = err_co2
     numbers["S1_x_rel_err"] = err_x
-    numbers["S1_pass"] = bool(err_co2 < 0.04 and err_x < 0.04)
+    numbers["S1_temp_rel_err"] = err_temp
+    numbers["S1_pass"] = bool(
+        err_co2 < 0.04 and err_x < 0.04 and err_temp < S1_TEMP_REL_TOL
+    )
 
     # S2 empty-room flushing towards outdoor conditions
     flush = audit_setup(0, [0.5] * 6, 420.0, 16.0, 40.0, 28.0, 1400.0, 70.0, 28.0)

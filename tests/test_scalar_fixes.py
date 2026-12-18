@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import math
+
 import torch
 
 from training.train_scalars_pinn import (
+    GAMMA_WALL,
+    HORIZON_S,
     SCALAR_LOSS_KEYS,
+    SOURCE_HEAT,
     ConditionedScalarsRFFMLP,
     ScalarConfig,
     balancer_floors,
     build_conditioning_vectors,
     cdr_residual,
+    closed_room_expected_delta_robin,
     window_scalar_residual,
 )
 
@@ -92,3 +98,14 @@ def test_rebalanced_scalar_floors_sum_below_term_count():
     assert sum(floors.values()) < len(SCALAR_LOSS_KEYS)
     assert floors["mass_h2o"] == 1.75
     assert floors["win_co2"] == 0.75
+
+
+def test_robin_closed_room_temperature_matches_analytic_solution():
+    vol, area = 413.4378, 486.8
+    exp = closed_room_expected_delta_robin(30, HORIZON_S, vol, area)
+    k = area * GAMMA_WALL / vol
+    analytic = (30 * SOURCE_HEAT / (area * GAMMA_WALL)) * (
+        1.0 - math.exp(-k * HORIZON_S)
+    )
+    assert math.isclose(exp["temp_c"], analytic, rel_tol=1e-6)
+    assert 0.70 < exp["temp_c"] < 0.78
