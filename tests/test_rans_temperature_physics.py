@@ -122,6 +122,15 @@ def test_airflow_adapter_copies_v3_weights_and_leaves_thermal_branches_fresh():
         assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
 
 
+def test_forward_fields_matches_forward_outputs():
+    torch.manual_seed(0)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    features = torch.rand(16, 12, dtype=DTYPE)
+    uvw, pressure, theta = net.forward_fields(features)
+    combined = net(features)
+    assert torch.equal(torch.cat([uvw, pressure, theta], dim=-1), combined)
+
+
 def test_buoyancy_branch_is_zero_at_init_and_gated_by_temperature_contrast():
     torch.manual_seed(4)
     net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)

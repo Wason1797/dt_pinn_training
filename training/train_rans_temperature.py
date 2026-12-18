@@ -2448,16 +2448,23 @@ class FourierMLP(nn.Module):
         ]
         return torch.cat([torch.sin(angle), torch.cos(angle), airflow_params], dim=-1)
 
-    def forward(self, features: torch.Tensor) -> torch.Tensor:
+    def forward_fields(
+        self, features: torch.Tensor
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """(N, 12) -> (uvw, pressure, theta), kept separate for derivative memory.
+
+        ``evaluate`` slices the fields apart immediately after ``forward``; returning them
+        separately avoids CatBackward0 dragging every sibling branch into each derivative graph.
+        The detached ``mix`` input stops velocity Laplacian passes from double-differentiating
+        through the temperature head while still letting ``buoyancy_vel`` train through
+        ``momentum``/``continuity`` and keeping the explicit buoyancy coupling in
+        ``momentum_residual``.
+        """
         encoded = self.encode(features)
         hidden_first = self.activations[0](self.first(encoded))
         hidden = hidden_first
         for index, linear in enumerate(self.hidden):
             hidden = self.activations[index + 1](linear(hidden))
-        # The temperature branch reads hidden[0] (std ~1.3), the nine non-spatial feature
-        # columns and the six tanh(mu / QUIESCENT_DELTA) gate columns. Keep theta inside
-        # [min(theta_in, theta_room), max(theta_in, theta_room)] by construction; it is not
-        # multiplied by the velocity wall mask ell.
         mu = features[:, 4:10]
         theta_in = features[:, 10:11]
         theta_room = features[:, 11:12]
@@ -2468,9 +2475,12 @@ class FourierMLP(nn.Module):
         )
         mix = quiescent_gate(mu) * torch.sigmoid(self.temperature(thermal_input))
         theta = theta_room + dtheta_in * mix
-        buoyancy_input = torch.cat([thermal_input, mix], dim=-1)
+        buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
         uvw = self.velocity(hidden) + dtheta_in * self.buoyancy_vel(buoyancy_input)
-        return torch.cat([uvw, self.pressure(hidden), theta], dim=-1)
+        return uvw, self.pressure(hidden), theta
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        return torch.cat(self.forward_fields(features), dim=-1)
 
 
 def physical_temperature(theta: torch.Tensor, scales: Scales) -> torch.Tensor:
@@ -2606,7 +2616,11 @@ def evaluate(
     linked = torch.cat(
         [x_tilde, tau, features[:, 4:]], dim=-1
     )  # params: 6 mu + theta_in + theta_room pass through untouched
-    raw = model(linked)
+    if isinstance(model, FourierMLP):
+        raw_uvw, raw_pressure, theta = model.forward_fields(linked)
+    else:
+        raw = model(linked)
+        raw_uvw, raw_pressure, theta = raw[:, 0:3], raw[:, 3:4], raw[:, 4:5]
     centre = torch.as_tensor(scales.centre, dtype=x_tilde.dtype, device=x_tilde.device)
     coords_m = x_tilde * scales.l_ref + centre
     distance = mask_module.wall_distance(coords_m)  # metres, differentiable
@@ -2614,8 +2628,8 @@ def evaluate(
     # The gate makes "every window shut" an exact zero instead of a small number the loss can leave
     # behind. It multiplies the masked velocity, so continuity and momentum see the gated field.
     # Pressure and temperature are deliberately not gated.
-    uvw = quiescent_gate(linked[:, 4:10]) * ell * raw[:, 0:3]
-    theta = raw[:, 4:5]  # NOT masked by ell or quiescent_gate
+    uvw = quiescent_gate(linked[:, 4:10]) * ell * raw_uvw
+    # theta is NOT masked by ell or quiescent_gate
     theta_room = linked[:, 11:12]
     jac = jacobian(uvw, x_tilde) if need_jacobian else None
     lap = (
@@ -2661,7 +2675,7 @@ def evaluate(
     return Field(
         coords=x_tilde,
         uvw=uvw,
-        pressure=raw[:, 3:4],
+        pressure=raw_pressure,
         theta=theta,
         theta_room=theta_room,
         jacobian=jac,
