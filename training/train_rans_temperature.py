@@ -2779,9 +2779,11 @@ def momentum_residual(
     # -0.5 |u|^2 div u in every converging region, and the throat ahead of door_0 is one
     # (docs/RANS_EVAL_i25996.md section 4): that energy appeared as the 13.17 m/s jet.
     advection = (jac * uvw.unsqueeze(1)).sum(dim=-1) + 0.5 * uvw * divergence
-    # (N,3): the x component alone would drop dp/dy and dp/dz from the momentum equation
+    # (N,3): the x component alone would drop dp/dy and dp/dz from the momentum equation.
+    # Explicit grad_outputs ones is the same seed as p.sum() but avoids an MPS higher-order
+    # autograd NaN when the pressure head is returned separately from the other branches.
     pressure_gradient = torch.autograd.grad(
-        p.sum(), coords, create_graph=True, retain_graph=True
+        p, coords, torch.ones_like(p), create_graph=True, retain_graph=True
     )[0]
     strain = 0.5 * (jac + jac.transpose(1, 2))
     if nu_eff.requires_grad:
