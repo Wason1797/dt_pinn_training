@@ -1002,6 +1002,8 @@ class ScalarConfig:
     balance_beta: float = 0.99
     balance_enabled: bool = True
     audit_on_end: bool = True
+    audit_every: int = 5000
+    data_free: bool = True
     progress_every: int = 1000
     terminal_images: bool = True
     terminal_panels: int = 1
@@ -1031,6 +1033,7 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--static-weights", action="store_true")
     parser.add_argument("--no-audit", action="store_true")
+    parser.add_argument("--audit-every", type=int, default=None)
     parser.add_argument("--no-terminal-images", action="store_true")
     parser.add_argument(
         "--terminal-panels",
@@ -1056,6 +1059,7 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
         seed=args.seed,
         balance_enabled=not args.static_weights,
         audit_on_end=not args.no_audit,
+        audit_every=5000 if args.audit_every is None else int(args.audit_every),
         terminal_images=not args.no_terminal_images,
         terminal_panels=int(args.terminal_panels),
         terminal_protocol=str(args.image_protocol),
@@ -1080,6 +1084,7 @@ def parse_args(argv: Sequence[str]) -> ScalarConfig:
             save_every=1,
             log_every=1,
             stage1_ramp_steps=1,
+            audit_every=0 if args.audit_every is None else cfg.audit_every,
         )
     return cfg
 
@@ -2098,7 +2103,7 @@ def save_scalar_checkpoint(
             "iteration": int(iteration),
             "stage_index": int(stage_index),
             "history": list(history)[-50:],
-            "data_free": True,
+            "data_free": bool(cfg.data_free),
         },
         path,
     )
@@ -2144,6 +2149,30 @@ def write_loss_header(path: Path) -> None:
     path.write_text(
         "step,stage,stage_step,lr,total," + ",".join(SCALAR_LOSS_KEYS) + "\n"
     )
+
+
+def write_scalar_audit(
+    run_dir: Path,
+    model: ConditionedScalarsRFFMLP,
+    basis: InitialFieldBasis,
+    flow: FrozenFlowBackbone,
+    cfg: ScalarConfig,
+    geometry: Geometry,
+    grids: Grids,
+    fluid: np.ndarray,
+    window_areas_t: torch.Tensor,
+    step: int,
+) -> dict[str, object]:
+    """Run the S1-S6 audit and write audit_<step>.json plus audit_scalars.json."""
+    model.eval()
+    audit = audit_scalars_field(
+        model, basis, flow, cfg, geometry, grids, fluid, window_areas_t
+    )
+    model.train()
+    text = json.dumps(audit, indent=2, default=float)
+    (run_dir / f"audit_{step:06d}.json").write_text(text)
+    (run_dir / "audit_scalars.json").write_text(text)
+    return audit
 
 
 def main(argv: Sequence[str] | None = None) -> int:
@@ -2225,6 +2254,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     global_step = 0
     rar_bank: np.ndarray | None = None
     stages = scalar_stage_plan(cfg)
+    last_audit_step = -1
     for stage_index, stage in enumerate(stages, start=1):
         for step in range(stage.steps):
             global_step += 1
@@ -2342,6 +2372,25 @@ def main(argv: Sequence[str] | None = None) -> int:
                     global_step,
                     stage_index,
                 )
+            if cfg.audit_every > 0 and global_step % cfg.audit_every == 0:
+                audit = write_scalar_audit(
+                    run_dir,
+                    model,
+                    basis,
+                    flow,
+                    cfg,
+                    geometry,
+                    grids,
+                    fluid,
+                    window_areas_t,
+                    global_step,
+                )
+                last_audit_step = global_step
+                log.info(
+                    "audit at step %d all_passed=%s",
+                    global_step,
+                    audit["all_passed"],
+                )
         save_scalar_checkpoint(
             run_dir / f"model_stage{stage_index}.pth",
             model,
@@ -2364,8 +2413,9 @@ def main(argv: Sequence[str] | None = None) -> int:
         global_step,
         len(stages),
     )
-    if cfg.audit_on_end:
-        audit = audit_scalars_field(
+    if cfg.audit_on_end and last_audit_step != global_step:
+        audit = write_scalar_audit(
+            run_dir,
             model,
             basis,
             flow,
@@ -2374,9 +2424,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             grids,
             fluid,
             window_areas_t,
-        )
-        (run_dir / "audit_scalars.json").write_text(
-            json.dumps(audit, indent=2, default=float)
+            global_step,
         )
         log.info("audit all_passed=%s", audit["all_passed"])
     log.info("finished %d steps; artefacts in %s", global_step, run_dir)

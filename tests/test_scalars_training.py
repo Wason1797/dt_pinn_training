@@ -55,11 +55,21 @@ def test_scalar_config_defaults_and_smoke_overrides():
         0.5,
         1.75,
     )
+    assert cfg.audit_every == 5000 and cfg.data_free is True
+    assert (
+        parse_args(["--flow-checkpoint", "f.pth", "--audit-every", "7"]).audit_every
+        == 7
+    )
+    assert (
+        parse_args(["--flow-checkpoint", "f.pth", "--audit-every", "7"]).data_free
+        is True
+    )
     smoke = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
     assert smoke.max_iters == 2 and smoke.grid_dims == (96, 64, 32)
     assert smoke.points_interior == 256 and smoke.points_per_window == 16
     assert (smoke.stage1_interior, smoke.stage2_interior) == (256, 256)
     assert smoke.rar_pool == 64 and smoke.rar_every == 1
+    assert smoke.audit_every == 0
     assert (
         parse_args(["--flow-checkpoint", "f.pth", "--static-weights"]).balance_enabled
         is False
@@ -338,6 +348,8 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
 
 
 def test_smoke_run_writes_artifacts(tmp_path):
+    import json
+
     from tests.scalars_support import tiny_flow_checkpoint
     from training.train_scalars_pinn import main
 
@@ -350,6 +362,8 @@ def test_smoke_run_writes_artifacts(tmp_path):
             "cpu",
             "--smoke",
             "--max-iters",
+            "1",
+            "--audit-every",
             "1",
             "--output-root",
             str(tmp_path),
@@ -368,6 +382,12 @@ def test_smoke_run_writes_artifacts(tmp_path):
     progress = sorted((run_dir / "progress").glob("iter_*.png"))
     assert len(progress) == 2
     assert progress[0].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
+    for step in (1, 2):
+        audit_path = run_dir / f"audit_{step:06d}.json"
+        assert audit_path.exists()
+        payload = json.loads(audit_path.read_text())
+        assert isinstance(payload["S1_pass"], bool)
+    assert (run_dir / "audit_scalars.json").exists()
 
 
 def test_audit_reports_all_six_gates(tmp_path):
