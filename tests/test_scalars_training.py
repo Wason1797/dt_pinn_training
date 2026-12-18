@@ -51,9 +51,9 @@ def test_scalar_config_defaults_and_smoke_overrides():
     assert (cfg.rar_every, cfg.rar_pool, cfg.rar_fraction) == (1000, 12000, 0.15)
     assert (cfg.floor_pde, cfg.floor_window, cfg.floor_bc, cfg.floor_global) == (
         0.5,
-        1.0,
+        0.75,
         0.5,
-        1.0,
+        1.75,
     )
     smoke = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
     assert smoke.max_iters == 2 and smoke.grid_dims == (96, 64, 32)
@@ -246,8 +246,8 @@ def test_twelve_loss_keys_are_finite_with_gradients(tmp_path):
     assert grads and any(float(g.abs().sum()) > 0.0 for g in grads)
     floors = balancer_floors(cfg)
     assert set(floors) == set(SCALAR_LOSS_KEYS)
-    assert floors["pde_co2"] == 0.5 and floors["win_temp"] == 1.0
-    assert floors["energy_glob"] == 1.0 and floors["bc_h2o"] == 0.5
+    assert floors["pde_co2"] == 0.5 and floors["win_temp"] == 0.75
+    assert floors["energy_glob"] == 1.75 and floors["bc_h2o"] == 0.5
 
 
 def test_scalar_balancer_floors_sum_below_the_term_count():

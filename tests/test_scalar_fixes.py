@@ -5,7 +5,10 @@ from __future__ import annotations
 import torch
 
 from training.train_scalars_pinn import (
+    SCALAR_LOSS_KEYS,
     ConditionedScalarsRFFMLP,
+    ScalarConfig,
+    balancer_floors,
     build_conditioning_vectors,
     cdr_residual,
     window_scalar_residual,
@@ -82,3 +85,10 @@ def test_window_and_cdr_advection_normalization_bounds_high_speed_residuals():
         tau_tilde=torch.tensor([[0.0]]),
     )
     assert float(r_win_t0) == 0.0
+
+
+def test_rebalanced_scalar_floors_sum_below_term_count():
+    floors = balancer_floors(ScalarConfig())
+    assert sum(floors.values()) < len(SCALAR_LOSS_KEYS)
+    assert floors["mass_h2o"] == 1.75
+    assert floors["win_co2"] == 0.75
