@@ -1,0 +1,208 @@
+RANS-PINN TRAINING AUDIT -- RUN rans_ns, ITERATION 20 000
+=========================================================
+Plain text. No Mermaid, no markup that needs rendering: the tables are space-aligned and
+every number below was read from the run directory named in section 9.
+
+Prepared 2026-12-12 for external review. Nothing in the run was modified or deleted.
+
+
+1. WHAT IS BEING TRAINED
+------------------------
+A self-contained 3D incompressible RANS PINN for one room, trained with no measurement and no
+CFD data ("data-free"): the only inputs are the geometry and six window inlet speeds.
+
+  geometry            15.47 x 9.17 x 3.14 m; 6 window inlets (1.7587 m2 each) on +y
+                      10.5522 m2 total; 2 door outlets (2.1088 m2 each) 4.2176 m2 total on -y;
+                      2 sealed window panes
+  scales              L_ref 7.7359 m, U_ref 12.5101 m/s, nu 1.51e-5 m2/s, Re_0 6.4085e6
+  imposed inlet       u.n = mu_k * (U_max/U_ref) * tanh(d_edge/0.05) * tanh(5*tau),
+                      U_max = 5.0 m/s, mu in [0,1]^6 sampled per step
+  door condition      traction free: -p n + 2 nu_eff S n, plus a penalty where u.n < 0 (backflow)
+  budget              30 000 steps total, float32, 448 004 parameters, 6 x 256, Fourier lift n_f 64
+
+Stages (time is cut into three windows plus a steady sweep; the cuts were chosen so each window
+covers a comparable amount of convective time, d_tau = 24.3 / 97.0 / 363.9):
+
+  stage  window        t range      steps   share   interior pts   mu vectors
+  1      window 1      0 .. 15 s     8 000    27 %      1 200            1 (mu = 0.5)
+  2      window 2     15 .. 75 s     4 000    13 %      1 200            1 (mu = 0.5)
+  3      window 3     75 .. 300 s    5 000    17 %      4 800            1 (mu = 0.5)
+  4      steady        t = 300 s    13 000    43 %      4 800            8 (sampled)
+
+
+2. LOSS TRAJECTORY (loss_history.csv)
+-------------------------------------
+Nine terms, dimensionless, combined by ReLoBraLo relative balancing. Stage boundaries are the
+restarts: a new window's initial-condition term, and in stage 4 a continuous mu distribution.
+
+  iteration   total       cont       win        ic         note
+  1           8.481e+00   7.018e+00  2.083e-01  2.915e-01  untrained
+  5 000       5.133e-03   2.42e-03   5.20e-03   1.67e-03
+  8 000       4.516e-03   1.31e-03   2.35e-03   5.50e-04   end of stage 1
+  8 001       5.679e-02   1.18e-03   3.34e-03   5.13e-02   stage 2 starts, new window's ic
+  10 000      5.853e-03   1.14e-03   3.25e-03   1.35e-03   audit 1
+  12 000      4.755e-03   9.22e-04   2.00e-03   8.59e-04
+  17 000      3.486e-03   8.03e-04   1.19e-03   5.22e-04   end of stage 3
+  17 001      1.460e-01   3.34e-02   1.09e-01   0          stage 4 starts, mu now sampled
+  20 000      2.183e-02   9.63e-03   1.20e-02   0          audit 2
+
+Over 20 000 steps the total falls by 388x. Every stage boundary produces a jump followed by a
+clean recovery; there is no instability, no divergence in any term, and no evidence of the
+gradient pathology that ReLoBraLo exists to suppress.
+
+
+3. AUDIT AT 20 000 (audit.json, gates A1-A8)
+--------------------------------------------
+  gate  meaning                                  measured        target     verdict
+  A1    door outflow / window inflow             0.0663          1.0        FAIL
+  A2    sealed-pane mean speed (m/s)              0.00207         0.0        PASS
+  A2    sealed-pane max speed  (m/s)              0.00601         0.0        PASS
+  A3    max speed with every window closed (m/s)  1.055           0.0        FAIL
+  A4    mean |div u| / (U_ref/L_ref)              13.63           1.0        FAIL
+  A5    wall-normal shear slope, no-slip proxy    0.743           1.0        WARN
+  A6    d(speed)/d(mu) sensitivity, mean          0.686           1.0        WARN
+  A6    minimum over windows                     0.650           1.0        WARN
+  A7    measured inlet speed / imposed, mean      1.007           1.0        PASS
+  A7    minimum over the six inlets              0.981           1.0        PASS
+  A8    door 0 / door 1 share of outflow         0.508 / 0.492   0.5 / 0.5  PASS
+  A8    spread between the two doors             0.167           0.0        WARN
+
+Reading: every condition that is a prescribed value is satisfied to under 2 % (inlets, sealed
+panes, door symmetry, wall shear is three-quarters of the way to no-slip). Every condition that
+is a conservation law or an emergent response is not: the field is not divergence-free, the doors
+pass a sixteenth of what enters, a closed room still moves at 1 m/s, and the response to mu is
+compressed by 30 %.
+
+History of the gates that have been improving, both figures verifiable in the run directory: A5
+wall slope 0.640 at the 80-step smoke -> 0.743 at 20 000; A7 inlet ratio 0.296 at the smoke ->
+1.007; A4 divergence 38.8 -> 13.6. So A4, A5 and A7 are moving the right way (A2 is already
+comfortably passed); A1, A3 and the A6 sensitivity are the ones that are not.
+
+
+4. THE FIELD ITSELF -- INDEPENDENT OF THE AUDIT
+-----------------------------------------------
+Measured directly from the two exported snapshots (mu = 0.5, all six windows at half speed), by
+banding the point cloud, not by reusing audit code:
+
+                                            y > 8.4 m    y < 0.5 m    y in 3..6 m
+  mean v_y  (m/s)                            -0.479      -0.085       -0.263
+  mean |v_y| (m/s)                            0.635       0.107        0.262
+  max speed (m/s)                             2.946       0.629        -
+  mean speed (m/s)                            -            -           0.305
+
+  volume fraction above 1 m/s   6.5 %
+  volume fraction above 2 m/s   1.9 %
+  global max speed              2.95 m/s at 20 000 (3.11 m/s at 10 000)
+  global mean speed             0.356 m/s at 20 000 (0.372 m/s at 10 000)
+
+What the flow requires, from the imposed inlet alone:
+
+  inflow at mu = 0.5, plug profile      6 x 1.7587 m2 x 2.50 m/s = 26.4 m3/s
+  inflow with the frame taper           x mean(tanh(d/0.05)) = 0.857 -> 22.6 m3/s
+  mean exit speed needed               22.6 / 4.2176 m2 = 5.36 m/s
+  mean exit speed measured at the door  0.085 m/s, and of the wrong sign
+
+The six inlet jets are visible at the window wall and decay within about 2 m. The bulk speed
+(0.30-0.36 m/s) is not implausible in itself -- 22.6 m3/s crossing a 15.47 x 3.14 = 48.6 m2
+section implies 0.47 m/s -- but the flow never reaches the doors. At 10 000 and 20 000 steps the
+field shape is nearly identical: it stopped reorganising and is only refining locally.
+
+
+5. IS "WHAT ENTERS LEAVES" THE RIGHT ASSUMPTION?
+------------------------------------------------
+It is exact for MASS and wrong for momentum and kinetic energy; the two are not in conflict, and
+the user-facing intuition ("the air should slow down") is right about the jets, not about the
+throughput.
+
+Mass. For a fixed control volume (a room with rigid walls), d/dt of the enclosed mass is zero.
+With rho constant -- and it is, to 0.1 %: 12.5 m/s is Mach 0.037 -- the divergence theorem gives
+
+    closed surface integral of u.n dA = 0, i.e. Q_in = Q_out, exactly and instantaneously.
+
+It is not an approximation that a longer training might improve on: it is a constraint that a
+correct solution satisfies identically. A1 = 0.066 means the field violates it by 15x.
+
+Kinetic energy. Not conserved. The jets lose energy to turbulent mixing; a turbulent round jet's
+centreline velocity decays as x^-1 and a plane jet's as x^-1/2, while the volume flux it carries
+GROWS with distance because it entrains quiescent room air (Morton, Taylor & Turner 1956). The
+standard statement of this: "the velocity profile preserves momentum but not mass as fluid is
+being entrained by ambient" (free-shear-flow jet theory, ANSYS Innovation Space course notes).
+So "the air slows down" is correct locally, and it slows down by spreading -- which increases the
+volume it carries, never decreases it.
+
+Momentum. Decays too, for the same reason: entrainment transfers momentum to the room air. The
+door therefore does not need 5.36 m/s everywhere; it needs a NET flux balance, with room for a
+recirculation cell whose forward and return parts cancel. That is why the door condition is a
+traction condition with a backflow penalty rather than a prescribed velocity -- and it is also
+why A1, not the door velocity, is the honest measure: 6.6 % net outflow is a violation of mass
+conservation, not of "the door should be fast".
+
+Where the intuition does bite. If the doors were shut, the room would be a filling box (Baines &
+Turner 1969): injected volume accumulates and the transient is governed by the front's descent,
+and then Q_out = 0 is correct because nothing leaves. That is not this configuration -- both
+doors are open, so the comparison is displacement/mixing ventilation with a balanced inlet and
+outlet, where supply and exhaust volumetric rates are equal by construction (ASHRAE Handbook,
+Fundamentals, Ch. 58, Room Air Distribution; the IEA Annex 20 benchmark by Nielsen 1990 is the
+standard isothermal room case against which such fields are validated).
+
+One caveat that would change the arithmetic, and does not apply here: with heat transfer rho
+varies, mass still balances but volume flow need not (the Boussinesq regime). This model is
+isothermal with uniform density, so volume and mass balance are the same statement.
+
+
+6. DIAGNOSIS
+------------
+The network satisfies what is prescribed and minimises what is merely penalised. The inlet is a
+hard value, so A7 sits at 1.007. The door carries no velocity target, so the only forces pushing
+air out are the interior divergence residual and one global flux scalar per mu vector -- and both
+compete with momentum and continuity at ordinary weights. At 4 800 interior points and 30 000
+steps the cheap solution wins: honour the walls and the inlets, leave the middle soft.
+
+A3 and A6 are the same failure seen from two other angles: nothing is strong enough to make the
+field identically zero when every window is shut, and the mu response is compressed because the
+flow it should be driving is not developing.
+
+
+7. WHAT WOULD CHANGE IT (proposals, not applied)
+------------------------------------------------
+  P1  A door outflow condition that prescribed the NET door flux equal to the inflow for that mu,
+      distributed over the two apertures. Turns "what enters leaves" into a local equation instead
+      of one global scalar. Physically defensible; needs a fresh run.
+  P2  More interior points in stage 4, or a longer stage 4. Same physics, more samples; the 20-25
+      GB budget is the constraint, and the current run uses roughly 14 GB.
+  P3  A continuity weight held above the balancer's discretion, so the divergence term cannot be
+      traded away. ReLoBraLo is designed to do the opposite, so this is a deliberate override.
+  P4  Keep audit history: write audit_<iteration>.json as well as audit.json. The 10 000-step
+      audit was overwritten by the 20 000 one and no longer exists anywhere in the run directory.
+
+Ordered by expected effect per unit risk. None of them is a patch to the running job.
+
+
+8. WHAT THIS RUN DOES AND DOES NOT ESTABLISH
+--------------------------------------------
+  establishes  the geometry, the grids, the mask, the sampling and the boundary machinery work;
+               the prescribed conditions can be met to under 2 % by this architecture;
+               the loss and the balancer are stable across four stages and two restarts;
+               the transient handoff between windows trains without blowing up
+  does not     establish a physically valid interior field. A1, A3, A4 are red, and no measurement
+               or CFD reference exists for this room, so nothing here is validated against reality
+               -- only against internal consistency. The audit's own note says as much:
+               "consistency only: no measurement or CFD reference exists for this room in this
+               repository".
+
+
+9. PROVENANCE
+-------------
+  run directory   pinn_training/outputs/2026-12-11/rans_ns/
+  log             launch.log            (every 10 steps: all nine loss terms, rate, ETA)
+  loss history    loss_history.csv      (every 500 steps: nine terms plus their nine weights)
+  audit           audit.json            (iteration 20 000; the 10 000 one was overwritten)
+  snapshots       inference/iter_010000_t075_mu0.50.vtu
+                  inference/iter_020000_t300_mu0.50.vtu   (velocity_u/v/w, velocity_magnitude,
+                  pressure, pressure_pa, eddy_viscosity, time_s -- all in SI units)
+  figures         loss.png, progress/iter_005000.png .. iter_020000.png, conditions_initial.png
+  config          run_config.json, geometry_manifest.json
+
+  section 4 was measured with a short script that reads the .vtu point clouds, bands them by y
+  and reports means; it does not call any code from the trainer, which is why it is reported
+  separately from the audit instead of as another gate.
