@@ -2652,7 +2652,11 @@ def evaluate(
     lap_theta = None
     if need_jacobian:
         grad_theta = torch.autograd.grad(
-            theta.sum(), x_tilde, create_graph=True, retain_graph=True
+            theta,
+            x_tilde,
+            torch.ones_like(theta),
+            create_graph=True,
+            retain_graph=True,
         )[0]
     if need_laplacian and grad_theta is not None:
         lap_theta = torch.stack(
@@ -2670,7 +2674,11 @@ def evaluate(
     dtheta_dtau = None
     if transient:
         dtheta_dtau = torch.autograd.grad(
-            theta.sum(), tau, create_graph=True, retain_graph=True
+            theta,
+            tau,
+            torch.ones_like(theta),
+            create_graph=True,
+            retain_graph=True,
         )[0]
     return Field(
         coords=x_tilde,
@@ -2846,7 +2854,11 @@ def energy_residual(
         raise ValueError("dt_tau without dtheta_dtau in transient energy residual")
     if grad_theta is None:
         grad_theta = torch.autograd.grad(
-            theta.sum(), coords, create_graph=True, retain_graph=True
+            theta,
+            coords,
+            torch.ones_like(theta),
+            create_graph=True,
+            retain_graph=True,
         )[0]
     if lap_theta is None:
         lap_theta = torch.stack(
@@ -6203,7 +6215,14 @@ def main(argv: Sequence[str] | None = None) -> int:
                 loss_value = float(loss.detach())
                 next_weights = _next_weights(row.get("weights_after"), weights)
             if not np.isfinite(loss_value):
-                log.error("non-finite loss at iteration %d; stopping", iteration)
+                bad = {
+                    key: value
+                    for key, value in row.items()
+                    if isinstance(value, float) and not np.isfinite(value)
+                }
+                log.error(
+                    "non-finite loss at iteration %d (bad=%s); stopping", iteration, bad
+                )
                 state["stop"] = True
                 break
             # NOT foreach=True: torch 2.14.0 raises "can't use the foreach API on mps tensors" for
