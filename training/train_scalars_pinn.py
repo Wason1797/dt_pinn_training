@@ -517,14 +517,17 @@ SCALAR_RFF = 48
 SCALAR_WIDTH = 256
 SCALAR_LAYERS = 4
 SCALAR_SEED = 0
+TIME_GATE_BASE_RATE = 2.0
+TIME_GATE_FLOW_GAIN = 30.0
 
 
 class ConditionedScalarsRFFMLP(nn.Module):
     """Modified MLP with anisotropic RFF and three hard-constrained scalar heads.
 
     Input width 186 = 2 * 48 RFF + 1 time + 89 conditioning features. Outputs physical
-    [C_dry ppm, x_H2O, T C]; the time gate makes the output identically ``phi0`` at
-    tau=0 and caps the excursion at ``(1-e^-2) * FIELD_SCALE = (864.7 ppm, 0.013, 25.9 C)``.
+    [C_dry ppm, x_H2O, T C]; the time gate ``1 - exp(-(2 + 30 * Q*) * tau)`` makes the
+    output identically ``phi0`` at tau=0 and opens at the room's flush rate when windows
+    are open (rate 2 in a shut room, 17.0 at Q* = 0.5, matching 300 s / (V/Q_in) = 16.7).
     The skip gate is ``sigmoid`` so it interpolates inside [u_gate, v_gate].
     """
 
@@ -597,7 +600,9 @@ class ConditionedScalarsRFFMLP(nn.Module):
         delta_net = torch.cat(
             [self.head_co2(h), self.head_h2o(h), self.head_temp(h)], dim=-1
         )
-        time_gate = 1.0 - torch.exp(-2.0 * tau_tilde.to(dtype=x_tilde.dtype))
+        q_star = cond[:, 7:8].to(dtype=x_tilde.dtype).clamp(min=0.0)
+        decay_rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_star
+        time_gate = 1.0 - torch.exp(-decay_rate * tau_tilde.to(dtype=x_tilde.dtype))
         scale = self.phi_scale.to(device=x_tilde.device, dtype=x_tilde.dtype)
         return phi0_phys + time_gate * scale * delta_net
 

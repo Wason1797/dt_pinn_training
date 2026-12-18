@@ -4,7 +4,10 @@ from __future__ import annotations
 
 import torch
 
-from training.train_scalars_pinn import build_conditioning_vectors
+from training.train_scalars_pinn import (
+    ConditionedScalarsRFFMLP,
+    build_conditioning_vectors,
+)
 
 
 def test_conditioning_blinds_outdoor_air_when_windows_are_shut():
@@ -24,3 +27,26 @@ def test_conditioning_blinds_outdoor_air_when_windows_are_shut():
         window_areas_m2=areas,
     )
     assert torch.allclose(cond[0], cond[1], atol=1e-6)
+
+
+def test_flow_adapted_time_gate_is_exact_at_t0_and_faster_when_open():
+    torch.manual_seed(0)
+    net = ConditionedScalarsRFFMLP()
+    x = torch.zeros((2, 3))
+    phi0 = torch.tensor([[800.0, 0.010, 22.0], [800.0, 0.010, 22.0]])
+    cond = torch.zeros((2, net.cond_dim))
+    cond[0, 7] = 0.0  # closed
+    cond[1, 7] = 0.5  # half open
+    # Hard t=0 exactness (S6)
+    pred0 = net(x, torch.zeros((2, 1)), cond, phi0)
+    assert torch.allclose(pred0, phi0, atol=1e-6)
+    # Faster response at tau=0.05 when open vs closed
+    head = net.head_co2[-1]
+    assert isinstance(head, torch.nn.Linear)
+    with torch.no_grad():
+        head.weight.zero_()
+        head.bias.fill_(1.0)
+        pred_early = net(x, torch.full((2, 1), 0.05), cond, phi0)
+    assert float(pred_early[1, 0] - phi0[1, 0]) > 4.0 * float(
+        pred_early[0, 0] - phi0[0, 0]
+    )
