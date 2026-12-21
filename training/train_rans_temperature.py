@@ -4805,6 +4805,26 @@ def load_airflow_into_thermal(
     model.load_state_dict(own)
 
 
+def load_v6_into_v7(model: FourierMLP, old_state: Mapping[str, torch.Tensor]) -> None:
+    """Copy all v6 weights verbatim; zero-init the new 4th (thermal pressure) row."""
+    own = model.state_dict()
+    for key, tensor in old_state.items():
+        if key not in own:
+            continue
+        target = own[key]
+        if tuple(target.shape) == tuple(tensor.shape):
+            target.copy_(tensor.to(dtype=target.dtype))
+        elif key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
+            target.zero_()
+            target[:3].copy_(tensor[:3].to(dtype=target.dtype))
+        else:
+            raise ValueError(
+                f"unexpected shape mismatch for {key}: "
+                f"checkpoint {tuple(tensor.shape)} vs model {tuple(target.shape)}"
+            )
+    model.load_state_dict(own)
+
+
 def warm_start_from(
     path: Path,
     model: FourierMLP,
@@ -4829,6 +4849,7 @@ def warm_start_from(
     saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
     if saved_arch not in (
         MODEL_ARCH,
+        "fourier_mlp_v6_thermal_mixing",
         "fourier_mlp_v5_thermal_branch",
         "fourier_mlp_v4_thermal",
         "fourier_mlp_v3",
@@ -4836,8 +4857,8 @@ def warm_start_from(
         raise ValueError(
             f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
             f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r}, "
-            "'fourier_mlp_v5_thermal_branch', 'fourier_mlp_v4_thermal' or "
-            "'fourier_mlp_v3'."
+            "'fourier_mlp_v6_thermal_mixing', 'fourier_mlp_v5_thermal_branch', "
+            "'fourier_mlp_v4_thermal' or 'fourier_mlp_v3'."
         )
     shape = payload["model_shape"]
     for name, loaded, wanted in (
@@ -4923,6 +4944,8 @@ def warm_start_from(
         )
     if saved_arch == MODEL_ARCH:
         model.load_state_dict(payload["model"])
+    elif saved_arch == "fourier_mlp_v6_thermal_mixing":
+        load_v6_into_v7(model, payload["model"])
     else:
         load_airflow_into_thermal(model, payload["model"])
     return model, mask_module

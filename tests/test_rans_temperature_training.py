@@ -599,3 +599,65 @@ def test_thermal_response_separates_collapse_room_echo_and_inlet_response():
         _StubThermalModel(blend=0.5), mask, scales, grids.mask, fluid, samples=64
     )
     assert abs(blend["theta_deviation_noniso"] - 0.25) < 1e-6
+
+
+def test_warm_start_from_accepts_a_v6_checkpoint_and_preserves_all_weights(tmp_path):
+    geometry, scales, grids, _ = _scene()
+    old_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    with torch.no_grad():
+        old_model.buoyancy_vel[-1].weight.normal_(0.0, 1.0)
+        old_model.buoyancy_vel[-1].bias.normal_(0.0, 1.0)
+    state = {key: value.clone() for key, value in old_model.state_dict().items()}
+    # a v6 checkpoint carries a 3-row buoyancy head (velocity only, no thermal pressure)
+    state["buoyancy_vel.4.weight"] = state["buoyancy_vel.4.weight"][:3].clone()
+    state["buoyancy_vel.4.bias"] = state["buoyancy_vel.4.bias"][:3].clone()
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    checkpoint = tmp_path / "fourier_mlp_v6_thermal_mixing.pth"
+    torch.save(
+        {
+            "model_arch": "fourier_mlp_v6_thermal_mixing",
+            "model_shape": {
+                "n_f": 8,
+                "width": 16,
+                "layers": 2,
+                "in_features": 12,
+                "out_features": 5,
+            },
+            "model": state,
+            "mask": {
+                "values": mask.values[0, 0].permute(2, 1, 0).detach().cpu(),
+                "origin": mask.origin.detach().cpu(),
+                "spacing": mask.spacing.detach().cpu(),
+                "delta_wall": float(mask.delta_wall),
+            },
+            "scales": {
+                "centre": np.asarray(scales.centre),
+                "l_ref": scales.l_ref,
+                "u_ref": scales.u_ref,
+                "re_0": scales.re_0,
+                "u_max": scales.u_max,
+                "window_edges": list(scales.window_edges),
+                "d_tau": list(scales.d_tau),
+                "h_room": scales.h_room,
+                "delta_wall": scales.delta_wall,
+                "delta_frame": scales.delta_frame,
+                "t_min": scales.t_min,
+                "t_span": scales.t_span,
+                "ri_0": scales.ri_0,
+                "pr_laminar": scales.pr_laminar,
+                "pr_turbulent": scales.pr_turbulent,
+            },
+        },
+        checkpoint,
+    )
+    fresh = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    warmed, _ = warm_start_from(checkpoint, fresh, mask, scales)
+    out = warmed.state_dict()
+    for key, tensor in state.items():
+        if key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
+            assert torch.allclose(out[key][:3], tensor), key
+            assert torch.count_nonzero(out[key][3]) == 0, key
+        else:
+            assert torch.allclose(out[key], tensor), key
+    with pytest.raises(ValueError, match="fourier_mlp_v6_thermal_mixing"):
+        load_checkpoint(checkpoint)

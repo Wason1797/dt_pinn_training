@@ -614,3 +614,37 @@ def test_v7_thermal_pressure_row_receives_a_gradient_from_the_momentum_residual(
     assert grad.shape[0] == 4
     assert torch.isfinite(grad[3]).all()
     assert float(grad[3].abs().max()) > 0.0
+
+
+def test_v6_to_v7_warm_start_preserves_the_forward_outputs_exactly():
+    from training.train_rans_temperature import load_v6_into_v7
+
+    torch.manual_seed(8)
+    base = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    with torch.no_grad():
+        for name, parameter in base.named_parameters():
+            if name.startswith("buoyancy_vel."):
+                parameter.normal_(0.0, 1.0)
+        # a v6 network is this one with a 3-row head: its thermal-pressure row is identically zero
+        base.buoyancy_vel[-1].weight[3].zero_()
+        base.buoyancy_vel[-1].bias[3].zero_()
+    old_state = {key: value.clone() for key, value in base.state_dict().items()}
+    old_state["buoyancy_vel.4.weight"] = old_state["buoyancy_vel.4.weight"][:3].clone()
+    old_state["buoyancy_vel.4.bias"] = old_state["buoyancy_vel.4.bias"][:3].clone()
+
+    torch.manual_seed(9)
+    new = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    features = torch.rand(24, 12, dtype=DTYPE)
+    features[:, 10] = 0.2
+    features[:, 11] = 0.8
+    load_v6_into_v7(new, old_state)
+    state = new.state_dict()
+    assert torch.count_nonzero(state["buoyancy_vel.4.weight"][3]) == 0
+    assert float(state["buoyancy_vel.4.bias"][3]) == 0.0
+    for key, tensor in old_state.items():
+        if key.startswith("buoyancy_vel.4."):
+            assert torch.allclose(state[key][:3], tensor), key
+        else:
+            assert torch.allclose(state[key], tensor), key
+    with torch.no_grad():
+        assert torch.allclose(base(features), new(features), atol=1e-10)
