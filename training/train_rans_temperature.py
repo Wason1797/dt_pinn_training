@@ -51,6 +51,9 @@ FLOOR_WALLS_T = 0.25
 FLOOR_CONTINUITY = 2.0
 FLOOR_WINDOWS = 2.0
 FLOOR_MOMENTUM = 0.5
+# momentum_z alone pays for Ri_0 (theta - theta_room); ft4 held it at 0.9-0.95 unaided while
+# the A13 probe residual equalled -buoyancy. Floors sum to 10.0 + 1.0 = 11.0 < 13 steady keys.
+FLOOR_MOMENTUM_Z = 1.5
 FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
@@ -134,6 +137,7 @@ class RunConfig:
     floor_momentum: float = (
         FLOOR_MOMENTUM  # momentum held 4.6 % of the total with no floor at all
     )
+    floor_momentum_z: float = FLOOR_MOMENTUM_Z  # z momentum only: the buoyancy residual had no weight behind it
     floor_flux: float = (
         FLOOR_FLUX  # on the q_ref-normalised statement; 0.0 was a floor on a dead term
     )
@@ -6133,7 +6137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "continuity": cfg.floor_continuity,
             "momentum_x": cfg.floor_momentum,
             "momentum_y": cfg.floor_momentum,
-            "momentum_z": cfg.floor_momentum,
+            "momentum_z": cfg.floor_momentum_z,
             "energy": cfg.floor_energy,
             "walls_t": cfg.floor_walls_t,
             "flux": cfg.floor_flux,

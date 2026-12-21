@@ -242,7 +242,7 @@ def test_balancer_floors_are_scaled_below_the_term_count():
         "continuity": cfg.floor_continuity,
         "momentum_x": cfg.floor_momentum,
         "momentum_y": cfg.floor_momentum,
-        "momentum_z": cfg.floor_momentum,
+        "momentum_z": cfg.floor_momentum_z,
         "energy": cfg.floor_energy,
         "walls_t": cfg.floor_walls_t,
         "flux": cfg.floor_flux,
@@ -250,7 +250,9 @@ def test_balancer_floors_are_scaled_below_the_term_count():
         "door_flux": cfg.floor_door_flux,
     }
     steady = Stage("steady", 0, 1, 3e-4, False, True, SampleConfig(1, 1, 1, 0))
-    assert sum(floors.values()) == 10.0
+    assert sum(floors.values()) == 11.0
+    assert floors["momentum_z"] == 1.5
+    assert floors["momentum_z"] > floors["momentum_x"]
     assert sum(floors.values()) < len(stage_keys(steady))
     assert floors["continuity"] == 2.0
     assert floors["windows"] >= floors["continuity"] > floors["walls_t"]
@@ -315,6 +317,7 @@ def test_thermal_run_config_defaults_and_cli_overrides():
         0.25,
     )
     assert cfg.floor_continuity == 2.0
+    assert (cfg.floor_momentum, cfg.floor_momentum_z) == (0.5, 1.5)
     assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
         6_000,
         4_000,
