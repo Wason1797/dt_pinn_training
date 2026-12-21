@@ -693,6 +693,9 @@ def test_a10_monotone_passes_a_linear_one_window_ladder():
     result = a10_monotone(discharge, rows)
     assert result["passed"] is True
     assert result["reason"] == ""
+    # the fit pools all 30 rows (five windows held at 0.7), so a per-ladder slope of 1 is
+    # reported attenuated by 15/19
+    assert abs(result["worst_slope"] - 15 / 19) < 1e-9
 
 
 def test_a10_monotone_rejects_a_flat_one_window_ladder():

@@ -5548,6 +5548,10 @@ def a10_monotone(
     the old 0.30 threshold always returned "Q_win barely moves" for it (ft4 measured 0.257 while
     every ladder rose 13.05 -> 16.90 m3/s, slope +3.85). 0.15 admits it and still rejects a flat
     or barely-moving discharge.
+
+    The returned slopes pool all six ladders (every row is fitted against one window column with
+    the other five held at 0.7), which attenuates a per-ladder slope by 15/19: ft4's 3.85 m3/s
+    per unit mu reads as 3.04 in ``A10_worst_slope``. Pass/fail is unaffected.
     """
     values = np.asarray(values, dtype=float).reshape(-1)
     rows = np.asarray(mu_rows, dtype=float).reshape(len(values), -1)
