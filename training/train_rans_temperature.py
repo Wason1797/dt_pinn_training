@@ -1425,11 +1425,20 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
 
     sparse = np.zeros((n_sparse, 8))
     for row in range(n_sparse):
-        active = 1 if row % 2 == 0 else int(rng.integers(2, 4))
-        chosen = rng.choice(6, size=active, replace=False)
-        sparse[row, chosen] = np.exp(
-            rng.uniform(np.log(LOW_SPEED_MU_RANGE[0]), 0.0, size=active)
-        )
+        if row == 1:
+            # row 0 is overwritten by the low-speed buoyant anchor below when n_sparse >= 2, so
+            # row 1 is the dedicated single-open window at a moderate/high speed: before this the
+            # only single-open rows were the buoyant ones (mu 0.03-0.15) and row 1 always drew
+            # 2-3 open windows, so the single-window corner (ft4 door/win 0.797 at mu 0.3) was
+            # never trained in an 8-vector batch.
+            chosen = rng.choice(6, size=1, replace=False)
+            sparse[row, chosen] = rng.uniform(0.2, 1.0, size=1)
+        else:
+            active = 1 if row % 2 == 0 else int(rng.integers(2, 4))
+            chosen = rng.choice(6, size=active, replace=False)
+            sparse[row, chosen] = np.exp(
+                rng.uniform(np.log(LOW_SPEED_MU_RANGE[0]), 0.0, size=active)
+            )
         sparse[row, 6:8] = rng.random(2)
 
     if n_sparse >= LOW_SPEED_BUOYANT_MIN_SPARSE_ROWS:

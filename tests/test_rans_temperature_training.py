@@ -664,3 +664,12 @@ def test_warm_start_from_accepts_a_v6_checkpoint_and_preserves_all_weights(tmp_p
             assert torch.allclose(out[key], tensor), key
     with pytest.raises(ValueError, match="fourier_mlp_v6_thermal_mixing"):
         load_checkpoint(checkpoint)
+
+
+def test_sample_parameters_includes_a_single_open_window_above_mu_0_15():
+    for seed in range(50):
+        params = sample_parameters(8, np.random.default_rng(seed))
+        mu = params[:, :6]
+        active = mu > 0.0
+        single = active.sum(axis=1) == 1
+        assert (single & (mu.max(axis=1) > 0.15)).any(), seed
