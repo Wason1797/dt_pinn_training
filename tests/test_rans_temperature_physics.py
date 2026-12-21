@@ -3,6 +3,7 @@
 import math
 
 import numpy as np
+import pytest
 import torch
 
 from training.train_rans_temperature import (
@@ -648,3 +649,61 @@ def test_v6_to_v7_warm_start_preserves_the_forward_outputs_exactly():
             assert torch.allclose(state[key], tensor), key
     with torch.no_grad():
         assert torch.allclose(base(features), new(features), atol=1e-10)
+
+
+def test_v7_thermal_pressure_is_quiescent_when_all_windows_are_shut():
+    torch.manual_seed(6)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    params = dict(net.named_parameters())
+    with torch.no_grad():
+        params["buoyancy_vel.4.weight"].normal_(0.0, 1.0)
+        params["buoyancy_vel.4.bias"].normal_(0.0, 1.0)
+    features = torch.rand(32, 12, dtype=DTYPE)
+    features[:, 4:10] = 0.0
+    iso = features.clone()
+    iso[:, 10] = 0.2
+    iso[:, 11] = 0.2
+    cold_in = features.clone()
+    cold_in[:, 10] = 0.2
+    cold_in[:, 11] = 0.8
+    with torch.no_grad():
+        p_iso = net(iso)[:, 3:4]
+        p_cold = net(cold_in)[:, 3:4]
+    assert torch.allclose(p_iso, p_cold, atol=1e-12)
+
+
+def test_v6_to_v7_warm_start_rejects_malformed_state_dicts():
+    from training.train_rans_temperature import load_v6_into_v7
+
+    def v6_state():
+        net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+        with torch.no_grad():
+            for name, parameter in net.named_parameters():
+                if name.startswith("buoyancy_vel."):
+                    parameter.normal_(0.0, 1.0)
+        state = {key: value.clone() for key, value in net.state_dict().items()}
+        state["buoyancy_vel.4.weight"] = state["buoyancy_vel.4.weight"][:3].clone()
+        state["buoyancy_vel.4.bias"] = state["buoyancy_vel.4.bias"][:3].clone()
+        return state
+
+    missing = v6_state()
+    del missing["buoyancy_vel.2.weight"]
+    with pytest.raises(ValueError, match="missing"):
+        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), missing)
+
+    extra = v6_state()
+    extra["stray.weight"] = torch.zeros(1)
+    with pytest.raises(ValueError, match="unexpected"):
+        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), extra)
+
+    oversized = v6_state()
+    oversized["buoyancy_vel.4.weight"] = torch.cat(
+        [oversized["buoyancy_vel.4.weight"], torch.zeros(2, 128, dtype=DTYPE)], dim=0
+    )
+    with pytest.raises(ValueError, match="buoyancy_vel.4.weight"):
+        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), oversized)
+
+    narrow = v6_state()
+    narrow["buoyancy_vel.4.bias"] = narrow["buoyancy_vel.4.bias"][:2].clone()
+    with pytest.raises(ValueError, match="buoyancy_vel.4.bias"):
+        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), narrow)

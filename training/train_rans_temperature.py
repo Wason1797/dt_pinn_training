@@ -2372,8 +2372,10 @@ a size mismatch three frames inside torch, and the operator's next move is to gu
 
 v7_buoyancy_pressure: (N, 12) -> (N, 5). ``v6_thermal_mixing`` plus a thermal-pressure
 perturbation: the ``buoyancy_vel`` branch emits four outputs ``(u', v', w', p')`` and the 4th is
-gated by ``theta_in - theta_room`` and added to the pressure head,
-``p = pressure(hidden) + (theta_in - theta_room) * buoy[:, 3]``. The momentum residual already
+gated by ``theta_in - theta_room`` and by the inlet-activity envelope ``quiescent_gate(mu)`` and
+added to the pressure head,
+``p = pressure(hidden) + quiescent_gate(mu) * (theta_in - theta_room) * buoy[:, 3]``. The momentum
+residual already
 contains ``dp/dx_i`` and ``-Ri_0 (theta - theta_room) e_z``; without a theta-dependent pressure
 head the only theta-dependent momentum term available was the velocity, and ``div u = 0`` cannot
 be met by a masked buoyant plume without a theta-dependent pressure gradient. Every buoyancy
@@ -2478,7 +2480,8 @@ class FourierMLP(nn.Module):
         ``momentum_residual``. ``buoyancy_vel`` emits four outputs: three velocity corrections
         added to ``velocity(hidden)`` and a thermal-pressure perturbation added to
         ``pressure(hidden)``; all are multiplied by ``dtheta_in`` so isothermal inputs are
-        unchanged.
+        unchanged, and the thermal-pressure perturbation is additionally multiplied by
+        ``quiescent_gate(mu)`` so a shut, non-isothermal room has no buoyant pressure field.
         """
         encoded = self.encode(features)
         hidden_first = self.activations[0](self.first(encoded))
@@ -2493,12 +2496,16 @@ class FourierMLP(nn.Module):
         thermal_input = torch.cat(
             [hidden_first, features[:, self.spatial_dims :], mu_gate], dim=-1
         )
-        mix = quiescent_gate(mu) * torch.sigmoid(self.temperature(thermal_input))
+        q_gate = quiescent_gate(mu)
+        mix = q_gate * torch.sigmoid(self.temperature(thermal_input))
         theta = theta_room + dtheta_in * mix
         buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
         buoy = self.buoyancy_vel(buoyancy_input)
         uvw = self.velocity(hidden) + dtheta_in * buoy[:, :3]
-        pressure = self.pressure(hidden) + dtheta_in * buoy[:, 3:4]
+        # the thermal-pressure perturbation is gated by the same inlet-activity envelope that
+        # makes the masked velocity exactly zero when every window is shut (evaluate() applies
+        # the envelope to uvw; the base pressure head stays ungated, as in v6)
+        pressure = self.pressure(hidden) + q_gate * dtheta_in * buoy[:, 3:4]
         return uvw, pressure, theta
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
@@ -4819,22 +4826,37 @@ def load_airflow_into_thermal(
 
 
 def load_v6_into_v7(model: FourierMLP, old_state: Mapping[str, torch.Tensor]) -> None:
-    """Copy all v6 weights verbatim; zero-init the new 4th (thermal pressure) row."""
+    """Copy all v6 weights verbatim; zero-init the new 4th (thermal pressure) row.
+
+    A v6 state dict has exactly the model's key set; only ``buoyancy_vel.4.weight`` and
+    ``buoyancy_vel.4.bias`` differ, carrying 3 rows instead of 4. Missing keys, extra keys and
+    any other shape raise instead of silently leaving random initialisation behind.
+    """
     own = model.state_dict()
+    missing = sorted(set(own) - set(old_state))
+    extra = sorted(set(old_state) - set(own))
+    if missing or extra:
+        raise ValueError(
+            f"v6 state dict does not match the model: missing {missing}, unexpected {extra}"
+        )
     for key, tensor in old_state.items():
-        if key not in own:
-            continue
         target = own[key]
-        if tuple(target.shape) == tuple(tensor.shape):
-            target.copy_(tensor.to(dtype=target.dtype))
-        elif key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
+        if key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
+            expected = (3, *target.shape[1:])
+            if tuple(tensor.shape) != expected:
+                raise ValueError(
+                    f"{key} in a v6 state dict must have shape {expected}, "
+                    f"got {tuple(tensor.shape)}"
+                )
             target.zero_()
-            target[:3].copy_(tensor[:3].to(dtype=target.dtype))
-        else:
+            target[:3].copy_(tensor.to(dtype=target.dtype))
+        elif tuple(target.shape) != tuple(tensor.shape):
             raise ValueError(
                 f"unexpected shape mismatch for {key}: "
                 f"checkpoint {tuple(tensor.shape)} vs model {tuple(target.shape)}"
             )
+        else:
+            target.copy_(tensor.to(dtype=target.dtype))
     model.load_state_dict(own)
 
 
