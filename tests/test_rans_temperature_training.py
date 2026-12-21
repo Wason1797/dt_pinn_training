@@ -20,6 +20,7 @@ from training.train_rans_temperature import (
     RunConfig,
     SampleConfig,
     Stage,
+    a10_monotone,
     audit_field,
     build_grids,
     export_snapshot,
@@ -673,3 +674,29 @@ def test_sample_parameters_includes_a_single_open_window_above_mu_0_15():
         active = mu > 0.0
         single = active.sum(axis=1) == 1
         assert (single & (mu.max(axis=1) > 0.15)).any(), seed
+
+
+def _a10_one_window_ladder():
+    ladder = np.linspace(0.0, 1.0, 5)
+    rows = np.tile(np.full(6, 0.7), (6 * len(ladder), 1))
+    for index in range(6):
+        rows[index * len(ladder) : (index + 1) * len(ladder), index] = ladder
+    return ladder, rows
+
+
+def test_a10_monotone_passes_a_linear_one_window_ladder():
+    ladder, rows = _a10_one_window_ladder()
+    discharge = np.tile(3.5 + ladder, 6)
+    span = float(discharge.max() - discharge.min())
+    mean = float(discharge.mean())
+    assert abs(span / mean - 0.25) < 1e-12
+    result = a10_monotone(discharge, rows)
+    assert result["passed"] is True
+    assert result["reason"] == ""
+
+
+def test_a10_monotone_rejects_a_flat_one_window_ladder():
+    _, rows = _a10_one_window_ladder()
+    result = a10_monotone(np.full(len(rows), 4.0), rows)
+    assert result["passed"] is False
+    assert result["reason"] == "Q_win barely moves"

@@ -5508,7 +5508,7 @@ class A10Result(TypedDict):
 def a10_monotone(
     values: np.ndarray,
     mu_rows: np.ndarray,
-    spread: float = 0.30,
+    spread: float = 0.15,
     min_range: float = 0.15,
 ) -> A10Result:
     """Is the window discharge monotone in every parameter that was swept?
@@ -5520,6 +5520,12 @@ def a10_monotone(
     as mu rises -- -0.1 -> -0.5 squared to 0.01 -> 0.25 and passed as a rising discharge.
     A run whose Q_win barely moves at all fails with ``reason`` set, since a flat response passes a
     monotonicity check for entirely the wrong reason.
+
+    ``spread`` is the floor on ``span / mean`` below which the ladder is called flat. A one-window
+    ladder with the other five held at 0.7 has an exact linear span/mean of 1.0 / 4.0 = 0.25, so
+    the old 0.30 threshold always returned "Q_win barely moves" for it (ft4 measured 0.257 while
+    every ladder rose 13.05 -> 16.90 m3/s, slope +3.85). 0.15 admits it and still rejects a flat
+    or barely-moving discharge.
     """
     values = np.asarray(values, dtype=float).reshape(-1)
     rows = np.asarray(mu_rows, dtype=float).reshape(len(values), -1)
