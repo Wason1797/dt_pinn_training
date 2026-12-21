@@ -12,6 +12,7 @@ from training.train_rans_temperature import (
     FourierMLP,
     Scales,
     _effective_diffusivity,
+    _effective_viscosity,
     door_residual,
     eddy_viscosity,
     energy_residual,
@@ -57,7 +58,7 @@ def test_network_accepts_twelve_inputs_and_emits_five_outputs():
     changed = features.clone()
     changed[:, 10:] = torch.rand(7, 2)
     assert torch.equal(net.encode(changed), encoded)
-    assert rans_parameter_count(net) == 486_088
+    assert rans_parameter_count(net) == 486_217
 
 
 def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
@@ -545,3 +546,71 @@ def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
         theta = net(features)[:, 4]
     rms = float(torch.sqrt(((theta - target[:, 0]) ** 2).mean()))
     assert rms < 0.05
+
+
+def test_v7_thermal_pressure_is_isothermal_invariant_and_responds_to_contrast():
+    torch.manual_seed(6)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    params = dict(net.named_parameters())
+    with torch.no_grad():
+        params["buoyancy_vel.4.weight"].normal_(0.0, 1.0)
+        params["buoyancy_vel.4.bias"].normal_(0.0, 1.0)
+    features = torch.rand(64, 12, dtype=DTYPE)
+    features[:, 4:10] = 0.3
+    iso_cold = features.clone()
+    iso_cold[:, 10] = 0.2
+    iso_cold[:, 11] = 0.2
+    iso_hot = features.clone()
+    iso_hot[:, 10] = 0.8
+    iso_hot[:, 11] = 0.8
+    noniso = features.clone()
+    noniso[:, 10] = 0.2
+    noniso[:, 11] = 0.8
+    with torch.no_grad():
+        p_cold = net(iso_cold)[:, 3:4]
+        p_hot = net(iso_hot)[:, 3:4]
+        p_non = net(noniso)[:, 3:4]
+    assert torch.allclose(p_cold, p_hot, atol=1e-12)
+    assert not torch.allclose(p_cold, p_non, atol=1e-6)
+
+
+def test_v7_thermal_pressure_row_receives_a_gradient_from_the_momentum_residual():
+    torch.manual_seed(7)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    net.train()
+    scales = _scales_simple()
+    n = 8
+    features = torch.zeros(n, 12, dtype=DTYPE)
+    features[:, :3] = 0.1 * torch.rand(n, 3, dtype=DTYPE)
+    features[:, 3] = 1.0
+    features[:, 4:10] = 0.08
+    features[:, 10] = 0.0
+    features[:, 11] = 0.5
+    field = evaluate(
+        net,
+        _FlatMask(),
+        features,
+        scales,
+        transient=False,
+        need_jacobian=True,
+        need_laplacian=True,
+    )
+    nu_eff = _effective_viscosity(field, scales, 0.0)
+    residual = momentum_residual(
+        field.uvw,
+        field.pressure,
+        field.coords,
+        nu_eff,
+        jac=field.jacobian,
+        lap=field.laplacian,
+        theta=field.theta,
+        theta_room=field.theta_room,
+        ri_0=scales.ri_0,
+    )
+    loss = residual.pow(2).mean()
+    loss.backward()
+    grad = net.buoyancy_vel[4].weight.grad
+    assert grad is not None
+    assert grad.shape[0] == 4
+    assert torch.isfinite(grad[3]).all()
+    assert float(grad[3].abs().max()) > 0.0

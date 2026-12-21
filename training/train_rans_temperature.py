@@ -2349,7 +2349,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_mlp_v6_thermal_mixing"
+MODEL_ARCH = "fourier_mlp_v7_buoyancy_pressure"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2357,16 +2357,19 @@ loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``R
 a size mismatch three frames inside torch, and the operator's next move is to guess.
 ``load_checkpoint`` compares this string first and names both architectures.
 
-v6_thermal_mixing: (N, 12) -> (N, 5). The airflow trunk reads only the spatial Fourier lift plus
-tau and the six mu columns (2*n_f + 7 = 135 columns); ``theta_in``/``theta_room`` never enter the
-trunk, only the thermal and buoyancy branches. The temperature field is a mixing fraction between
-``theta_room`` and ``theta_in``:
-``theta = theta_room + (theta_in - theta_room) * quiescent_gate(mu) * sigmoid(head)``,
-so the maximum principle and isothermal invariance hold by construction. The thermal head reads
-``hidden[0]``, the nine non-spatial feature columns and the six ``tanh(mu / QUIESCENT_DELTA)``
-gate columns. Old ``fourier_mlp_v5_thermal_branch``, ``fourier_mlp_v4_thermal`` and
-``fourier_mlp_v3`` checkpoints are accepted by ``warm_start_from`` only; ``load_checkpoint`` /
-``--resume`` refuse them by name.
+v7_buoyancy_pressure: (N, 12) -> (N, 5). ``v6_thermal_mixing`` plus a thermal-pressure
+perturbation: the ``buoyancy_vel`` branch emits four outputs ``(u', v', w', p')`` and the 4th is
+gated by ``theta_in - theta_room`` and added to the pressure head,
+``p = pressure(hidden) + (theta_in - theta_room) * buoy[:, 3]``. The momentum residual already
+contains ``dp/dx_i`` and ``-Ri_0 (theta - theta_room) e_z``; without a theta-dependent pressure
+head the only theta-dependent momentum term available was the velocity, and ``div u = 0`` cannot
+be met by a masked buoyant plume without a theta-dependent pressure gradient. Every buoyancy
+output is zero at initialisation and multiplied by ``dtheta_in``, so isothermal rows are exactly
+v6's and A12 stays exact. The thermal head is unchanged (bounded mixing fraction between
+``theta_room`` and ``theta_in``; the trunk never sees theta), so A11 stays exact. Old
+``fourier_mlp_v6_thermal_mixing``, ``fourier_mlp_v5_thermal_branch``, ``fourier_mlp_v4_thermal``
+and ``fourier_mlp_v3`` checkpoints are accepted by ``warm_start_from`` only; ``load_checkpoint``
+/ ``--resume`` refuse them by name.
 """
 
 AIRFLOW_PARAM_DIMS = 7  # tau + six mu; the airflow trunk never sees theta
@@ -2421,12 +2424,13 @@ class FourierMLP(nn.Module):
             raise TypeError("temperature head must end in a Linear layer")
         nn.init.zeros_(temperature_out.weight)
         nn.init.constant_(temperature_out.bias, TEMPERATURE_HEAD_BIAS_INIT)
+        # outputs [u', v', w', p']: velocity correction (3) + thermal-pressure perturbation (1)
         self.buoyancy_vel = nn.Sequential(
             nn.Linear(width + self.temperature_input_dims + 1, BUOYANCY_HEAD_WIDTH),
             nn.SiLU(),
             nn.Linear(BUOYANCY_HEAD_WIDTH, BUOYANCY_HEAD_WIDTH),
             nn.SiLU(),
-            nn.Linear(BUOYANCY_HEAD_WIDTH, 3),
+            nn.Linear(BUOYANCY_HEAD_WIDTH, 4),
         )
         buoyancy_out = self.buoyancy_vel[-1]
         if not isinstance(buoyancy_out, nn.Linear):
@@ -2458,7 +2462,10 @@ class FourierMLP(nn.Module):
         The detached ``mix`` input stops velocity Laplacian passes from double-differentiating
         through the temperature head while still letting ``buoyancy_vel`` train through
         ``momentum``/``continuity`` and keeping the explicit buoyancy coupling in
-        ``momentum_residual``.
+        ``momentum_residual``. ``buoyancy_vel`` emits four outputs: three velocity corrections
+        added to ``velocity(hidden)`` and a thermal-pressure perturbation added to
+        ``pressure(hidden)``; all are multiplied by ``dtheta_in`` so isothermal inputs are
+        unchanged.
         """
         encoded = self.encode(features)
         hidden_first = self.activations[0](self.first(encoded))
@@ -2476,8 +2483,10 @@ class FourierMLP(nn.Module):
         mix = quiescent_gate(mu) * torch.sigmoid(self.temperature(thermal_input))
         theta = theta_room + dtheta_in * mix
         buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
-        uvw = self.velocity(hidden) + dtheta_in * self.buoyancy_vel(buoyancy_input)
-        return uvw, self.pressure(hidden), theta
+        buoy = self.buoyancy_vel(buoyancy_input)
+        uvw = self.velocity(hidden) + dtheta_in * buoy[:, :3]
+        pressure = self.pressure(hidden) + dtheta_in * buoy[:, 3:4]
+        return uvw, pressure, theta
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
         return torch.cat(self.forward_fields(features), dim=-1)
