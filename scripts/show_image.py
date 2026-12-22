@@ -1,11 +1,16 @@
 """Print a PNG in the terminal, so a plot can be looked at without leaving the shell.
 
-Every character cell holds two vertically stacked pixels, drawn with the upper half block (``▀``)
-whose foreground is the top pixel and background the bottom one. That is plain 24-bit ANSI, so it
-works in any true-colour terminal -- no iTerm2 or Kitty protocol, no image file on disk.
+On a terminal that speaks a graphics protocol the PNG itself is sent -- the Kitty graphics protocol
+for kitty, Ghostty, WezTerm and Rex (`TERM_PROGRAM=rex`), iTerm2's OSC 1337 for iTerm2, VS Code,
+Hyper and Tabby -- and the terminal draws real pixels at its own scale. Everywhere else the picture
+falls back to ANSI half blocks: every character cell holds two vertically stacked pixels, drawn with
+the upper half block (``▀``) whose foreground is the top pixel and background the bottom one. That
+fallback is plain 24-bit ANSI (works in any true-colour terminal) but samples a 1980-pixel figure
+once per cell (~18 px), so it looks pixelated by construction.
 
     .venv/bin/python scripts/show_image.py outputs/2026-12-11/rans_ns/conditions_initial.png
     .venv/bin/python scripts/show_image.py plot.png --width 60
+    .venv/bin/python scripts/show_image.py plot.png --image-protocol kitty
 
 A 1980x660 figure at the default width is 120 columns x 20 rows: the whole picture, no scrolling.
 """
@@ -56,15 +61,24 @@ def glyph_mode(requested: str | None = None) -> str:
 
 def _cube_index(rgb: tuple[int, int, int]) -> int:
     """The nearest xterm-256 colour: the 6x6x6 cube at 16..231."""
-    red, green, blue = (min(5, max(0, int(round(channel / 255.0 * 5.0)))) for channel in rgb)
+    red, green, blue = (
+        min(5, max(0, int(round(channel / 255.0 * 5.0)))) for channel in rgb
+    )
     return 16 + 36 * red + 6 * green + blue
 
 
-def render(source: Path | str | Image.Image, width: int = 120,
-           mode: str | None = None, glyph: str | None = None) -> str:
+def render(
+    source: Path | str | Image.Image,
+    width: int = 120,
+    mode: str | None = None,
+    glyph: str | None = None,
+) -> str:
     """A PNG, or an already-open image, as ANSI half-block text ``width`` columns wide."""
-    image = (source.convert("RGB") if isinstance(source, Image.Image)
-             else Image.open(Path(source)).convert("RGB"))
+    image = (
+        source.convert("RGB")
+        if isinstance(source, Image.Image)
+        else Image.open(Path(source)).convert("RGB")
+    )
     source_w, source_h = image.size
     columns = max(2, int(width))
     dense = glyph_mode(glyph) == "half"
@@ -87,12 +101,19 @@ def render(source: Path | str | Image.Image, width: int = 120,
             top = pixels[column, row]
             bottom = pixels[column, row + 1] if dense else top
             if truecolor:
-                cells.append("\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm%s"
-                             % (*top, *bottom, UPPER_HALF if dense else SPACE))
+                cells.append(
+                    "\x1b[38;2;%d;%d;%dm\x1b[48;2;%d;%d;%dm%s"
+                    % (*top, *bottom, UPPER_HALF if dense else SPACE)
+                )
             else:
-                cells.append("\x1b[38;5;%dm\x1b[48;5;%dm%s"
-                             % (_cube_index(top), _cube_index(bottom),
-                                UPPER_HALF if dense else SPACE))
+                cells.append(
+                    "\x1b[38;5;%dm\x1b[48;5;%dm%s"
+                    % (
+                        _cube_index(top),
+                        _cube_index(bottom),
+                        UPPER_HALF if dense else SPACE,
+                    )
+                )
         lines.append("".join(cells) + RESET)
     return "\n".join(lines)
 
@@ -122,9 +143,23 @@ def image_protocol(requested: str | None = None) -> str:
     environment = os.environ
     term = environment.get("TERM", "")
     program = environment.get("TERM_PROGRAM", "").lower()
-    # Ghostty, kitty and WezTerm all implement the Kitty graphics protocol; Ghostty does not
-    # implement iTerm2's OSC 1337 at all, so it must not be sent that.
-    if environment.get("KITTY_WINDOW_ID") or "kitty" in term or program in {"ghostty", "wezterm"}:
+    # Ghostty, kitty, WezTerm and Rex all implement the Kitty graphics protocol; Ghostty (and Rex,
+    # which shares its terminal core) do not implement iTerm2's OSC 1337 at all, so it must not be
+    # sent that. Rex identifies itself as TERM_PROGRAM=rex and sets neither KITTY_WINDOW_ID nor
+    # TERM=xterm-kitty, so without this branch it fell through to the ANSI half-block path and the
+    # picture read as pixelated.
+    if (
+        environment.get("KITTY_WINDOW_ID")
+        or "kitty" in term
+        or program
+        in {
+            "ghostty",
+            "wezterm",
+            "rex",
+        }
+    ):
+        return "kitty"
+    if "rex" in term or environment.get("REX_CLIENT"):
         return "kitty"
     if environment.get("GHOSTTY_RESOURCES_DIR"):
         return "kitty"
@@ -143,14 +178,24 @@ def png_bytes(source: Path | str | Image.Image) -> bytes:
 
 
 def kitty_payload(png: bytes, columns: int | None = None) -> str:
-    """The Kitty graphics protocol: base64 PNG in 4 kB chunks, transmit and display."""
+    """The Kitty graphics protocol: base64 PNG in 4 kB chunks, transmit and display.
+
+    ``c=columns`` scales the image to that many cells (the aspect ratio follows, and the terminal
+    draws from the full-resolution PNG, not from a cell-sized raster). ``q=2`` silences the
+    terminal's reply so the image never leaves acknowledgement bytes in the log or the prompt.
+    """
     encoded = base64.b64encode(png).decode("ascii")
-    chunks = [encoded[index:index + 4096] for index in range(0, len(encoded), 4096)]
+    chunks = [encoded[index : index + 4096] for index in range(0, len(encoded), 4096)]
     parts = []
     for index, chunk in enumerate(chunks):
         fields = ["m=%d" % (1 if index < len(chunks) - 1 else 0)]
         if index == 0:
-            fields = ["a=T", "f=100"] + (["c=%d" % columns] if columns else []) + fields
+            fields = (
+                ["a=T", "f=100"]
+                + (["c=%d" % columns] if columns else [])
+                + ["q=2"]
+                + fields
+            )
         parts.append("\x1b_G%s;%s\x1b\\" % (",".join(fields), chunk))
     return "".join(parts)
 
@@ -175,10 +220,16 @@ def _fit(columns: int, piece_w: float, piece_h: float, max_rows: int) -> int:
     return max(20, min(columns, fits))
 
 
-def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
-                  overlap: float = 0.01, trim_top: float = 0.05,
-                  mode: str | None = None, max_rows: int = 20,
-                  glyph: str | None = None) -> list[str]:
+def render_panels(
+    path: Path | str,
+    width: int | None = None,
+    panels: int = 1,
+    overlap: float = 0.01,
+    trim_top: float = 0.05,
+    mode: str | None = None,
+    max_rows: int = 20,
+    glyph: str | None = None,
+) -> list[str]:
     """Render a wide multi-panel figure one panel at a time, each ``width`` columns wide.
 
     ``panels=3`` on a 1x3 figure gives each panel the whole terminal width instead of a third of it,
@@ -205,27 +256,72 @@ def render_panels(path: Path | str, width: int | None = None, panels: int = 1,
     for index in range(panels):
         left = max(0, int(round(index * step)) - margin)
         right = min(source_w, int(round((index + 1) * step)) + margin)
-        pieces.append(render(image.crop((left, 0, right, source_h)), columns, mode, glyph))
+        pieces.append(
+            render(image.crop((left, 0, right, source_h)), columns, mode, glyph)
+        )
     return pieces
 
 
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", type=Path, help="PNG to draw")
-    parser.add_argument("--width", type=int, default=None,
-                        help="terminal columns (default: what the terminal fits)")
-    parser.add_argument("--panels", type=int, default=1,
-                        help="split a wide figure into N panels, each drawn at full width")
-    parser.add_argument("--mode", default=None, choices=("truecolor", "256"),
-                        help="colour mode (default: from COLORTERM, else 256)")
-    parser.add_argument("--glyph", default="half", choices=("half", "space"),
-                        help="half: two pixels per cell with U+2580; space: one pixel, background only")
+    parser.add_argument(
+        "--width",
+        type=int,
+        default=None,
+        help="terminal columns (default: what the terminal fits)",
+    )
+    parser.add_argument(
+        "--panels",
+        type=int,
+        default=1,
+        help="split a wide figure into N panels, each drawn at full width",
+    )
+    parser.add_argument(
+        "--mode",
+        default=None,
+        choices=("truecolor", "256"),
+        help="colour mode (default: from COLORTERM, else 256)",
+    )
+    parser.add_argument(
+        "--glyph",
+        default="half",
+        choices=("half", "space"),
+        help="half: two pixels per cell with U+2580; space: one pixel, background only",
+    )
+    parser.add_argument(
+        "--image-protocol",
+        default="auto",
+        choices=("auto", "kitty", "iterm", "blocks"),
+        help="graphics protocol (default: detected from the environment)",
+    )
     arguments = parser.parse_args(argv)
     if not arguments.path.exists():
         parser.error(f"no such file: {arguments.path}")
-    for index, piece in enumerate(render_panels(arguments.path, arguments.width,
-                                                arguments.panels, mode=arguments.mode,
-                                                glyph=arguments.glyph)):
+    protocol = image_protocol(arguments.image_protocol)
+    if protocol == "kitty":
+        print(
+            kitty_payload(
+                png_bytes(arguments.path), columns=terminal_width(arguments.width)
+            )
+        )
+        return 0
+    if protocol == "iterm":
+        print(
+            iterm_payload(
+                png_bytes(arguments.path), width_px=terminal_width(arguments.width) * 9
+            )
+        )
+        return 0
+    for index, piece in enumerate(
+        render_panels(
+            arguments.path,
+            arguments.width,
+            arguments.panels,
+            mode=arguments.mode,
+            glyph=arguments.glyph,
+        )
+    ):
         if arguments.panels > 1:
             print("panel %d/%d" % (index + 1, arguments.panels))
         print(piece)

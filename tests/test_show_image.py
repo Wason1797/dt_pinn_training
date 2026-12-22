@@ -96,3 +96,81 @@ def test_the_calibration_probe_has_the_geometry_it_promises():
     text = "".join(lines(image, 10, "256", "half"))
     assert "\x1b[38;5;196m" in text, "red appears as cube 196"
     assert "\x1b[38;5;46m" in text or "\x1b[38;5;46" in text or "\x1b[38;5;" in text
+
+
+def _plain_terminal(monkeypatch):
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for name in (
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "REX_CLIENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
+
+
+def test_rex_is_detected_as_a_kitty_graphics_terminal(monkeypatch):
+    """Rex sets TERM_PROGRAM=rex and implements the Kitty protocol; without detection it got blocks."""
+    from show_image import image_protocol
+
+    _plain_terminal(monkeypatch)
+    assert image_protocol() == "blocks"
+    monkeypatch.setenv("TERM_PROGRAM", "rex")
+    assert image_protocol() == "kitty"
+    monkeypatch.setenv("TERM_PROGRAM", "Rex")
+    assert image_protocol() == "kitty"
+
+
+def test_the_kitty_payload_sends_the_png_in_st_wrapped_chunks():
+    import base64
+
+    from show_image import kitty_payload
+
+    buffer = __import__("io").BytesIO()
+    Image.new("RGB", (64, 64), (200, 30, 30)).save(buffer, format="PNG")
+    png = buffer.getvalue()
+    payload = kitty_payload(png, columns=40)
+    assert payload.startswith("\x1b_Ga=T,f=100,c=40,q=2,m=")
+    assert payload.endswith("\x1b\\")
+    parts = [piece for piece in payload.split("\x1b\\") if piece]
+    encoded_length = len(base64.b64encode(png))
+    assert len(parts) == max(1, -(-encoded_length // 4096))
+    encoded = []
+    for index, part in enumerate(parts):
+        header, data = part.lstrip("\x1b_G").split(";", 1)
+        fields = dict(field.split("=") for field in header.split(","))
+        assert len(data) <= 4096
+        assert fields["m"] == ("1" if index < len(parts) - 1 else "0")
+        encoded.append(data)
+    assert base64.b64decode("".join(encoded)) == png
+    assert "c=" not in kitty_payload(png).split(";", 1)[0]
+
+
+def test_the_cli_sends_the_kitty_payload_when_the_terminal_is_rex(
+    tmp_path, monkeypatch
+):
+    import base64
+
+    from show_image import main
+
+    path = tmp_path / "picture.png"
+    Image.new("RGB", (80, 40), (10, 20, 30)).save(path)
+    _plain_terminal(monkeypatch)
+    monkeypatch.setenv("TERM_PROGRAM", "rex")
+    monkeypatch.setattr(
+        "shutil.get_terminal_size",
+        lambda fallback=(110, 40): os.terminal_size((100, 40)),
+    )
+    import io as _io
+    from contextlib import redirect_stdout
+
+    out = _io.StringIO()
+    with redirect_stdout(out):
+        assert main([str(path)]) == 0
+    written = out.getvalue()
+    assert "\x1b_Ga=T,f=100,c=98,q=2" in written
+    assert UPPER_HALF not in written, (
+        "no block fallback when a graphics protocol is available"
+    )
+    first = written.split(";", 1)[1].split("\x1b\\", 1)[0]
+    assert base64.b64decode(first)[:8] == b"\x89PNG\r\n\x1a\n"

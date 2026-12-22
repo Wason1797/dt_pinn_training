@@ -456,6 +456,15 @@ def test_the_setup_figure_is_drawn_in_a_terminal_and_never_into_a_log(
     monkeypatch.setenv(
         "COLORTERM", "truecolor"
     )  # the mode is read from the environment
+    # pin a terminal with no graphics protocol, or the assertion depends on where pytest runs
+    monkeypatch.setenv("TERM", "xterm-256color")
+    for name in (
+        "TERM_PROGRAM",
+        "KITTY_WINDOW_ID",
+        "GHOSTTY_RESOURCES_DIR",
+        "REX_CLIENT",
+    ):
+        monkeypatch.delenv(name, raising=False)
     assert show_image(terminal.picture, width=40) is True
     assert "\x1b[38;2;" in terminal.written, "the picture is ANSI half-blocks"
     assert "\u2580" in terminal.written
