@@ -14,6 +14,7 @@ import json
 import logging
 import math
 import sys
+import time
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, replace
 from datetime import date
@@ -2264,6 +2265,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     stages = scalar_stage_plan(cfg)
     last_audit_step = -1
     for stage_index, stage in enumerate(stages, start=1):
+        stage_started = time.monotonic()
         for step in range(stage.steps):
             global_step += 1
             coupling = buoyancy_coupling(stage, step)
@@ -2331,13 +2333,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                     + "\n"
                 )
             if step % cfg.log_every == 0:
+                done = step + 1
+                rate = (time.monotonic() - stage_started) / max(done, 1)
+                terms = " ".join(f"{key} {row[key]:.1e}" for key in SCALAR_LOSS_KEYS)
                 log.info(
-                    "stage %d step %d/%d lr %.3g total %.4g",
+                    "Stage %d %s | %d/%d | total %.3e | %s | lr %.2e | "
+                    "%.2f s/step | ETA %s",
                     stage_index,
-                    step,
+                    stage.label,
+                    done,
                     stage.steps,
-                    lr,
                     row["total"],
+                    terms,
+                    lr,
+                    rate,
+                    time.strftime("%Hh%M", time.gmtime(rate * (stage.steps - done))),
                 )
             if step % cfg.progress_every == 0 or step == stage.steps - 1:
                 model.eval()

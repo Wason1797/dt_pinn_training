@@ -347,28 +347,31 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
         load_scalar_checkpoint(bad_path)
 
 
-def test_smoke_run_writes_artifacts(tmp_path):
+def test_smoke_run_writes_artifacts(tmp_path, caplog):
     import json
+    import logging
+    import re
 
     from tests.scalars_support import tiny_flow_checkpoint
-    from training.train_scalars_pinn import main
+    from training.train_scalars_pinn import SCALAR_LOSS_KEYS, main
 
     flow_path, _ = tiny_flow_checkpoint(tmp_path)
-    code = main(
-        [
-            "--flow-checkpoint",
-            str(flow_path),
-            "--device",
-            "cpu",
-            "--smoke",
-            "--max-iters",
-            "1",
-            "--audit-every",
-            "1",
-            "--output-root",
-            str(tmp_path),
-        ]
-    )
+    with caplog.at_level(logging.INFO, logger="scalars"):
+        code = main(
+            [
+                "--flow-checkpoint",
+                str(flow_path),
+                "--device",
+                "cpu",
+                "--smoke",
+                "--max-iters",
+                "1",
+                "--audit-every",
+                "1",
+                "--output-root",
+                str(tmp_path),
+            ]
+        )
     assert code == 0
     runs = list(tmp_path.glob("*/scalars_pinn"))
     assert len(runs) == 1
@@ -379,6 +382,17 @@ def test_smoke_run_writes_artifacts(tmp_path):
     lines = (run_dir / "loss_history.csv").read_text().strip().splitlines()
     assert len(lines) == 3  # header + one step per stage
     assert (run_dir / "launch.log").exists()
+    messages = [
+        record.getMessage() for record in caplog.records if record.name == "scalars"
+    ]
+    step_lines = [line for line in messages if " s/step | ETA " in line]
+    assert len(step_lines) == 2, step_lines
+    assert "Stage 1 warmup | 1/1 | total " in step_lines[0]
+    for key in SCALAR_LOSS_KEYS:
+        assert f"{key} " in step_lines[0]
+    assert re.search(
+        r"\| lr [0-9.]+e[+-]\d+ \| [0-9.]+ s/step \| ETA \d{2}h\d{2}$", step_lines[0]
+    ), step_lines[0]
     progress = sorted((run_dir / "progress").glob("iter_*.png"))
     assert len(progress) == 2
     assert progress[0].read_bytes()[:8] == b"\x89PNG\r\n\x1a\n"
