@@ -620,15 +620,21 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "(u, v, w, p, &theta;). Data-free."
         ),
         overview=(
-            "<p>One Fourier-lifted MLP maps a point in the room, the local time, six window "
+            "<p>One Fourier-lifted MLP maps a point in the room, one global time, six window "
             "opening fractions and the inlet and room temperatures to the velocity, pressure and "
-            "temperature fields. Velocity is zero on every wall by construction (a mask inside "
-            "the forward pass, not a penalty) and exactly zero when every window is shut (a gate "
-            "on the opening fractions). The temperature head is a bounded sigmoid, and the "
-            "temperature field feeds back into the vertical momentum through the Richardson "
-            "number (buoyancy). Training uses only the STL geometry and the sampled conditions: "
-            "no measured data enters the loss, and the audit measures internal physical "
-            "consistency.</p>"
+            "temperature fields. The time column is the single monotone coordinate "
+            "<code>s(t) = ln(1 + t/5 s)/ln(1 + 300 s/5 s)</code> over the whole 300 s horizon, "
+            "not a window-local tau that reset at every window edge, and the three fields are "
+            "multiplied by a start-up gate <code>g(t) = tanh(t / 1 s)</code> through the forward "
+            "pass &mdash; so the rest initial condition at t = 0 (<code>u = 0</code>, "
+            "<code>&theta; = &theta;<sub>room</sub></code>) holds exactly and a later stage cannot "
+            "overwrite the filling front. Velocity is zero on every wall by construction (a mask "
+            "inside the forward pass) and exactly zero when every window is shut. The temperature "
+            "head is a bounded mixing fraction, and the temperature field feeds back into the "
+            "vertical momentum through the Richardson number (buoyancy). Training uses only the "
+            "STL geometry and the sampled conditions: no measured data enters the loss, and the "
+            "audit measures internal physical consistency. The progress figure draws the plan "
+            "view at t = 0, 10 and 300 s on one speed and one temperature scale.</p>"
         ),
         commands=(
             Command(
@@ -650,31 +656,36 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             ),
             Command(
                 "uv run python training/train_rans_temperature.py --warm-start "
-                "outputs/<date>/rans_ns/model_final.pth",
-                "Seed the trunk from an airflow checkpoint (fourier_mlp_v3 accepted for warm "
-                "start only); fresh optimiser, stage 1.",
+                "outputs/<date>/<tag>/model_final.pth",
+                "Seed the weights from another thermal checkpoint (fourier_mlp_v8 and older "
+                "fourier_mlp_v7/v6/v5/v4/v3 are accepted for warm start only; v7 is exact at "
+                "s = 1, t = 300 s); fresh optimiser, stage 1.",
             ),
         ),
         inputs=(
-            "<code>[x&#771;, y&#771;, z&#771;, &tau;, &mu;<sub>1</sub> &hellip; "
+            "<code>[x&#771;, y&#771;, z&#771;, s, &mu;<sub>1</sub> &hellip; "
             "&mu;<sub>6</sub>, &theta;<sub>in</sub>, &theta;<sub>room</sub>]</code> &mdash; 12 "
             "dimensionless columns: room coordinates scaled by <code>L_ref = 7.7359 m</code>, "
-            "local time <code>&tau; &isin; [0, 1]</code> inside the current time window, the "
-            "six window opening fractions in <code>[0, 1]</code>, and the inlet and room "
-            "temperatures as <code>&theta; = (T &minus; 10 &deg;C)/30 &deg;C</code> (20 &deg;C "
-            "is 1/3, 40 &deg;C is 1)."
+            "the global time <code>s = ln(1 + t/t<sub>0</sub>) / ln(1 + T/t<sub>0</sub>) "
+            "&isin; [0, 1]</code> with <code>t<sub>0</sub> = 5 s</code> and "
+            "<code>T = 300 s</code> (so [0, 15] s maps to [0, 0.337], [15, 75] s to "
+            "[0.337, 0.674] and [75, 300] s to [0.674, 1]), the six window opening fractions "
+            "in <code>[0, 1]</code>, and the inlet and room temperatures as "
+            "<code>&theta; = (T &minus; 10 &deg;C)/30 &deg;C</code> (20 &deg;C is 1/3, "
+            "40 &deg;C is 1)."
         ),
         outputs=(
             "<code>[u&#771;, v&#771;, w&#771;, p&#771;, &theta;]</code> &mdash; velocity "
-            "(multiplied by the wall mask and the quiescent gate), pressure, and temperature "
-            "from the bounded head. Physical units: <code>u = U_ref u&#771;</code> "
+            "(multiplied by the wall mask, the quiescent gate and the start-up gate "
+            "<code>g(t)</code>), pressure, and temperature from the bounded mixing fraction. "
+            "Physical units: <code>u = U_ref u&#771;</code> "
             "(<code>U_ref = 12.5101 m/s</code>), <code>p = &rho; U_ref&sup2; p&#771;</code> "
             "(<code>&rho; = 1.204 kg/m&sup3;</code>), <code>T = 10 &deg;C + 30 &deg;C "
             "&middot; &theta;</code>."
         ),
         checkpoint=(
             "Written by <code>save_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>fourier_mlp_v5_thermal_branch</code>. Keys: <code>model</code> (state dict), "
+            "<code>fourier_mlp_v8_global_time</code>. Keys: <code>model</code> (state dict), "
             "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code>, "
             "<code>width</code>, <code>layers</code>, <code>in_features</code> = 12, "
             "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
@@ -683,10 +694,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "pr_turbulent, window_edges, grid_dims, network sizes, stage lengths, floors, "
             "seed, tag), <code>scales</code> (centre, l_ref, u_ref, re_0, u_max, window_edges, "
             "d_tau, h_room, delta_wall, delta_frame, t_min, t_span, ri_0, pr_laminar, "
-            "pr_turbulent), <code>stage_index</code>, <code>stage_step</code>, "
-            "<code>iteration</code>, <code>previous_state</code> (the frozen field at the end "
-            "of the previous window), <code>optimiser</code>, <code>balancer_weights</code>, "
-            "<code>history</code>. It is a resume file, not a serving file."
+            "pr_turbulent, log_time_t0_s, ramp_time_s), <code>stage_index</code>, "
+            "<code>stage_step</code>, <code>iteration</code>, <code>optimiser</code>, "
+            "<code>balancer_weights</code>, <code>history</code>. It is a resume file, not a "
+            "serving file."
         ),
         equations=(
             Equation(
@@ -695,9 +706,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} = 0",
             ),
             Equation(
-                "2 &middot; momentum (i = x, y, z; transient term in windows 1-3 only, "
-                "buoyancy in z only)",
-                r"\frac{1}{\Delta\tau}\frac{\partial \tilde{u}_i}{\partial \tau} + "
+                "2 &middot; momentum (i = x, y, z; the transient term is active in every "
+                "stage at the sampled instant, buoyancy in z only)",
+                r"\frac{\partial \tilde{u}_i}{\partial \tilde{t}} + "
                 r"\tilde{u}_j \frac{\partial \tilde{u}_i}{\partial \tilde{x}_j} + "
                 r"\frac{1}{2}\tilde{u}_i \frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} + "
                 r"\frac{\partial \tilde{p}}{\partial \tilde{x}_i} - "
@@ -706,7 +717,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{\partial^2 \tilde{u}_i}{\partial \tilde{x}_j^2} + "
                 r"\frac{\partial}{\partial \tilde{x}_i} "
                 r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} \right) - "
-                r"\mathrm{Ri}_0 (\theta - \theta_{\mathrm{room}}) \, \delta_{iz} = 0",
+                r"\mathrm{Ri}_0 (\theta - \theta_{\mathrm{room}}) \, \delta_{iz} = 0, "
+                r"\quad \tilde{t} = \frac{t \, U_{\mathrm{ref}}}{L_{\mathrm{ref}}}",
             ),
             Equation(
                 "3 &middot; strain and eddy viscosity",
@@ -718,16 +730,17 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{l_m}{L_{\mathrm{ref}}}",
             ),
             Equation(
-                "4 &middot; mixing length, wall mask and quiescent gate (inside the forward "
-                "pass)",
+                "4 &middot; mixing length, wall mask, quiescent gate and start-up gate (inside "
+                "the forward pass)",
                 r"l_m = \frac{H}{10} \tanh \left( 0.41 \frac{d_{\mathrm{wall}}}{H/10} \right), "
-                r"\quad \tilde{\mathbf{u}} = \psi(\mu) \, \ell(x) \, \mathbf{u}_{\mathrm{raw}}, "
+                r"\quad \tilde{\mathbf{u}} = g(t) \, \psi(\mu) \, \ell(x) \, \mathbf{u}_{\mathrm{raw}}, "
                 r"\quad \ell(x) = \tanh \left( \frac{d_{\mathrm{wall}}}{0.12\,\mathrm{m}} \right), "
-                r"\quad \psi(\mu) = \tanh \left( \frac{\sum_k \mu_k}{0.02} \right)",
+                r"\quad \psi(\mu) = \tanh \left( \frac{\sum_k \mu_k}{0.02} \right), "
+                r"\quad g(t) = \tanh \left( \frac{t}{1\,\mathrm{s}} \right)",
             ),
             Equation(
                 "5 &middot; energy (temperature transport)",
-                r"\frac{1}{\Delta\tau}\frac{\partial \theta}{\partial \tau} + "
+                r"\frac{\partial \theta}{\partial \tilde{t}} + "
                 r"\tilde{u}_j \frac{\partial \theta}{\partial \tilde{x}_j} + "
                 r"\frac{1}{2} (\theta - \theta_{\mathrm{room}}) "
                 r"\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} - "
@@ -748,28 +761,40 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Equation(
                 "7 &middot; window inlet velocity (Dirichlet, normal to the aperture)",
                 r"\tilde{\mathbf{u}}_{\mathrm{win}} = \frac{u_{\max}}{U_{\mathrm{ref}}} \, "
-                r"\mu_k \, \mathrm{frame}(x) \, \mathrm{ramp}(\tau) \, \mathbf{n}_{\mathrm{in}}, "
+                r"\mu_k \, \mathrm{frame}(x) \, g(t) \, \mathbf{n}_{\mathrm{in}}, "
                 r"\quad \mathrm{frame}(x) = \tanh \left( \frac{d_{\mathrm{edge}}}{0.05\,\mathrm{m}} \right), "
-                r"\quad \mathrm{ramp}(\tau) = \tanh(5\tau)",
+                r"\quad g(t) = \tanh \left( \frac{t}{1\,\mathrm{s}} \right)",
             ),
             Equation(
                 "8 &middot; window inlet temperature (self-switching blend)",
                 r"\theta_{\mathrm{win}} = \gamma_k \theta_{\mathrm{in}} + "
                 r"(1 - \gamma_k) \theta_{\mathrm{room}}, \quad "
-                r"\gamma_k = \tanh \left( \frac{\mu_k \, \mathrm{ramp}(\tau)}{0.02} \right) "
+                r"\gamma_k = \tanh \left( \frac{\mu_k}{0.02} \right) g(t) "
                 r"\mathrm{frame}(x)",
             ),
             Equation(
-                "9 &middot; bounded temperature head",
-                r"\theta = 0.05 + 1.10 \, \sigma(\mathrm{logit}) \in (-0.05, 1.05)",
+                "9 &middot; temperature head (bounded mixing fraction)",
+                r"\theta = \theta_{\mathrm{room}} + "
+                r"(\theta_{\mathrm{in}} - \theta_{\mathrm{room}}) \, "
+                r"\psi(\mu) \, g(t) \, \sigma(\mathrm{logit})",
             ),
             Equation(
-                "10 &middot; buoyancy number and time windows",
+                "10 &middot; buoyancy number and the time windows as sampling strata",
                 r"\mathrm{Ri}_0 = \frac{g \beta \, \Delta T \, L_{\mathrm{ref}}}"
                 r"{U_{\mathrm{ref}}^2} = 0.0488, \quad "
                 r"\Delta\tau = \frac{(t_{\mathrm{hi}} - t_{\mathrm{lo}}) \, U_{\mathrm{ref}}}"
                 r"{L_{\mathrm{ref}}}; \quad [0, 15],\ [15, 75],\ [75, 300]\,\mathrm{s} "
                 r"\;\to\; \Delta\tau = 24.26,\ 97.03,\ 363.86",
+            ),
+            Equation(
+                "11 &middot; global time coordinate and chain rule",
+                r"s(t) = \frac{\log(1 + t / t_0)}{\log(1 + T / t_0)}, \quad "
+                r"t_0 = 5\,\mathrm{s}, \quad T = 300\,\mathrm{s}; \quad "
+                r"\frac{\partial}{\partial \tilde{t}} = "
+                r"\frac{\mathrm{d} s}{\mathrm{d} \tilde{t}} \, "
+                r"\frac{\partial}{\partial s}, \quad "
+                r"\frac{\mathrm{d} s}{\mathrm{d} \tilde{t}} = "
+                r"\frac{1}{\log(1 + T/t_0) \, \tilde{t}_0 \, e^{s \log(1 + T/t_0)}}",
             ),
         ),
         symbols=(
@@ -781,10 +806,34 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 ),
             ),
             (
-                "&tau;",
+                "s(t)",
                 (
-                    "Local time inside the current time window: 0 at its start, 1 at its end "
-                    "(dimensionless)."
+                    "Global time column: <code>s = ln(1 + t/t<sub>0</sub>) / "
+                    "ln(1 + T/t<sub>0</sub>)</code> &isin; [0, 1] over the whole "
+                    "<code>T = 300 s</code> horizon (dimensionless); 0 at t = 0, 1 at t = 300 s."
+                ),
+            ),
+            (
+                "t<sub>0</sub>",
+                (
+                    "5 s, the log-time scale of s(t): [0, 15] s maps to [0, 0.337], "
+                    "[15, 75] s to [0.337, 0.674], [75, 300] s to [0.674, 1]."
+                ),
+            ),
+            (
+                "g(t)",
+                (
+                    "Start-up gate <code>tanh(t / 1 s)</code> inside the forward pass: exactly 0 "
+                    "at t = 0 (rest, &theta; = &theta;<sub>room</sub>), 0.76 at 1 s, 0.995 at 3 s, "
+                    "1.0 exactly at t = 300 s."
+                ),
+            ),
+            (
+                "t&#771;",
+                (
+                    "Convective time <code>t &middot; U_ref / L_ref</code>; the residuals "
+                    "differentiate with respect to it via the chain rule "
+                    "<code>&part;/&part;t&#771; = (ds/dt&#771;) &part;/&part;s</code>."
                 ),
             ),
             (
@@ -901,10 +950,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 ),
             ),
             (
-                "ramp(&tau;)",
+                "g(t) (ramp)",
                 (
-                    "<code>tanh(5&tau;)</code> in window 1 (start from rest), 1 in windows 2-3 and "
-                    "the steady stage."
+                    "<code>tanh(t / 1 s)</code> in every stage: the windows open from rest at "
+                    "t = 0, and the same gate multiplies the velocity, the temperature mixing "
+                    "and the window inlet target."
                 ),
             ),
             (
@@ -932,9 +982,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "&Delta;&tau;",
                 (
-                    "Convective length of a window, <code>(t<sub>hi</sub> &minus; "
+                    "Convective length of a time window, <code>(t<sub>hi</sub> &minus; "
                     "t<sub>lo</sub>) &middot; U_ref / L_ref</code>: 24.26, 97.03, 363.86 for the "
-                    "windows [0, 15], [15, 75], [75, 300] s."
+                    "windows [0, 15], [15, 75], [75, 300] s. Recorded in the manifest, "
+                    "checkpoint and run_config; the residuals use <code>t&#771;</code> directly."
                 ),
             ),
             (
@@ -1015,8 +1066,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "&gamma;<sub>k</sub>",
                 (
                     "Opening-gated window temperature weight: "
-                    "<code>tanh(&mu;<sub>k</sub> &middot; ramp(&tau;)/0.02) &middot; frame(x)</code> "
-                    "&mdash; 1 in the open core, 0 on the sash or when the window is shut."
+                    "<code>tanh(&mu;<sub>k</sub>/0.02) &middot; g(t) &middot; frame(x)</code> "
+                    "&mdash; 1 in the open core, 0 on the sash, when the window is shut or at "
+                    "t = 0."
                 ),
             ),
             (
@@ -1069,25 +1121,23 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "initial condition",
                 (
-                    "velocity: window 1 starts from zero, windows 2 and 3 from the frozen field at "
-                    "&tau; = 1 of the previous window; temperature: window 1 starts at &theta; = "
-                    "&theta;<sub>room</sub>, windows 2 and 3 from the frozen previous-window "
-                    "&theta; at &tau; = 1 (term ic / ic_t over all five outputs)."
+                    "structural, not a loss: the start-up gate g(t) = 0 at s(t) = 0 (t = 0) makes "
+                    "u = 0, &theta; = &theta;<sub>room</sub> and the thermal pressure "
+                    "perturbation 0 exactly there, in every stage. There is no ic term; the "
+                    "13 loss keys are momentum (3), continuity, energy, windows, windows_t, "
+                    "doors, walls_t, flux, slab_flux, door_flux and sealed."
                 ),
             ),
             (
-                "maximum principle",
+                "time sampling (every stage trains the transient)",
                 (
-                    "penalise &theta; outside [min(&theta;<sub>in</sub>, &theta;<sub>room</sub>), "
-                    "max(&theta;<sub>in</sub>, &theta;<sub>room</sub>)] (term thermal_bounds)."
-                ),
-            ),
-            (
-                "isothermal rows",
-                (
-                    "when &theta;<sub>in</sub> = &theta;<sub>room</sub>, &theta; must stay at "
-                    "&theta;<sub>room</sub> (term isothermal): the temperature must not respond to "
-                    "flow alone."
+                    "interior rows, sealed panes and wall nodes draw their time from the stage's "
+                    "strata, and the window/ door/ slab rows share one time per parameter "
+                    "vector. Stage 1 (8 000 steps) samples [0, 15] s only; stage 2 (4 000) "
+                    "60 % [15, 75] s + 40 % [0, 15] s; stage 3 (4 000) 55 % [75, 300] s + 15 % "
+                    "[15, 75] s + 30 % [0, 15] s; stage 4 (4 000) 65 % t = 300 s + 10 % "
+                    "[15, 300] s + 25 % [0, 15] s. The replay share keeps a later stage from "
+                    "overwriting the filling front."
                 ),
             ),
         ),
@@ -1115,8 +1165,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "extrapolates."
             ),
             (
-                "Checkpoints with model_arch fourier_mlp_v4_thermal or fourier_mlp_v3 are refused "
-                "by --resume; --warm-start accepts them for weights only."
+                "Checkpoints with model_arch fourier_mlp_v7_buoyancy_pressure or older "
+                "(v6, v5, v4, v3) are refused by --resume; --warm-start accepts them for weights "
+                "only (v7 weights are exact at s = 1, t = 300 s)."
+            ),
+            (
+                "The start-up gate assumes the room starts from rest with the windows opening at "
+                "t = 0; it forbids any flow before the gate opens, and its strength is "
+                "LOG_TIME_T0_S / RAMP_TIME_S (changing either needs a new model_arch)."
             ),
         ),
     ),
@@ -1161,7 +1217,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         inputs=(
             "Point coordinates (x&#771;, y&#771;, z&#771;), &tau;, the frozen flow's "
-            "velocity and eddy viscosity, the nine-sensor initial field (per sensor CO&#8322;, "
+            "velocity and eddy viscosity <b>evaluated at the scalar time</b> (the backbone's "
+            "time column is the flow model's global time s(t) at the same physical instant, not "
+            "a fixed steady slice), the nine-sensor initial field (per sensor CO&#8322;, "
             "temperature, RH), the occupancy count <code>n_people &isin; [0, 40]</code>, the "
             "six window speeds and the outdoor boundary values (CO&#8322; 420 ppm, temperature, "
             "RH)."
@@ -1175,13 +1233,16 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_scalar_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>scalars_rff_mlp_v1</code>. Keys: <code>model_arch</code>, "
+            "<code>scalars_rff_mlp_v2</code>. Keys: <code>model_arch</code>, "
             "<code>model</code>, <code>model_shape</code> (cond_dim, n_rff, width, layers, "
             "seed), <code>config</code>, <code>basis</code> (initial-field basis), "
             "<code>scales</code> (the three field scales), <code>flow</code> (path, sha256, "
-            "scales of the frozen backbone), <code>spots</code>, <code>anchor_coords</code>, "
-            "<code>sensor_coords</code>, <code>iteration</code>, <code>stage_index</code>, "
-            "<code>history</code>, <code>data_free</code>."
+            "model_arch, scales of the frozen backbone), <code>spots</code>, "
+            "<code>anchor_coords</code>, <code>sensor_coords</code>, <code>iteration</code>, "
+            "<code>stage_index</code>, <code>stage_step</code>, <code>optimiser</code> state, "
+            "<code>balancer_weights</code>, <code>history</code>, <code>data_free</code>. "
+            "<code>--resume</code> restores all of it and refuses a checkpoint whose flow sha256 "
+            "or room basis differs."
         ),
         equations=(
             Equation(
