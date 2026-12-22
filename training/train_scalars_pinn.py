@@ -13,6 +13,7 @@ import hashlib
 import json
 import logging
 import math
+import signal
 import sys
 import time
 from collections.abc import Mapping, Sequence
@@ -2188,6 +2189,29 @@ def write_scalar_audit(
     return audit
 
 
+def install_stop_handlers() -> dict[str, bool]:
+    """Route SIGINT/SIGTERM to a stop flag instead of raising KeyboardInterrupt mid-step.
+
+    The handler never raises: a KeyboardInterrupt inside a backward pass would leave the autograd
+    graph and the run directory in an unknown state. The training loop checks the flag at the top
+    of every step, finishes the step in flight, and ``main`` writes ``model_interrupted.pth`` and
+    ``model_latest.pth`` before returning.
+    """
+    log = logging.getLogger("scalars")
+    state = {"stop": False}
+
+    def _request_stop(signum: int, frame: object) -> None:
+        log.warning(
+            "signal %s: finishing the current step and saving",
+            signal.Signals(signum).name,
+        )
+        state["stop"] = True
+
+    signal.signal(signal.SIGINT, _request_stop)
+    signal.signal(signal.SIGTERM, _request_stop)
+    return state
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Train one scalar model through both stages, writing artefacts under outputs/<date>/<tag>."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
@@ -2268,10 +2292,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     rar_bank: np.ndarray | None = None
     stages = scalar_stage_plan(cfg)
     last_audit_step = -1
+    state = install_stop_handlers()
     started = time.monotonic()
     for stage_index, stage in enumerate(stages, start=1):
         stage_started = time.monotonic()
         for step in range(stage.steps):
+            if state["stop"]:
+                break
             global_step += 1
             coupling = buoyancy_coupling(stage, step)
             lr = cosine_lr(step, stage.steps, stage.lr_start, stage.lr_end)
@@ -2417,6 +2444,8 @@ def main(argv: Sequence[str] | None = None) -> int:
                     global_step,
                     audit["all_passed"],
                 )
+        if state["stop"]:
+            break
         save_scalar_checkpoint(
             run_dir / f"model_stage{stage_index}.pth",
             model,
@@ -2428,17 +2457,31 @@ def main(argv: Sequence[str] | None = None) -> int:
             global_step,
             stage_index,
         )
-    save_scalar_checkpoint(
-        run_dir / "model_final.pth",
-        model,
-        cfg,
-        basis,
-        flow,
-        scalar_scales,
-        history,
-        global_step,
-        len(stages),
-    )
+    if state["stop"]:
+        for name in ("model_interrupted.pth", "model_latest.pth"):
+            save_scalar_checkpoint(
+                run_dir / name,
+                model,
+                cfg,
+                basis,
+                flow,
+                scalar_scales,
+                history,
+                global_step,
+                stage_index,
+            )
+    else:
+        save_scalar_checkpoint(
+            run_dir / "model_final.pth",
+            model,
+            cfg,
+            basis,
+            flow,
+            scalar_scales,
+            history,
+            global_step,
+            len(stages),
+        )
     if cfg.audit_on_end and last_audit_step != global_step:
         audit = write_scalar_audit(
             run_dir,
@@ -2453,7 +2496,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             global_step,
         )
         log.info("audit all_passed=%s", audit["all_passed"])
-    log.info("finished %d steps; artefacts in %s", global_step, run_dir)
+    if state["stop"]:
+        log.warning(
+            "stopped at step %d; wrote model_interrupted.pth and model_latest.pth in %s",
+            global_step,
+            run_dir,
+        )
+    else:
+        log.info("finished %d steps; artefacts in %s", global_step, run_dir)
     return 0
 
 

@@ -448,3 +448,72 @@ def test_audit_reports_all_six_gates(tmp_path):
         assert isinstance(values, list) and len(values) == 4
     assert result["S6_pass"] is True
     assert isinstance(result["all_passed"], bool)
+
+
+def test_install_stop_handlers_sets_the_stop_flag_for_sigint_and_sigterm():
+    import os
+    import signal
+
+    from training.train_scalars_pinn import install_stop_handlers
+
+    previous = {sig: signal.getsignal(sig) for sig in (signal.SIGINT, signal.SIGTERM)}
+    try:
+        state = install_stop_handlers()
+        assert state == {"stop": False}
+        os.kill(os.getpid(), signal.SIGINT)
+        assert state["stop"] is True
+        second = install_stop_handlers()
+        os.kill(os.getpid(), signal.SIGTERM)
+        assert second["stop"] is True
+    finally:
+        for sig, handler in previous.items():
+            signal.signal(sig, handler)
+
+
+def test_interrupted_run_saves_interrupted_and_latest_checkpoints(
+    tmp_path, monkeypatch, caplog
+):
+    import logging
+
+    import training.train_scalars_pinn as S
+    from tests.scalars_support import tiny_flow_checkpoint
+
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    state = {"stop": False}
+    monkeypatch.setattr(S, "install_stop_handlers", lambda: state)
+    original = S.compute_loss_terms
+
+    def stop_after_first_step(*args, **kwargs):
+        state["stop"] = True
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(S, "compute_loss_terms", stop_after_first_step)
+    with caplog.at_level(logging.INFO, logger="scalars"):
+        code = S.main(
+            [
+                "--flow-checkpoint",
+                str(flow_path),
+                "--device",
+                "cpu",
+                "--smoke",
+                "--max-iters",
+                "4",
+                "--no-audit",
+                "--output-root",
+                str(tmp_path),
+            ]
+        )
+    assert code == 0
+    run_dir = next(tmp_path.glob("*/scalars_pinn"))
+    assert (run_dir / "model_interrupted.pth").exists()
+    assert (run_dir / "model_latest.pth").exists()
+    assert not (run_dir / "model_final.pth").exists()
+    assert not (run_dir / "model_stage1.pth").exists()
+    payload = torch.load(
+        run_dir / "model_interrupted.pth", map_location="cpu", weights_only=False
+    )
+    assert payload["iteration"] == 1
+    assert payload["stage_index"] == 1
+    assert any(
+        "stopped at step 1" in record.getMessage() for record in caplog.records
+    ), [record.getMessage() for record in caplog.records]
