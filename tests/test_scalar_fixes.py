@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import math
 
+import numpy as np
 import torch
 
 from training.train_scalars_pinn import (
@@ -111,8 +112,39 @@ def test_robin_closed_room_temperature_matches_analytic_solution():
     assert 0.70 < exp["temp_c"] < 0.78
 
 
-def test_progress_plot_uses_fixed_colour_ranges():
-    from training.train_scalars_pinn import PROGRESS_CO2_RANGE, PROGRESS_TEMP_RANGE
+def test_progress_panels_use_a_fixed_width_window_centred_on_the_mean():
+    from training.train_scalars_pinn import (
+        PROGRESS_CO2_HALF_RANGE,
+        PROGRESS_RH_HALF_RANGE,
+        PROGRESS_TEMP_HALF_RANGE,
+        progress_panel_specs,
+    )
 
-    assert PROGRESS_CO2_RANGE == (380.0, 1500.0)
-    assert PROGRESS_TEMP_RANGE == (10.0, 35.0)
+    assert (
+        PROGRESS_CO2_HALF_RANGE,
+        PROGRESS_RH_HALF_RANGE,
+        PROGRESS_TEMP_HALF_RANGE,
+    ) == (
+        150.0,
+        10.0,
+        2.5,
+    )
+    pred = np.zeros((400, 3))
+    pred[:, 0] = np.linspace(389.2, 537.7, 400)  # the measured step-1000 dry CO2 span
+    pred[:, 1] = 0.005
+    pred[:, 2] = np.linspace(14.8, 18.0, 400)
+    panels = progress_panel_specs(pred)
+    assert len(panels) == 4
+    label, title, values, cmap, low, high = panels[0]
+    assert label == "dry CO2 [ppm]" and cmap == "viridis"
+    assert abs((low + high) / 2 - float(pred[:, 0].mean())) < 1e-9
+    assert abs((high - low) - 2 * PROGRESS_CO2_HALF_RANGE) < 1e-9
+    assert np.array_equal(values, pred[:, 0])
+    # the measured span fills ~50 % of the window, not the 13.3 % of the old 380-1500 ppm range
+    assert (values.max() - values.min()) / (high - low) >= 0.4
+    assert "mean" in title and "389.2" in title and "537.7" in title
+    for panel, half in (
+        (panels[2], PROGRESS_RH_HALF_RANGE),
+        (panels[3], PROGRESS_TEMP_HALF_RANGE),
+    ):
+        assert abs((panel[5] - panel[4]) - 2 * half) < 1e-9

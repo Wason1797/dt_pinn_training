@@ -520,8 +520,14 @@ SCALAR_LAYERS = 4
 SCALAR_SEED = 0
 TIME_GATE_BASE_RATE = 2.0
 TIME_GATE_FLOW_GAIN = 30.0
-PROGRESS_CO2_RANGE = (380.0, 1500.0)
-PROGRESS_TEMP_RANGE = (10.0, 35.0)
+# The progress figure draws each field on a colour window of fixed WIDTH centred on that field's
+# mean. Fixed absolute ranges (2026-12-18 P4: 380-1500 ppm, 10-35 C) are 7-8x wider than the
+# flushed field (dry CO2 389-538 ppm, T 14.8-18.0 C at step 1000), so the plume used only 13 % of
+# the map and the figure looked flat. A fixed width keeps iterations comparable by eye; the
+# absolute level is the mean printed in the panel title.
+PROGRESS_CO2_HALF_RANGE = 150.0
+PROGRESS_RH_HALF_RANGE = 10.0
+PROGRESS_TEMP_HALF_RANGE = 2.5
 
 
 class ConditionedScalarsRFFMLP(nn.Module):
@@ -2562,6 +2568,38 @@ def scalar_progress_scenario() -> ScenarioSetup:
     )
 
 
+def progress_panel_specs(
+    predictions: np.ndarray,
+) -> list[tuple[str, str, np.ndarray, str, float, float]]:
+    """(label, title, values, cmap, vmin, vmax) for the four progress panels.
+
+    Each window has the fixed width ``2 * half`` centred on that field's mean: the spatial
+    structure fills the colour map at every iteration and two steps stay comparable by eye. The
+    absolute mean and the data range are in the title.
+    """
+    pred = np.asarray(predictions, dtype=np.float64)
+    dry = pred[:, 0]
+    x_h2o = pred[:, 1]
+    temp = pred[:, 2]
+    wet = dry * (1.0 - x_h2o)
+    rh = xh2o_to_rh_np(temp, x_h2o)
+    fields = (
+        ("dry CO2 [ppm]", dry, "viridis", PROGRESS_CO2_HALF_RANGE),
+        ("wet CO2 [ppm]", wet, "viridis", PROGRESS_CO2_HALF_RANGE),
+        ("relative humidity [%]", rh, "Blues", PROGRESS_RH_HALF_RANGE),
+        ("temperature [C]", temp, "coolwarm", PROGRESS_TEMP_HALF_RANGE),
+    )
+    panels: list[tuple[str, str, np.ndarray, str, float, float]] = []
+    for label, values, cmap, half in fields:
+        mean = float(values.mean())
+        title = (
+            f"{label}  mean {mean:.1f}  "
+            f"[{float(values.min()):.1f}, {float(values.max()):.1f}]"
+        )
+        panels.append((label, title, values, cmap, mean - half, mean + half))
+    return panels
+
+
 def plot_scalars_progress(
     path: Path,
     geometry: Geometry,
@@ -2573,19 +2611,17 @@ def plot_scalars_progress(
     stage: int | None = None,
     total_loss: float | None = None,
 ) -> None:
-    """Plan-view map of dry/wet CO2, RH and temperature at tau=1 for one scenario."""
+    """Plan-view map of dry/wet CO2, RH and temperature at tau=1 for one scenario.
+
+    Colour windows have a fixed width around each field's mean (``progress_panel_specs``); the
+    absolute mean and range are printed in the panel titles.
+    """
     import matplotlib
 
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
-    pred = np.asarray(predictions, dtype=np.float64)
     points = np.asarray(slice_points, dtype=np.float64)
-    dry = pred[:, 0]
-    x_h2o = pred[:, 1]
-    temp = pred[:, 2]
-    wet = dry * (1.0 - x_h2o)
-    rh = xh2o_to_rh_np(temp, x_h2o)
 
     b = geometry.bounds
     z_mid = 0.5 * (b[4] + b[5])
@@ -2594,19 +2630,11 @@ def plot_scalars_progress(
     zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
     k = int(np.argmin(np.abs(zs - z_mid)))
 
-    co2_lo, co2_hi = PROGRESS_CO2_RANGE
-    temp_lo, temp_hi = PROGRESS_TEMP_RANGE
-
     figure, axes = plt.subplots(
         2, 2, figsize=(16, 10), dpi=110, constrained_layout=True
     )
-    panels = (
-        ("dry CO2 [ppm]", dry, "viridis", co2_lo, co2_hi),
-        ("wet CO2 [ppm]", wet, "viridis", co2_lo, co2_hi),
-        ("relative humidity [%]", rh, "Blues", 0.0, 100.0),
-        ("temperature [C]", temp, "coolwarm", temp_lo, temp_hi),
-    )
-    for axis, (label, values, cmap, low, high) in zip(axes.ravel(), panels):
+    panels = progress_panel_specs(predictions)
+    for axis, (label, title, values, cmap, low, high) in zip(axes.ravel(), panels):
         image = axis.scatter(
             points[:, 0],
             points[:, 1],
@@ -2625,7 +2653,7 @@ def plot_scalars_progress(
             linewidths=0.8,
         )
         figure.colorbar(image, ax=axis, shrink=0.85, label=label)
-        axis.set_title(f"{label}  (mean {float(values.mean()):.1f})", fontsize=10)
+        axis.set_title(title, fontsize=10)
         axis.set_xlabel("x [m]")
         axis.set_ylabel("y [m]")
         axis.set_aspect("equal")
