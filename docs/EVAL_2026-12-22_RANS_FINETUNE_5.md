@@ -61,8 +61,12 @@ single-window shut inflow 13.4 % -> 7.3 %, doors/win 0.797 -> 0.857.
 total shut-window inflow, plus the plume-ordering criterion). Mechanically it loads:** the
 `FrozenFlowBackbone` test loads the checkpoint and `query` returns finite `u_flow` (m/s), `nu_t`
 (m^2/s) and `shear_z2` at tau = 1 (the backbone always queries tau = 1, so the collapsed tau
-dependence does not block the scalar stage). The scalar trainer's own blockers from the 2026-12-18
-readiness assessment (S1/S2, fixes in its section 5.1-5.3) are independent and still unapplied.
+dependence does not block the scalar stage). The five scalar fixes planned from the 2026-12-18
+readiness assessment were applied on 2026-12-18 20:06-20:10 (commits `d7e6310` .. `e741b2b`;
+`SCALAR_MODEL_ARCH = scalars_rff_mlp_v2`), the scalar test files pass (41 passed) and a `--smoke`
+run against this checkpoint completes (4 steps, backbone sha256 `bbe05f6d...`, audit writes the
+S2 means). No scalar run has been launched with the v2 code yet; the launch is held by the flow
+acceptance table (section 4), not by scalar code.
 
 **Should you fine-tune more for divergence? No — not for divergence, and not on the current
 objective for A13.** A4 at the audit condition is already past the gate (0.3617); the places
@@ -227,7 +231,12 @@ Mechanical check: `FrozenFlowBackbone(checkpoint)` loads (`fourier_mlp_v7_buoyan
 sha256 prefix `bbe05f6d25f48fbf`), and `query` at tau = 1 returns finite `u_flow`, `nu_t`,
 `shear_z2`. The backbone consumes only the velocity field and its gradients (not pressure or
 temperature); the theta-dependence of that velocity is now at the 1e-5 m/s level (section 3.4).
-The scalar trainer's own gates S1/S2 and its section 5.1-5.3 fixes remain a separate blocker.
+The scalar trainer is mechanically ready: the v2 fixes (conditioning gate, flow-adapted time
+gate, advection normalisation, floor 1.75, Robin S1 expectation, S2 means, periodic audits, fixed
+plot ranges) are committed and a smoke run with this backbone passes. What is still outstanding
+from the readiness document is the P6 moisture-conditioning diagnostic sweep (needs a trained v2
+scalar checkpoint) and the P1 gate-state anchoring, which the coupled-scalar plan deliberately
+dropped (the S1/S2/S4 states stay held out).
 
 ## 5. What this establishes and does not
 
@@ -256,9 +265,9 @@ parent is not loadable with current code, so ft4 numbers are quoted from
    solution — a residual/objective change, which currently conflicts with the standing constraint.
 4. Decide the wall thermal closure (section 3.3): the room mean moves toward the inlet every
    generation while the wall and aperture residuals shrink.
-5. Before launching scalars: the scalar trainer still needs the fixes in
-   `docs/EVAL_2026-12-18_SCALARS_READINESS.md` section 5.1-5.3 (gate-state anchoring,
-   conservation weighting, audit trend).
+5. The scalar v2 fixes are already committed; the only thing holding the scalar run is the flow
+   acceptance table above (A13 and total shut-window inflow). Amend readiness criterion 1 if the
+   flow is to be accepted with those two gates failing, or hold the scalar launch until they pass.
 
 ## 7. Artefact index
 
