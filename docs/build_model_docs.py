@@ -1165,6 +1165,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "extrapolates."
             ),
             (
+                "The audit also records two transient numbers at the snapshot parameters (mu = "
+                "0.3, 16 &deg;C inlet, 22 &deg;C room): A15_t0_max_speed_ms (maximum speed at "
+                "t = 0, exactly 0 by the gate) and A15_t10_to_t300_cooling_ratio, the share of "
+                "the room-mean temperature change from t = 0 to t = 300 s already present at "
+                "t = 10 s (1 = collapsed, 0 = frozen), so consecutive audit files show whether "
+                "the transient survived each stage."
+            ),
+            (
                 "Checkpoints with model_arch fourier_mlp_v7_buoyancy_pressure or older "
                 "(v6, v5, v4, v3) are refused by --resume; --warm-start accepts them for weights "
                 "only (v7 weights are exact at s = 1, t = 300 s)."

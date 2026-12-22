@@ -2503,7 +2503,7 @@ class FourierMLP(nn.Module):
         self.layers = int(layers)
 
     def encode(self, features: torch.Tensor) -> torch.Tensor:
-        """(N, 12) -> (N, 2*n_f + 7): spatial lift plus tau and the six mu columns."""
+        """(N, 12) -> (N, 2*n_f + 7): spatial lift plus the time column and the six mu columns."""
         angle = 2.0 * math.pi * (features[:, : self.spatial_dims] @ self.frequencies)
         airflow_params = features[
             :, self.spatial_dims : self.spatial_dims + AIRFLOW_PARAM_DIMS
@@ -2525,6 +2525,14 @@ class FourierMLP(nn.Module):
         ``pressure(hidden)``; all are multiplied by ``dtheta_in`` so isothermal inputs are
         unchanged, and the thermal-pressure perturbation is additionally multiplied by
         ``quiescent_gate(mu)`` so a shut, non-isothermal room has no buoyant pressure field.
+
+        ``mix.detach()`` also drops one term from ``evaluate``'s ``du_dtau``: the velocity depends
+        on the time column through ``mix`` inside ``buoyancy_vel``, so
+        ``du/dt~ = (du/ds) ds/dt~`` misses ``(du/dmix)(dmix/ds) ds/dt~`` when the buoyancy branch
+        responds to ``mix``. It was measured on a finite-difference check (du_dtau agrees to
+        1.3e-11 with ``buoyancy_vel`` zeroed, differs when it is large); in ft5 the velocity rows
+        of ``buoyancy_vel`` are ~0.002 and the branch already reads the time column directly
+        through ``thermal_input``, so the missing term is negligible. Kept as the v6 memory trade.
         """
         encoded = self.encode(features)
         hidden_first = self.activations[0](self.first(encoded))
@@ -2602,7 +2610,7 @@ class Field:
     )
     grad_theta: torch.Tensor | None = None  # (N, 3) d theta / d x~
     lap_theta: torch.Tensor | None = None  # (N, 1) sum_j d2 theta / dx~_j^2
-    dtheta_dtau: torch.Tensor | None = None  # (N, 1) d theta / d tau
+    dtheta_dtau: torch.Tensor | None = None  # (N, 1) d theta / d(t~)
 
 
 def jacobian(field: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
@@ -2722,8 +2730,10 @@ def evaluate(
     if transient:
         # du/d(t~) = (du/ds)(ds/dt~): the network's time column is the global s, and the residuals
         # add du_dtau / dt_tau with dt_tau = 1.0, so this is the physical-time derivative the old
-        # window-local tau/dt_tau pair produced.
-        chain = ds_dt_tilde(tau, scales)
+        # window-local tau/dt_tau pair produced. The chain factor is detached: it depends on the
+        # time column only, never on a parameter, and detaching it keeps an ExpBackward0 and a
+        # MulBackward0 node per derivative pass out of every backward for no gradient change.
+        chain = ds_dt_tilde(tau.detach(), scales)
         du_dtau = (
             torch.stack(
                 [
@@ -3165,10 +3175,12 @@ SNAPSHOT_PARAMS = np.array([[0.3, 0.3, 0.3, 0.3, 0.3, 0.3, 0.2, 0.4]], dtype=np.
 def to_features(
     points_m: np.ndarray, tau: np.ndarray, params: np.ndarray, scales: Scales
 ) -> torch.Tensor:
-    """Metres + local time + 8 parameters -> the network's (N, 12) input.
+    """Metres + network time + 8 parameters -> the network's (N, 12) input.
 
-    Column order: ``x̃, ỹ, z̃, τ, μ_1 .. μ_6, θ_in, θ_room``. The spatial part is
-    non-dimensionalised here, once, so no residual ever sees metres.
+    Column order: ``x̃, ỹ, z̃, s, μ_1 .. μ_6, θ_in, θ_room``, where ``s`` is the global time
+    ``global_time_s(t_seconds)`` in [0, 1] (the argument is named ``tau`` for the callers that
+    still pass the scalar model's tau). The spatial part is non-dimensionalised here, once, so no
+    residual ever sees metres.
     """
     points = np.asarray(points_m, dtype=np.float64).reshape(-1, 3)
     if points.shape[0] == 0:
@@ -3402,6 +3414,10 @@ class AuditNumbers(TypedDict):
     A14_thermal_response: (
         float  # RMS(theta - theta_room) at mu=0.5, theta_in=0, theta_room=0.5
     )
+    A15_t0_max_speed_ms: (
+        float  # m/s at s = 0 (t = 0), SNAPSHOT_PARAMS; the gate makes it 0.0
+    )
+    A15_t10_to_t300_cooling_ratio: float  # (T(0) - T(10 s)) / (T(0) - T(300 s)) of the interior mean; 1 = collapsed
 
 
 class StartupPaths(TypedDict):
@@ -3854,7 +3870,8 @@ def window_inflow(
 def boundary_residuals(
     model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales, stage: Stage
 ) -> Residuals:
-    """Everything that needs at most a first derivative: windows, doors, flux, sealed, ic."""
+    """Everything that needs at most a first derivative: windows, windows_t, doors, walls_t,
+    flux, slab_flux, door_flux and sealed."""
     dtype = batch.interior.dtype
     device = batch.interior.device
     # device as well as dtype: on mps a CPU tensor here fails at the first subtraction inside
@@ -4880,6 +4897,26 @@ def warm_start_from(
                 f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
                 "a warm start must use the same thermal scales."
             )
+    # The time column means s(t) with these two constants; a run with a different t0 or ramp would
+    # read a v8 weight set as a different coordinate (MODEL_ARCH is bumped when they change, so
+    # this only catches an edited constant or a hand-built payload).
+    for name, now in (
+        ("log_time_t0_s", float(LOG_TIME_T0_S)),
+        ("ramp_time_s", float(RAMP_TIME_S)),
+    ):
+        if name not in saved:
+            if saved_arch == MODEL_ARCH:
+                raise ValueError(
+                    f"{path} has no {name} in its scales; it cannot be a {MODEL_ARCH!r} file."
+                )
+            continue
+        before = float(saved[name])
+        if not math.isclose(before, now, rel_tol=1e-4, abs_tol=1e-9):
+            raise ValueError(
+                f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
+                "a warm start must use the same time coordinate, or the weights mean a different "
+                "s(t)."
+            )
     if not np.allclose(
         np.asarray(saved["centre"], dtype=float),
         np.asarray(scales.centre, dtype=float),
@@ -5094,6 +5131,8 @@ def audit_field(
     A6 sensitivity    field change between mu_k = 0.2 and mu_k = 1 on inlet k alone
     A7 jet momentum   flux-weighted mean speed at each inlet, divided by c_k
     A8 door split     share of Q_out through each door, and its spread over 20 random mu
+    A15 transient     max speed at t = 0 (must be 0 by the gate) and the fraction of the room-mean
+                      T(0) -> T(300 s) change already present at t = 10 s, at SNAPSHOT_PARAMS
 
     No reference data is involved: this bounds what the field *is*, and makes no claim about what
     the room *does*.
@@ -5110,7 +5149,8 @@ def audit_field(
         theta_in: float = 0.5,
         theta_room: float = 0.5,
     ):
-        """Evaluate at network time ``s_value``; all callers pass 1.0, the steady t = 300 s slice."""
+        """Evaluate at network time ``s_value``; the steady checks pass 1.0 (the 300 s slice),
+        A15 passes s(0) and s(10 s) as well."""
         mu_rows = np.asarray(mu_rows, dtype=np.float64).reshape(len(points), -1)
         if mu_rows.shape[1] == 6:
             params = np.concatenate(
@@ -5411,6 +5451,32 @@ def audit_field(
         model, mask_module, scales, grid, fluid
     )["theta_deviation_noniso"]
 
+    # ---- A15 transient: the hard gate must hold at t = 0 and the field must still be moving at
+    # 10 s. SNAPSHOT_PARAMS is the non-isothermal room the progress figure and the .vtu snapshots
+    # use (mu 0.3, 16 C inlet, 22 C room); the three instants go through global_time_s like every
+    # other consumer. The ratio is the share of the room-mean T(0) -> T(300 s) change already
+    # present at 10 s: 1.0 means 10 s equals 300 s (the transient collapsed), 0.0 means 10 s still
+    # equals t = 0 (frozen); nan when the room mean does not move between 0 and 300 s at all.
+    snapshot_rows = np.repeat(SNAPSHOT_PARAMS, len(interior_points), axis=0)
+    at_t0 = field_at(
+        interior_points, snapshot_rows, float(global_time_s(np.asarray(0.0)))
+    )
+    at_t10 = field_at(
+        interior_points, snapshot_rows, float(global_time_s(np.asarray(10.0)))
+    )
+    at_t300 = field_at(interior_points, snapshot_rows, 1.0)
+    numbers["A15_t0_max_speed_ms"] = float(
+        np.linalg.norm(at_t0.uvw.detach().cpu().numpy(), axis=1).max() * scales.u_ref
+    )
+    mean_t = [
+        float(scales.t_min + scales.t_span * field.theta.detach().cpu().numpy().mean())
+        for field in (at_t0, at_t10, at_t300)
+    ]
+    swing = mean_t[0] - mean_t[2]
+    numbers["A15_t10_to_t300_cooling_ratio"] = (
+        (mean_t[0] - mean_t[1]) / swing if abs(swing) > 1e-9 else float("nan")
+    )
+
     return AuditNumbers(
         A1_flux_ratio=numbers["A1_flux_ratio"],
         A1_door0_ratio=numbers["A1_door0_ratio"],
@@ -5436,6 +5502,8 @@ def audit_field(
         A12_isothermal_theta_dev=numbers["A12_isothermal_theta_dev"],
         A13_buoyancy_delta_w_ms=numbers["A13_buoyancy_delta_w_ms"],
         A14_thermal_response=numbers["A14_thermal_response"],
+        A15_t0_max_speed_ms=numbers["A15_t0_max_speed_ms"],
+        A15_t10_to_t300_cooling_ratio=numbers["A15_t10_to_t300_cooling_ratio"],
     )
 
 
@@ -5593,6 +5661,10 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A12_isothermal_theta_dev": round(numbers["A12_isothermal_theta_dev"], 4),
         "A13_buoyancy_delta_w_ms": round(numbers["A13_buoyancy_delta_w_ms"], 4),
         "A14_thermal_response": round(numbers["A14_thermal_response"], 4),
+        "A15_t0_max_speed_ms": round(numbers["A15_t0_max_speed_ms"], 6),
+        "A15_t10_to_t300_cooling_ratio": round(
+            numbers["A15_t10_to_t300_cooling_ratio"], 4
+        ),
     }
 
 
@@ -6066,6 +6138,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 for t_seconds in RAR_SCORE_TIMES_S:
                     s_value = float(global_time_s(np.asarray(t_seconds)))
                     transient = bool(t_seconds < TIME_HORIZON_S)
+                    # one weight per (parameter case, scoring instant) so the score stays a mean
+                    # residual; the ranking tolerates any scale but the log line should not drift
+                    score_weight = 1.0 / (len(rar_cases) * len(RAR_SCORE_TIMES_S))
                     for start in range(0, len(points), chunk):
                         sub = points[start : start + chunk]
                         block = to_features(
@@ -6086,7 +6161,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                         # is the trace of a Jacobian built with create_graph=True, so it carries
                         # requires_grad and numpy() raises "Can't call numpy() on Tensor that
                         # requires grad" without it.
-                        scores[start : start + len(sub)] += 0.5 * (
+                        scores[start : start + len(sub)] += score_weight * (
                             residuals["continuity"]
                             .detach()
                             .abs()

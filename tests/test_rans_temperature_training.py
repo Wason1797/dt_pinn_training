@@ -270,9 +270,16 @@ def test_audit_reports_the_thermal_numbers():
         "A12_isothermal_theta_dev",
         "A13_buoyancy_delta_w_ms",
         "A14_thermal_response",
+        "A15_t0_max_speed_ms",
+        "A15_t10_to_t300_cooling_ratio",
     ):
         assert key in numbers, key
         assert numbers[key] == numbers[key]
+    # the hard gate makes the t = 0 field exactly at rest, so the audit's A15 reads 0.0 exactly
+    assert numbers["A15_t0_max_speed_ms"] == 0.0
+    # an untrained model already moves between t = 0 and t = 10 s (g_t = 1 by then), so the ratio
+    # is a real number, not the nan of a room whose mean never moves
+    assert -10.0 <= numbers["A15_t10_to_t300_cooling_ratio"] <= 10.0
 
 
 def test_thermal_run_config_defaults_and_cli_overrides():
@@ -827,6 +834,46 @@ def test_v7_warm_start_is_bit_identical_at_the_steady_instant(tmp_path):
         assert torch.allclose(warmed(features), old(features), atol=1e-6)
     with pytest.raises(ValueError, match="fourier_mlp_v8_global_time"):
         load_checkpoint(v7_path)
+
+
+def test_warm_start_refuses_a_v8_checkpoint_with_a_different_time_coordinate(tmp_path):
+    from training.train_rans_temperature import save_checkpoint
+
+    geometry, scales, grids, _ = _scene()
+    torch.manual_seed(0)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
+    path = save_checkpoint(
+        tmp_path / "v8.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+    )
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    assert payload["scales"]["log_time_t0_s"] == LOG_TIME_T0_S
+    assert payload["scales"]["ramp_time_s"] == RAMP_TIME_S
+    fresh = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    # a different ramp means column 3 is a different coordinate: the weights cannot be carried over
+    edited = {
+        **payload,
+        "scales": {**payload["scales"], "ramp_time_s": 3.0},
+    }
+    changed = tmp_path / "v8_ramp3.pth"
+    torch.save(edited, changed)
+    with pytest.raises(ValueError, match="ramp_time_s"):
+        warm_start_from(changed, fresh, mask, scales)
+    edited_t0 = {
+        **payload,
+        "scales": {**payload["scales"], "log_time_t0_s": 10.0},
+    }
+    changed_t0 = tmp_path / "v8_t0.pth"
+    torch.save(edited_t0, changed_t0)
+    with pytest.raises(ValueError, match="log_time_t0_s"):
+        warm_start_from(changed_t0, fresh, mask, scales)
+    missing = {
+        key: value for key, value in payload["scales"].items() if key != "ramp_time_s"
+    }
+    absent = tmp_path / "v8_no_ramp.pth"
+    torch.save({**payload, "scales": missing}, absent)
+    with pytest.raises(ValueError, match="no ramp_time_s"):
+        warm_start_from(absent, fresh, mask, scales)
 
 
 def test_stage_time_sampler_realises_the_mix_and_stays_in_its_intervals():
