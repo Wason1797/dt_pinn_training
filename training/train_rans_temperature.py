@@ -29,6 +29,7 @@ from typing import (
     Tuple,
     TypeVar,
     TypedDict,
+    overload,
 )
 
 import numpy as np
@@ -1036,6 +1037,14 @@ STAGE_SNAPSHOT_S: Tuple[float, ...] = (15.0, 75.0, 300.0, 300.0)
 PROGRESS_TIMES_S: Tuple[float, ...] = (0.0, 10.0, 300.0)
 # RAR scores the pool at the end of window 1 and at the steady instant.
 RAR_SCORE_TIMES_S: Tuple[float, ...] = (15.0, 300.0)
+
+
+@overload
+def global_time_s(t_seconds: torch.Tensor) -> torch.Tensor: ...
+
+
+@overload
+def global_time_s(t_seconds: float | np.ndarray) -> np.ndarray: ...
 
 
 def global_time_s(

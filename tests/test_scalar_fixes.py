@@ -148,3 +148,35 @@ def test_progress_panels_use_a_fixed_width_window_centred_on_the_mean():
         (panels[3], PROGRESS_TEMP_HALF_RANGE),
     ):
         assert abs((panel[5] - panel[4]) - 2 * half) < 1e-9
+
+
+def test_scalar_progress_draws_the_three_times_and_shares_one_row_scale(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import plan_slice
+    from training.train_scalars_pinn import (
+        PROGRESS_TAUS,
+        plot_scalars_progress,
+        progress_panel_specs,
+        progress_row_bounds,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    points = plan_slice(geometry, grids.mask, fluid)
+    samples = []
+    for tau_value in PROGRESS_TAUS:
+        pred = np.zeros((len(points), 3))
+        pred[:, 0] = 900.0 - 400.0 * tau_value
+        pred[:, 1] = 0.01 + 0.005 * tau_value
+        pred[:, 2] = 22.0 - 3.0 * tau_value
+        samples.append((tau_value, pred))
+    assert len(PROGRESS_TAUS) == 3
+    assert PROGRESS_TAUS[0] == 0.0 and PROGRESS_TAUS[-1] == 1.0
+    bounds = progress_row_bounds(samples)
+    # one scale per field covering all three columns: nothing is clipped
+    for _tau, pred in samples:
+        for label, _title, values, _cmap, _low, _high in progress_panel_specs(pred):
+            low, high = bounds[label]
+            assert float(np.min(values)) >= low and float(np.max(values)) <= high, label
+    path = tmp_path / "scalars_3times.png"
+    plot_scalars_progress(path, geometry, grids.mask, points, samples, step=10)
+    assert path.exists() and path.stat().st_size > 100_000

@@ -46,6 +46,7 @@ from training.train_rans_temperature import (
     eddy_viscosity,
     fluid_seeds,
     fluid_voxels,
+    global_time_s,
     load_checkpoint,
     load_geometry,
     load_grids,
@@ -730,7 +731,7 @@ def assert_compatible_geometry(flow_scales: Scales, scalar_scales: Scales) -> No
 
 
 class FrozenFlowBackbone:
-    """Pre-trained fourier_mlp_v6_thermal_mixing evaluated as a frozen flow/turbulence provider."""
+    """The frozen v8 airflow/turbulence network; its time column is the v8 global time s(t)."""
 
     def __init__(self, checkpoint_path: Path | str, device: str = "cpu") -> None:
         self.path = Path(checkpoint_path)
@@ -753,19 +754,34 @@ class FrozenFlowBackbone:
         mu: torch.Tensor,
         theta_in: torch.Tensor,
         theta_room: torch.Tensor,
+        tau_tilde: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(N,3) x-tilde + (N,6) mu + (N,1) theta_in + (N,1) theta_room ->
+        """(N,3) x-tilde + (N,6) mu + (N,1) theta_in + (N,1) theta_room + scalar tau ->
 
-        detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1))``.
+        detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1))``. ``tau_tilde`` is the scalar
+        model's time (t / HORIZON_S, shape (N, 1) or length-1); the flow network's time column is
+        ``global_time_s(t)``, so the backbone is evaluated at the same physical instant. ``None``
+        evaluates the steady field at t = HORIZON_S (s = 1).
         """
         n = x_tilde.shape[0]
         dtype, device = x_tilde.dtype, x_tilde.device
-        tau_one = torch.ones((n, 1), device=device, dtype=dtype)
+        if tau_tilde is None:
+            time_column = torch.ones((n, 1), device=device, dtype=dtype)
+        else:
+            seconds = (
+                float(HORIZON_S)
+                * tau_tilde.detach().to(device=device, dtype=dtype).reshape(-1, 1)
+            ).clamp(0.0, float(HORIZON_S))
+            # a scalar / length-1 tau is one instant shared by every row; broadcast it so
+            # cat(..., dim=-1) never sees a (1, 1) column against (n, 3)
+            if seconds.shape[0] == 1 and n > 1:
+                seconds = seconds.expand(n, 1)
+            time_column = global_time_s(seconds)
         mu = mu.to(device=device, dtype=dtype)
         theta_in = theta_in.to(device=device, dtype=dtype)
         theta_room = theta_room.to(device=device, dtype=dtype)
         features = torch.cat(
-            [x_tilde.detach(), tau_one, mu, theta_in, theta_room], dim=-1
+            [x_tilde.detach(), time_column, mu, theta_in, theta_room], dim=-1
         )
         with torch.enable_grad():
             field = evaluate_flow(
@@ -1577,7 +1593,9 @@ def interior_residuals_for_scenario(
     mu = setup.window_mus[index].unsqueeze(0).expand(n, -1)
     theta_in = setup.theta_in[index].expand(n, 1)
     theta_room = setup.theta_room[index].expand(n, 1)
-    u_flow, nu_t, shear = flow.query(x_tilde, mu, theta_in, theta_room)
+    u_flow, nu_t, shear = flow.query(
+        x_tilde, mu, theta_in, theta_room, tau_tilde=tau_leaf
+    )
     n_people = setup.n_people[index].expand(n, 1)
     d_parallel = effective_diffusivity_parallel(nu_t, n_people)
     tv = virtual_temp_kelvin(pred[:, 2:3], pred[:, 1:2])
@@ -1686,6 +1704,7 @@ def compute_loss_terms(
             mu_w,
             setup.theta_in[index].expand(n_w, 1),
             setup.theta_room[index].expand(n_w, 1),
+            tau_tilde=tau_w,
         )
         inlet_normals = batch.inlet_normals.to(dtype=dtype, device=device)
         normals_w = inlet_normals.repeat_interleave(cfg.points_per_window, dim=0)
@@ -1740,6 +1759,7 @@ def compute_loss_terms(
             setup.window_mus[index].unsqueeze(0).expand(n_wall, -1),
             setup.theta_in[index].expand(n_wall, 1),
             setup.theta_room[index].expand(n_wall, 1),
+            tau_tilde=tau_wall,
         )
         d_par_wall = effective_diffusivity_parallel(
             nu_wall, setup.n_people[index].expand(n_wall, 1)
@@ -1790,6 +1810,7 @@ def compute_loss_terms(
             mu_g,
             setup.theta_in[index].expand(n_wg, 1),
             setup.theta_room[index].expand(n_wg, 1),
+            tau_tilde=batch.bulk_tau[index].expand(n_wg, 1),
         )
         normals_g = inlet_normals.repeat_interleave(cfg.global_patch_points, dim=0)
         u_in_g = (
@@ -2108,6 +2129,7 @@ def save_scalar_checkpoint(
             "flow": {
                 "checkpoint": str(flow.path),
                 "sha256": flow.fingerprint,
+                "model_arch": str(flow.payload.get("model_arch", "")),
                 "scales": scales_dict(flow.scales),
             },
             "spots": spot_coords_m(),
@@ -2498,15 +2520,21 @@ def main(argv: Sequence[str] | None = None) -> int:
                 )
             if step % cfg.progress_every == 0 or step == stage.steps - 1:
                 model.eval()
-                progress_pred = predict_at_points(
-                    model,
-                    basis,
-                    progress_setup,
-                    0,
-                    slice_points,
-                    1.0,
-                    window_areas_t,
-                )
+                progress_samples = [
+                    (
+                        tau_value,
+                        predict_at_points(
+                            model,
+                            basis,
+                            progress_setup,
+                            0,
+                            slice_points,
+                            tau_value,
+                            window_areas_t,
+                        ),
+                    )
+                    for tau_value in PROGRESS_TAUS
+                ]
                 model.train()
                 progress_path = progress_dir / f"iter_{global_step:06d}.png"
                 plot_scalars_progress(
@@ -2514,7 +2542,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     geometry,
                     grids.mask,
                     slice_points,
-                    progress_pred,
+                    progress_samples,
                     step=global_step,
                     stage=stage_index,
                     total_loss=float(row["total"]),
@@ -2792,21 +2820,51 @@ def progress_panel_specs(
     return panels
 
 
+# The three scalar times the progress figure draws: t = 0, 10 s and 300 s (tau = t / 300).
+PROGRESS_TAUS: tuple[float, ...] = (0.0, 10.0 / HORIZON_S, 1.0)
+
+
+def progress_row_bounds(
+    samples: Sequence[tuple[float, np.ndarray]],
+) -> dict[str, tuple[float, float]]:
+    """Field label -> (low, high) over every time shown, so one row scale is shared and unclipped.
+
+    The per-time fixed-width windows of ``progress_panel_specs`` are centred on each time's own
+    mean; used as the row scale they clip the tau = 0 column (the initial field is ~470 ppm above
+    the steady field for CO2) or, centred on the union mean, clip both ends -- the temporal swing
+    is wider than the spatial span. The union min/max over the three slices is therefore the row
+    scale; the exact mean and range stay printed in every panel title.
+    """
+    bounds: dict[str, tuple[float, float]] = {}
+    for _tau, pred in samples:
+        for label, _title, values, _cmap, _low, _high in progress_panel_specs(pred):
+            lo, hi = float(np.min(values)), float(np.max(values))
+            if label in bounds:
+                lo = min(lo, bounds[label][0])
+                hi = max(hi, bounds[label][1])
+            bounds[label] = (lo, hi)
+    return {
+        label: (lo - 0.5, hi + 0.5) if hi <= lo else (lo, hi)
+        for label, (lo, hi) in bounds.items()
+    }
+
+
 def plot_scalars_progress(
     path: Path,
     geometry: Geometry,
     grid: DistanceGrid,
     slice_points: np.ndarray,
-    predictions: np.ndarray,
+    samples: Sequence[tuple[float, np.ndarray]],
     *,
     step: int,
     stage: int | None = None,
     total_loss: float | None = None,
 ) -> None:
-    """Plan-view map of dry/wet CO2, RH and temperature at tau=1 for one scenario.
+    """Plan-view map of dry/wet CO2, RH and temperature at each ``(tau, predictions)`` in samples.
 
-    Colour windows have a fixed width around each field's mean (``progress_panel_specs``); the
-    absolute mean and range are printed in the panel titles.
+    Four rows (one per field) x one column per time, one shared colour scale per row
+    (``progress_row_bounds``: the union over the times shown), the mean and data range of each
+    panel printed in its title.
     """
     import matplotlib
 
@@ -2814,7 +2872,6 @@ def plot_scalars_progress(
     import matplotlib.pyplot as plt
 
     points = np.asarray(slice_points, dtype=np.float64)
-
     b = geometry.bounds
     z_mid = 0.5 * (b[4] + b[5])
     xs = grid.origin[0] + np.arange(grid.dims[0]) * grid.spacing[0]
@@ -2822,34 +2879,50 @@ def plot_scalars_progress(
     zs = grid.origin[2] + np.arange(grid.dims[2]) * grid.spacing[2]
     k = int(np.argmin(np.abs(zs - z_mid)))
 
+    specs = [progress_panel_specs(pred) for _tau, pred in samples]
+    bounds = progress_row_bounds(samples)
+    n_rows = len(specs[0])
+    n_cols = len(samples)
     figure, axes = plt.subplots(
-        2, 2, figsize=(16, 10), dpi=110, constrained_layout=True
+        n_rows,
+        n_cols,
+        figsize=(5.2 * n_cols, 3.9 * n_rows),
+        dpi=110,
+        constrained_layout=True,
+        squeeze=False,
     )
-    panels = progress_panel_specs(predictions)
-    for axis, (label, title, values, cmap, low, high) in zip(axes.ravel(), panels):
-        image = axis.scatter(
-            points[:, 0],
-            points[:, 1],
-            c=values,
-            cmap=cmap,
-            s=9,
-            vmin=low,
-            vmax=high,
-        )
-        axis.contour(
-            xs,
-            ys,
-            grid.values[:, :, k].T,
-            levels=[0.05],
-            colors="black",
-            linewidths=0.8,
-        )
-        figure.colorbar(image, ax=axis, shrink=0.85, label=label)
-        axis.set_title(title, fontsize=10)
-        axis.set_xlabel("x [m]")
-        axis.set_ylabel("y [m]")
-        axis.set_aspect("equal")
-    header = f"scalar prediction at tau=1 (300 s), z = {z_mid:.2f} m, step {step}"
+    for row in range(n_rows):
+        label = specs[0][row][0]
+        cmap = specs[0][row][3]
+        low, high = bounds[label]
+        row_images = []
+        for column, ((tau_value, _pred), panels) in enumerate(zip(samples, specs)):
+            _label, title, values, _cmap, _low, _high = panels[row]
+            axis = axes[row][column]
+            image = axis.scatter(
+                points[:, 0],
+                points[:, 1],
+                c=values,
+                cmap=cmap,
+                s=9,
+                vmin=low,
+                vmax=high,
+            )
+            axis.contour(
+                xs,
+                ys,
+                grid.values[:, :, k].T,
+                levels=[0.05],
+                colors="black",
+                linewidths=0.8,
+            )
+            axis.set_title(f"t = {tau_value * HORIZON_S:.0f} s | {title}", fontsize=9)
+            axis.set_xlabel("x [m]")
+            axis.set_ylabel("y [m]")
+            axis.set_aspect("equal")
+            row_images.append(image)
+        figure.colorbar(row_images[-1], ax=list(axes[row]), shrink=0.85, label=label)
+    header = f"scalar prediction at t = 0, 10, 300 s, z = {z_mid:.2f} m, step {step}"
     if stage is not None:
         header += f", stage {stage}"
     if total_loss is not None:
