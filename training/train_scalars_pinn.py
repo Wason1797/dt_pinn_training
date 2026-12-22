@@ -2080,8 +2080,11 @@ def save_scalar_checkpoint(
     history: Sequence[Mapping[str, object]],
     iteration: int,
     stage_index: int,
+    stage_step: int = 0,
+    optimiser: torch.optim.Optimizer | None = None,
+    balancer_weights: Mapping[str, float] | None = None,
 ) -> Path:
-    """Everything a consumer needs: weights, config, geometry basis, flow provenance."""
+    """Everything a consumer needs: weights, config, geometry basis, flow provenance, resume state."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     config_values = {
@@ -2112,6 +2115,11 @@ def save_scalar_checkpoint(
             "sensor_coords": SENSOR_COORDS_M,
             "iteration": int(iteration),
             "stage_index": int(stage_index),
+            "stage_step": int(stage_step),
+            "optimiser": optimiser.state_dict() if optimiser is not None else None,
+            "balancer_weights": (
+                dict(balancer_weights) if balancer_weights is not None else None
+            ),
             "history": list(history)[-50:],
             "data_free": bool(cfg.data_free),
         },
@@ -2151,18 +2159,56 @@ def load_scalar_checkpoint(
 
 
 def resolve_run_dir(cfg: ScalarConfig) -> Path:
-    run_date = cfg.run_date or date.today().isoformat()
+    """output_root/<run_date>/<tag>; a resume inherits the checkpoint's date when none is given."""
+    run_date = cfg.run_date
+    if not run_date and cfg.resume and Path(cfg.resume).exists():
+        saved = torch.load(Path(cfg.resume), map_location="cpu", weights_only=False)
+        run_date = str(saved.get("config", {}).get("run_date", ""))
+    run_date = run_date or date.today().isoformat()
     return Path(cfg.output_root) / run_date / cfg.tag
 
 
-def write_loss_header(path: Path) -> None:
-    path.write_text(
+def scalar_stage_step_from_payload(
+    payload: Mapping[str, object], stages: Sequence[ScalarStage], global_step: int
+) -> int:
+    """Stage-local completed step count; inferred from the iteration for pre-2026-12-22 files."""
+    saved = payload.get("stage_step")
+    if isinstance(saved, (int, float)):
+        return int(saved)
+    raw_stage = payload.get("stage_index", 1)
+    stage_number = max(1, int(raw_stage) if isinstance(raw_stage, (int, float)) else 1)
+    completed_before = sum(stage.steps for stage in stages[: stage_number - 1])
+    current = stages[min(stage_number, len(stages)) - 1].steps
+    return max(0, min(global_step - completed_before, current))
+
+
+def basis_matches_saved(saved: InitialFieldBasis, basis: InitialFieldBasis) -> bool:
+    """True when two room bases describe the same geometry (the scalar model is basis-specific)."""
+    left = basis_dict(saved)
+    right = basis_dict(basis)
+    if set(left) != set(right):
+        return False
+    for key in left:
+        a = np.asarray(left[key], dtype=np.float64)
+        b = np.asarray(right[key], dtype=np.float64)
+        if a.shape != b.shape or not np.allclose(a, b):
+            return False
+    return True
+
+
+def loss_header() -> str:
+    """Header line of ``loss_history.csv``: position, time, total, terms, weights."""
+    return (
         "step,stage,stage_step,seconds,lr,total,"
         + ",".join(SCALAR_LOSS_KEYS)
         + ","
         + ",".join(f"w_{key}" for key in SCALAR_LOSS_KEYS)
         + "\n"
     )
+
+
+def write_loss_header(path: Path) -> None:
+    path.write_text(loss_header())
 
 
 def write_scalar_audit(
@@ -2215,8 +2261,6 @@ def install_stop_handlers() -> dict[str, bool]:
 def main(argv: Sequence[str] | None = None) -> int:
     """Train one scalar model through both stages, writing artefacts under outputs/<date>/<tag>."""
     cfg = parse_args(sys.argv[1:] if argv is None else argv)
-    if cfg.resume:
-        raise NotImplementedError("--resume is not implemented yet")
     device = resolve_device(cfg.device)
     dtype = dtype_for(device)
     run_dir = resolve_run_dir(cfg)
@@ -2286,7 +2330,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         floors=balancer_floors(cfg),
     )
     history_path = run_dir / "loss_history.csv"
-    write_loss_header(history_path)
+    if cfg.resume and history_path.exists() and history_path.stat().st_size > 0:
+        if history_path.read_text().splitlines()[0] + "\n" != loss_header():
+            raise ValueError(
+                f"{history_path} has a different loss header; resume from a matching run"
+            )
+    else:
+        write_loss_header(history_path)
     history: list[dict[str, object]] = []
     global_step = 0
     rar_bank: np.ndarray | None = None
@@ -2294,9 +2344,70 @@ def main(argv: Sequence[str] | None = None) -> int:
     last_audit_step = -1
     state = install_stop_handlers()
     started = time.monotonic()
+    elapsed_offset = 0.0
+    resume_stage = 1
+    resume_stage_step = 0
+    if cfg.resume:
+        saved_model, _, saved_basis, payload = load_scalar_checkpoint(
+            cfg.resume, device=device
+        )
+        saved_flow = payload.get("flow", {})
+        if (
+            not isinstance(saved_flow, Mapping)
+            or saved_flow.get("sha256") != flow.fingerprint
+        ):
+            recorded = (
+                saved_flow.get("sha256") if isinstance(saved_flow, Mapping) else None
+            )
+            raise ValueError(
+                f"{cfg.resume} records flow {recorded!r}; this run loads "
+                f"{flow.fingerprint!r}. A scalar checkpoint belongs to the exact flow file "
+                "it was trained against."
+            )
+        if not basis_matches_saved(saved_basis, basis):
+            raise ValueError(f"{cfg.resume} was built for a different room basis")
+        model.load_state_dict(saved_model.state_dict())
+        model.train()
+        global_step = int(payload["iteration"])
+        resume_stage = max(1, int(payload["stage_index"]))
+        resume_stage_step = scalar_stage_step_from_payload(payload, stages, global_step)
+        if payload.get("optimiser") is not None:
+            optimiser.load_state_dict(payload["optimiser"])
+        else:
+            log.warning(
+                "resume: %s carries no optimiser state; Adam restarts from zero moments",
+                cfg.resume,
+            )
+        saved_weights = payload.get("balancer_weights")
+        if isinstance(saved_weights, Mapping):
+            floors = balancer_floors(cfg)
+            for key, value in saved_weights.items():
+                if key in balancer.weights:
+                    balancer.weights[key] = max(
+                        float(value), float(floors.get(key, 0.0))
+                    )
+        saved_history = payload.get("history") or []
+        if saved_history and isinstance(saved_history[-1], Mapping):
+            elapsed_offset = float(saved_history[-1].get("seconds", 0.0))
+        if (run_dir / f"audit_{global_step:06d}.json").exists():
+            last_audit_step = global_step
+        log.info(
+            "resumed from %s at step %d, stage %d, stage step %d",
+            cfg.resume,
+            global_step,
+            resume_stage,
+            resume_stage_step,
+        )
+    completed_steps = 0
     for stage_index, stage in enumerate(stages, start=1):
+        if stage_index < resume_stage:
+            continue
+        start_step = resume_stage_step if stage_index == resume_stage else 0
+        if start_step >= stage.steps:
+            continue
+        completed_steps = start_step
         stage_started = time.monotonic()
-        for step in range(stage.steps):
+        for step in range(start_step, stage.steps):
             if state["stop"]:
                 break
             global_step += 1
@@ -2348,6 +2459,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             total.backward()
             torch.nn.utils.clip_grad_norm_(model.parameters(), 10.0)
             optimiser.step()
+            completed_steps = step + 1
             row = {
                 "step": global_step,
                 "stage": stage_index,
@@ -2356,7 +2468,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "total": float(total.detach()),
             }
             row.update({key: float(losses[key].detach()) for key in SCALAR_LOSS_KEYS})
-            row["seconds"] = time.monotonic() - started
+            row["seconds"] = elapsed_offset + time.monotonic() - started
             history.append(row)
             with history_path.open("a") as handle:
                 handle.write(
@@ -2424,6 +2536,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                     history,
                     global_step,
                     stage_index,
+                    stage_step=step + 1,
+                    optimiser=optimiser,
+                    balancer_weights=balancer.weights,
                 )
             if cfg.audit_every > 0 and global_step % cfg.audit_every == 0:
                 audit = write_scalar_audit(
@@ -2456,6 +2571,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             history,
             global_step,
             stage_index,
+            stage_step=stage.steps,
+            optimiser=optimiser,
+            balancer_weights=balancer.weights,
         )
     if state["stop"]:
         for name in ("model_interrupted.pth", "model_latest.pth"):
@@ -2469,6 +2587,9 @@ def main(argv: Sequence[str] | None = None) -> int:
                 history,
                 global_step,
                 stage_index,
+                stage_step=completed_steps,
+                optimiser=optimiser,
+                balancer_weights=balancer.weights,
             )
     else:
         save_scalar_checkpoint(
@@ -2481,6 +2602,9 @@ def main(argv: Sequence[str] | None = None) -> int:
             history,
             global_step,
             len(stages),
+            stage_step=stages[-1].steps,
+            optimiser=optimiser,
+            balancer_weights=balancer.weights,
         )
     if cfg.audit_on_end and last_audit_step != global_step:
         audit = write_scalar_audit(
