@@ -18,7 +18,7 @@ from training.train_rans_temperature import (
     eddy_viscosity,
     energy_residual,
     evaluate,
-    initial_condition_theta,
+    global_time_s,
     jacobian,
     laplacian_from_jacobian,
     load_airflow_into_thermal,
@@ -483,30 +483,11 @@ def test_window_thermal_residual_is_theta_room_when_shut_and_theta_in_when_open(
     assert torch.allclose(edge, torch.full((1, 1), 0.8, dtype=DTYPE), atol=1e-6)
 
 
-def test_initial_condition_theta_subtracts_previous_theta():
-    n = 3
-    field = Field(
-        coords=torch.zeros(n, 3, dtype=DTYPE),
-        uvw=torch.zeros(n, 3, dtype=DTYPE),
-        pressure=torch.zeros(n, 1, dtype=DTYPE),
-        theta=torch.full((n, 1), 0.6, dtype=DTYPE),
-        theta_room=torch.full((n, 1), 0.4, dtype=DTYPE),
-        jacobian=None,
-        laplacian=None,
-        mask=torch.ones(n, 1, dtype=DTYPE),
-        wall_distance=torch.ones(n, 1, dtype=DTYPE),
-    )
-    previous = torch.full((n, 1), 0.2, dtype=DTYPE)
-    assert torch.allclose(
-        initial_condition_theta(field, previous),
-        torch.full((n, 1), 0.4, dtype=DTYPE),
-    )
-
-
 def test_v6_theta_head_starts_near_the_room_baseline_in_the_mixing_bounds():
     torch.manual_seed(3)
     net = FourierMLP(n_f=8, width=16, layers=2)
     features = torch.rand(64, 12)
+    features[:, 3] = 1.0
     features[:, 4:10] = 0.5
     theta = net(features)[:, 4]
     mix0 = float(torch.sigmoid(torch.tensor(-3.0)))
@@ -533,6 +514,7 @@ def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
         # Mimic the measured warm-start collapse: the layer the v4 head read is input-independent.
         net.hidden[-1].weight.zero_()
     features = torch.rand(256, 12)
+    features[:, 3] = 1.0
     theta_in = features[:, 10:11]
     theta_room = features[:, 11:12]
     target = theta_room + 0.4 * (theta_in - theta_room)
@@ -707,3 +689,67 @@ def test_v6_to_v7_warm_start_rejects_malformed_state_dicts():
     narrow["buoyancy_vel.4.bias"] = narrow["buoyancy_vel.4.bias"][:2].clone()
     with pytest.raises(ValueError, match="buoyancy_vel.4.bias"):
         load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), narrow)
+
+
+def test_evaluate_chains_du_dtau_to_the_global_time_derivative():
+    torch.manual_seed(7)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    with torch.no_grad():
+        # the temperature head is zero-initialised; give it a weight so mix depends on s too
+        model.temperature[-1].weight.normal_(0.0, 1.0)
+    scales = _scales_simple()
+    s_value = 0.1  # t = 2.54 s: g_t = 0.988 and dg_t/ds > 0 (at s = 0.4 tanh saturates)
+    base = torch.rand(5, 12, dtype=DTYPE)
+    base[:, 3] = s_value
+    base[:, 4:10] = 0.5
+    base[:, 10] = 0.2
+    base[:, 11] = 0.7
+    features = base.clone()
+    field = evaluate(
+        model,
+        _FlatMask(),
+        features,
+        scales,
+        transient=True,
+        need_jacobian=True,
+        need_laplacian=False,
+    )
+    s_leaf = base[:, 3:4].clone().requires_grad_(True)
+    relinked = torch.cat([base[:, :3], s_leaf, base[:, 4:]], dim=-1)
+    pred = model(relinked)
+    # evaluate applies ell = tanh(d / 0.12) = 1 - 1.2e-7 on the flat mask to the velocity only
+    uvw = pred[:, :3] * field.mask.detach()
+    theta = pred[:, 4:5]
+    du_ds = torch.stack(
+        [
+            torch.autograd.grad(uvw[:, i].sum(), s_leaf, retain_graph=True)[0][:, 0]
+            for i in range(3)
+        ],
+        dim=1,
+    )
+    dtheta_ds = torch.autograd.grad(theta.sum(), s_leaf, retain_graph=True)[0][:, 0:1]
+    chain = float(
+        (
+            math.log(1 + 300.0 / 5.0)
+            * (5.0 * scales.u_ref / scales.l_ref)
+            * math.exp(s_value * math.log(1 + 300.0 / 5.0))
+        )
+        ** -1
+    )
+    assert torch.allclose(field.du_dtau, du_ds * chain, atol=1e-9)
+    assert torch.allclose(field.dtheta_dtau, dtheta_ds * chain, atol=1e-9)
+    assert float(field.dtheta_dtau.abs().max()) > 0.0
+
+
+def test_the_ramp_zeroes_the_window_target_at_t0_and_reaches_one_by_five_seconds():
+    from training.train_rans_temperature import startup_ramp_from_s
+
+    for t, expected, tol in (
+        (0.0, 0.0, 1e-12),
+        (1.0, 0.7616, 1e-3),
+        (3.0, 0.9951, 1e-3),
+        (5.0, 1.0, 1e-4),
+        (300.0, 1.0, 1e-4),
+    ):
+        s = torch.tensor([[float(global_time_s(np.array(t)))]], dtype=torch.float64)
+        assert abs(float(startup_ramp_from_s(s)) - expected) < tol, t

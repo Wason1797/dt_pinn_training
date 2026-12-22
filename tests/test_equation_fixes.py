@@ -54,9 +54,8 @@ def test_thermal_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
         window=1,
         iterations=1,
         lr=5e-4,
-        transient=True,
         parameterised=True,
-        points=module.SampleConfig(n_points, 0, 0, n_points),
+        points=module.SampleConfig(n_points, 0, 0),
     )
     points = _two_strata(n_points)
     params = np.array(
@@ -85,10 +84,9 @@ def test_thermal_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
         scales,
         stage,
         np.random.default_rng(0),
-        None,
         batch_mu=2,
     )
-    for tensor in (batch.interior, batch.initial):
+    for tensor in (batch.interior,):
         assert tensor is not None
         features = tensor.detach().numpy()
         xs = features[:, 0]
@@ -197,18 +195,15 @@ def test_window_thermal_weights_give_open_and_closed_points_equal_50_percent():
     assert torch.allclose(weights[2], torch.ones_like(weights[2]))
     assert abs(float(weights.pow(2).mean()) - 1.0) < 1e-12
 
-    stage = train_rans_temperature.Stage(
-        "w1", 1, 1, 5e-4, True, True, train_rans_temperature.SampleConfig(1, 1, 1, 1)
-    )
     w_mixed = weights[0].reshape(-1, 1)
     d_mixed = drive[0].reshape(-1, 1)
     open_mask = (d_mixed > 0.0).to(torch.float64)
     closed_mask = (d_mixed == 0.0).to(torch.float64)
     loss_open = train_rans_temperature.scalar_losses(
-        {"windows_t": open_mask * w_mixed}, stage
+        {"windows_t": open_mask * w_mixed}
     )["windows_t"]
     loss_closed = train_rans_temperature.scalar_losses(
-        {"windows_t": closed_mask * w_mixed}, stage
+        {"windows_t": closed_mask * w_mixed}
     )["windows_t"]
     assert abs(float(loss_open) - 0.5) < 1e-12
     assert abs(float(loss_closed) - 0.5) < 1e-12
