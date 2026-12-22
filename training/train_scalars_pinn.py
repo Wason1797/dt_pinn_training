@@ -2156,7 +2156,11 @@ def resolve_run_dir(cfg: ScalarConfig) -> Path:
 
 def write_loss_header(path: Path) -> None:
     path.write_text(
-        "step,stage,stage_step,lr,total," + ",".join(SCALAR_LOSS_KEYS) + "\n"
+        "step,stage,stage_step,seconds,lr,total,"
+        + ",".join(SCALAR_LOSS_KEYS)
+        + ","
+        + ",".join(f"w_{key}" for key in SCALAR_LOSS_KEYS)
+        + "\n"
     )
 
 
@@ -2264,6 +2268,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     rar_bank: np.ndarray | None = None
     stages = scalar_stage_plan(cfg)
     last_audit_step = -1
+    started = time.monotonic()
     for stage_index, stage in enumerate(stages, start=1):
         stage_started = time.monotonic()
         for step in range(stage.steps):
@@ -2324,12 +2329,15 @@ def main(argv: Sequence[str] | None = None) -> int:
                 "total": float(total.detach()),
             }
             row.update({key: float(losses[key].detach()) for key in SCALAR_LOSS_KEYS})
+            row["seconds"] = time.monotonic() - started
             history.append(row)
             with history_path.open("a") as handle:
                 handle.write(
-                    f"{row['step']},{row['stage']},{row['stage_step']},{row['lr']:.6g},"
-                    f"{row['total']:.6g},"
+                    f"{row['step']},{row['stage']},{row['stage_step']},"
+                    f"{row['seconds']:.1f},{row['lr']:.6g},{row['total']:.6g},"
                     + ",".join(f"{row[key]:.6g}" for key in SCALAR_LOSS_KEYS)
+                    + ","
+                    + ",".join(f"{weights[key]:.4f}" for key in SCALAR_LOSS_KEYS)
                     + "\n"
                 )
             if step % cfg.log_every == 0:

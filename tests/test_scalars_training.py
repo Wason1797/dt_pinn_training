@@ -402,6 +402,12 @@ def test_smoke_run_writes_artifacts(tmp_path, caplog):
         payload = json.loads(audit_path.read_text())
         assert isinstance(payload["S1_pass"], bool)
     assert (run_dir / "audit_scalars.json").exists()
+    header = lines[0].split(",")
+    assert header[:6] == ["step", "stage", "stage_step", "seconds", "lr", "total"]
+    assert header[6:18] == list(SCALAR_LOSS_KEYS)
+    assert header[18:] == [f"w_{key}" for key in SCALAR_LOSS_KEYS]
+    for line in lines[1:]:
+        assert len(line.split(",")) == len(header), line
 
 
 def test_audit_reports_all_six_gates(tmp_path):
