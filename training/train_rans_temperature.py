@@ -16,10 +16,12 @@ import math
 import signal
 import sys
 import time
+import hashlib
 from dataclasses import asdict, dataclass, replace
 from functools import lru_cache
 from pathlib import Path
 from typing import (
+    Any,
     Dict,
     Generic,
     List,
@@ -40,6 +42,8 @@ from torch import nn
 from torch.nn import functional as F
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 GEOMETRY_DIR = REPO_ROOT / "geometries"
 OUTPUT_ROOT = REPO_ROOT / "outputs"
 
@@ -95,7 +99,7 @@ class RunConfig:
     grid_smooth_voxels: float = 1.0  # voxels of Gaussian smoothing on the wall distance
     # network
     n_f: int = 64
-    width: int = 256
+    width: int = 384
     layers: int = 6
     fourier_spatial: float = 3.0
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
@@ -750,6 +754,141 @@ def load_grids(path: Path) -> Grids:
         )
         mask = DistanceGrid(values=data["mask_values"], origin=origin, spacing=spacing)
     return Grids(domain=domain, mask=mask)
+
+
+def save_potential_basis(basis: np.ndarray, grid: DistanceGrid, path: Path) -> None:
+    """Cache the (n_windows, nx, ny, nz, 3) basis with the lattice it was solved on."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    np.savez_compressed(
+        path,
+        basis=np.asarray(basis, dtype=np.float32),
+        origin=np.asarray(grid.origin),
+        spacing=np.asarray(grid.spacing),
+        dims=np.asarray(grid.dims),
+    )
+
+
+def load_potential_basis(path: Path, grid: DistanceGrid) -> np.ndarray:
+    """Read a cached basis, refusing one solved on a different lattice or of another shape."""
+    with np.load(Path(path)) as data:
+        basis = data["basis"]
+        origin = tuple(float(v) for v in data["origin"])
+        spacing = tuple(float(v) for v in data["spacing"])
+    if not np.allclose(origin, grid.origin, atol=1e-6) or not np.allclose(
+        spacing, grid.spacing, atol=1e-9
+    ):
+        raise ValueError(
+            f"{path} was solved on a different lattice (origin {origin}, spacing {spacing}) than "
+            f"this mask (origin {tuple(grid.origin)}, spacing {tuple(grid.spacing)})"
+        )
+    if tuple(basis.shape) != (6, *grid.dims, 3):
+        raise ValueError(
+            f"{path} basis shape {basis.shape} does not match dims {grid.dims}"
+        )
+    return np.asarray(basis, dtype=np.float32)
+
+
+def potential_basis_record(
+    basis: np.ndarray, grid: DistanceGrid, faces_per_window: Sequence[int]
+) -> Dict[str, object]:
+    """The manifest entry: version, dims, sha256 and the faces each window captured."""
+    digest = hashlib.sha256(
+        np.ascontiguousarray(basis, dtype=np.float32).tobytes()
+    ).hexdigest()
+    return {
+        "version": POTENTIAL_BASIS_VERSION,
+        "dims": list(grid.dims),
+        "shape": list(basis.shape),
+        "sha256": digest,
+        "faces_per_window": [int(value) for value in faces_per_window],
+        "boundary_conditions": {
+            "windows": "neumann inflow profile tanh(d_edge/delta_frame) at U_max/U_ref",
+            "doors": "dirichlet phi = 0 (uniform outlet pressure at the impulsive start)",
+            "walls": "neumann 0",
+        },
+    }
+
+
+def _vec3(values: np.ndarray) -> Tuple[float, float, float]:
+    """First three components as the fixed-length tuple the geometry records declare."""
+    floats = [float(v) for v in values]
+    return (floats[0], floats[1], floats[2])
+
+
+def _aperture_specs(geometry: Geometry, scales: Scales) -> Tuple[List[Any], List[Any]]:
+    """(window specs, door specs) for the potential solver from the geometry patches.
+
+    ``Any`` because ``ApertureSpec`` is imported lazily (the trainer runs as a script with
+    ``training/`` on ``sys.path``, so ``training.potential_flow`` is not importable at module load).
+    """
+    from training.potential_flow import ApertureSpec
+
+    u_tilde = float(scales.u_max) / float(scales.u_ref)
+    windows = [
+        ApertureSpec(
+            kind="window",
+            axis=patch.axis,
+            side=float(patch.side),
+            plane=float(patch.plane),
+            aperture_low=_vec3(patch.aperture_low),
+            aperture_high=_vec3(patch.aperture_high),
+            speed_tilde=u_tilde,
+            delta_frame=float(scales.delta_frame),
+        )
+        for patch in geometry.inlets
+    ]
+    doors = [
+        ApertureSpec(
+            kind="door",
+            axis=patch.axis,
+            side=float(patch.side),
+            plane=float(patch.plane),
+            aperture_low=_vec3(patch.aperture_low),
+            aperture_high=_vec3(patch.aperture_high),
+        )
+        for patch in geometry.doors
+    ]
+    return list(windows), list(doors)
+
+
+def build_potential_basis(
+    geometry: Geometry, grids: Grids, fluid: np.ndarray, scales: Scales
+) -> Tuple[np.ndarray, List[int]]:
+    """(basis (6, nx, ny, nz, 3), faces per window): one solve per inlet, tapered BC, doors phi = 0."""
+    from training.potential_flow import build_face_tables, solve_potential_basis
+
+    windows, doors = _aperture_specs(geometry, scales)
+    tables = build_face_tables(
+        fluid, grids.mask.origin, grids.mask.spacing, windows, doors
+    )
+    basis = solve_potential_basis(
+        fluid, grids.mask.origin, grids.mask.spacing, windows, doors
+    )
+    return basis, list(tables.faces_per_window)
+
+
+def load_or_build_potential_basis(
+    geometry: Geometry, grids: Grids, fluid: np.ndarray, scales: Scales, path: Path
+) -> Tuple[np.ndarray, List[int]]:
+    """The cached basis when present and on the same lattice, else solve it and write the cache."""
+    from training.potential_flow import build_face_tables, solve_potential_basis
+
+    windows, doors = _aperture_specs(geometry, scales)
+    tables = build_face_tables(
+        fluid, grids.mask.origin, grids.mask.spacing, windows, doors
+    )
+    faces = list(tables.faces_per_window)
+    if Path(path).exists():
+        try:
+            return load_potential_basis(path, grids.mask), faces
+        except ValueError as error:
+            log.warning("potential basis cache rejected (%s); rebuilding", error)
+    basis = solve_potential_basis(
+        fluid, grids.mask.origin, grids.mask.spacing, windows, doors
+    )
+    save_potential_basis(basis, grids.mask, path)
+    return basis, faces
 
 
 def fluid_seeds(geometry: Geometry, inset: float = 0.3) -> List[np.ndarray]:
@@ -1843,7 +1982,12 @@ def _patch_record(patch: Patch) -> dict:
     }
 
 
-def write_manifest(geometry: Geometry, scales: Scales, path: Path) -> None:
+def write_manifest(
+    geometry: Geometry,
+    scales: Scales,
+    path: Path,
+    basis_record: Dict[str, object] | None = None,
+) -> None:
     """JSON: every patch's name, kind, centre, normal, area, plus the scales. The run's receipt."""
 
     def area(mesh: pv.PolyData) -> float:
@@ -1878,6 +2022,7 @@ def write_manifest(geometry: Geometry, scales: Scales, path: Path) -> None:
         },
         "causal_bins": CAUSAL_BINS,
         "causal_epsilon_by_stage": [float(value) for value in CAUSAL_EPSILON_BY_STAGE],
+        "potential_basis": basis_record,
         "stage_time_mix": [
             [
                 {"low_s": row[0], "high_s": row[1], "share": row[2], "power": row[3]}
@@ -1970,6 +2115,7 @@ def write_startup_artifacts(
     grids: Grids,
     interior: np.ndarray,
     run_dir: Path,
+    basis_record: Dict[str, object] | None = None,
 ) -> StartupPaths:
     """Everything a run should have on disk *before* its first step.
 
@@ -1992,7 +2138,7 @@ def write_startup_artifacts(
         + "\n"
     )
     manifest_path = run_dir / "geometry_manifest.json"
-    write_manifest(geometry, scales, manifest_path)
+    write_manifest(geometry, scales, manifest_path, basis_record=basis_record)
     plot_path = run_dir / "conditions_initial.png"
     plot_training_setup(
         geometry,
@@ -5960,6 +6106,8 @@ content* is unchanged from 2 -- but the bump stays. A v2 cache written before th
 fine is exactly what this counter exists to rule out. Rebuilding is 7 s.
 """
 
+POTENTIAL_BASIS_VERSION = 1  # bump when the solver, the BCs or the taper profile change
+
 
 def main(argv: Sequence[str] | None = None) -> int:
     """Build everything, write the startup artefacts, train the four stages, audit, exit."""
@@ -6069,6 +6217,26 @@ def main(argv: Sequence[str] | None = None) -> int:
         cfg.wall_band,
     )
 
+    basis_path = run_dir / (
+        "potential_basis_v%d_%dx%dx%d.npz" % (POTENTIAL_BASIS_VERSION, *cfg.grid_dims)
+    )
+    print("[3/7] potential basis .", end=" ", flush=True)
+    basis_started = time.time()
+    basis_was_cached = basis_path.exists()
+    basis, basis_faces = load_or_build_potential_basis(
+        geometry, grids, fluid, scales, basis_path
+    )
+    basis_record = potential_basis_record(basis, grids.mask, basis_faces)
+    print(
+        "%d windows, %s, max |u| %.2f U_ref, %.1f s"
+        % (
+            basis.shape[0],
+            "cached" if basis_was_cached else "solved",
+            float(np.abs(basis).max()),
+            time.time() - basis_started,
+        )
+    )
+
     for patch in list(geometry.inlets) + list(geometry.doors):
         assert_patch_is_open(
             patch,
@@ -6087,7 +6255,7 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     print("[5/7] setup figure ....", end=" ", flush=True)
     paths = write_startup_artifacts(
-        cfg, geometry, scales, grids, sampled.points, run_dir
+        cfg, geometry, scales, grids, sampled.points, run_dir, basis_record=basis_record
     )
     print(paths["conditions"])
     show_image(
@@ -6132,7 +6300,10 @@ def main(argv: Sequence[str] | None = None) -> int:
     )
     model = model.to(device=device, dtype=dtype)
     mask_module = FluidMask(
-        grids.mask, cfg.delta_wall, closed_windows=geometry.closed_windows
+        grids.mask,
+        cfg.delta_wall,
+        closed_windows=geometry.closed_windows,
+        potential_basis=basis,
     ).to(device=device, dtype=dtype)
     if cfg.warm_start:
         model, mask_module = warm_start_from(
