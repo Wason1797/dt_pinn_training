@@ -839,3 +839,15 @@ def test_export_snapshot_evaluates_at_the_time_it_labels(tmp_path):
     )
     assert not np.allclose(v10, v300)
     assert np.allclose(written, v10 * scales.u_ref, atol=1e-5)
+
+
+def test_the_causal_floor_warning_threshold_is_named_and_twenty_times_log_every():
+    from training.train_rans_temperature import (
+        CAUSAL_FLOOR_WARNING_STEPS,
+        CAUSAL_WEIGHT_FLOOR,
+        RunConfig,
+    )
+
+    assert CAUSAL_WEIGHT_FLOOR == 0.15
+    assert CAUSAL_FLOOR_WARNING_STEPS == 200
+    assert CAUSAL_FLOOR_WARNING_STEPS >= 20 * RunConfig().log_every
