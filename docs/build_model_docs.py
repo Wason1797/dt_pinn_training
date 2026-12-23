@@ -624,17 +624,27 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "opening fractions and the inlet and room temperatures to the velocity, pressure and "
             "temperature fields. The time column is the single monotone coordinate "
             "<code>s(t) = ln(1 + t/5 s)/ln(1 + 300 s/5 s)</code> over the whole 300 s horizon, "
-            "not a window-local tau that reset at every window edge, and the three fields are "
-            "multiplied by a start-up gate <code>g(t) = tanh(t / 1 s)</code> through the forward "
-            "pass &mdash; so the rest initial condition at t = 0 (<code>u = 0</code>, "
-            "<code>&theta; = &theta;<sub>room</sub></code>) holds exactly and a later stage cannot "
-            "overwrite the filling front. Velocity is zero on every wall by construction (a mask "
-            "inside the forward pass) and exactly zero when every window is shut. The temperature "
-            "head is a bounded mixing fraction, and the temperature field feeds back into the "
-            "vertical momentum through the Richardson number (buoyancy). Training uses only the "
-            "STL geometry and the sampled conditions: no measured data enters the loss, and the "
-            "audit measures internal physical consistency. The progress figure draws the plan "
-            "view at t = 0, 10 and 300 s on one speed and one temperature scale.</p>"
+            "not a window-local tau that reset at every window edge. The velocity is the "
+            "impulsive-start potential flow plus a gated rotational correction: "
+            "<code>u = &#8467;(x) &middot; (u<sub>pot</sub>(x; &mu;) + &psi;(&mu;) "
+            "g<sub>c</sub>(s) correction)</code>, where <code>u<sub>pot</sub>(x; &mu;) = "
+            "&Sigma;<sub>k</sub> &mu;<sub>k</sub> u<sub>pot</sub><sup>(k)</sup>(x)</code> is a "
+            "six-field basis solved once on the fluid voxel lattice (incompressible potential flow "
+            "with the tapered window inflow and uniform pressure on the doors) and stored on the "
+            "wall mask, and <code>g<sub>c</sub>(s) = 1 &minus; exp(&minus;4 s)</code> is exactly 0 "
+            "at t = 0 so the correction vanishes there while the potential fan carries the full "
+            "inflow at t = 0+. The temperature keeps the start-up gate "
+            "<code>g(t) = tanh(t / 1 s)</code>, so <code>&theta; = &theta;<sub>room</sub></code> "
+            "holds exactly at t = 0 and a later stage cannot overwrite the filling front. "
+            "Velocity is zero on every wall by construction (a mask inside the forward pass) and "
+            "exactly zero when every window is shut, because both velocity terms are linear in "
+            "&mu;. The five interior PDE losses are causally time-weighted per time bin so late "
+            "times cannot train before early ones. The temperature head is a bounded mixing "
+            "fraction, and the temperature field feeds back into the vertical momentum through "
+            "the Richardson number (buoyancy). Training uses only the STL geometry and the "
+            "sampled conditions: no measured data enters the loss, and the audit measures "
+            "internal physical consistency. The progress figure draws the plan view at t = 0, "
+            "10 and 300 s on one speed and one temperature scale.</p>"
         ),
         commands=(
             Command(
@@ -657,9 +667,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Command(
                 "uv run python training/train_rans_temperature.py --warm-start "
                 "outputs/<date>/<tag>/model_final.pth",
-                "Seed the weights from another thermal checkpoint (fourier_mlp_v8 and older "
-                "fourier_mlp_v7/v6/v5/v4/v3 are accepted for warm start only; v7 is exact at "
-                "s = 1, t = 300 s); fresh optimiser, stage 1.",
+                "Seed the weights from another v9 thermal checkpoint "
+                "(fourier_mlp_v9_potential_causal) is the only accepted source: v9 adds the "
+                "potential-flow basis, so an earlier full-field weight set is not a correction "
+                "for it. Fresh optimiser, stage 1.",
             ),
         ),
         inputs=(
@@ -676,8 +687,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         outputs=(
             "<code>[u&#771;, v&#771;, w&#771;, p&#771;, &theta;]</code> &mdash; velocity "
-            "(multiplied by the wall mask, the quiescent gate and the start-up gate "
-            "<code>g(t)</code>), pressure, and temperature from the bounded mixing fraction. "
+            "(the wall mask times the sum of the potential basis and the gated correction, "
+            "the quiescent gate on the correction), pressure, and temperature from the bounded "
+            "mixing fraction. "
             "Physical units: <code>u = U_ref u&#771;</code> "
             "(<code>U_ref = 12.5101 m/s</code>), <code>p = &rho; U_ref&sup2; p&#771;</code> "
             "(<code>&rho; = 1.204 kg/m&sup3;</code>), <code>T = 10 &deg;C + 30 &deg;C "
@@ -685,19 +697,23 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>fourier_mlp_v8_global_time</code>. Keys: <code>model</code> (state dict), "
+            "<code>fourier_mlp_v9_potential_causal</code>. Keys: <code>model</code> (state dict), "
             "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code>, "
             "<code>width</code>, <code>layers</code>, <code>in_features</code> = 12, "
             "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
-            "spacing, dims, delta_wall, sealed_low, sealed_high), <code>config</code> (the "
+            "spacing, dims, delta_wall, sealed_low, sealed_high, potential_basis "
+            "<code>(6, nx, ny, nz, 3)</code> float32, 113 MB at 192&times;128&times;64), "
+            "<code>config</code> (the "
             "whole RunConfig: u_max, nu, t_min, t_max, t_ref_kelvin, gravity, pr_laminar, "
             "pr_turbulent, window_edges, grid_dims, network sizes, stage lengths, floors, "
             "seed, tag), <code>scales</code> (centre, l_ref, u_ref, re_0, u_max, window_edges, "
             "d_tau, h_room, delta_wall, delta_frame, t_min, t_span, ri_0, pr_laminar, "
             "pr_turbulent, log_time_t0_s, ramp_time_s), <code>stage_index</code>, "
             "<code>stage_step</code>, <code>iteration</code>, <code>optimiser</code>, "
-            "<code>balancer_weights</code>, <code>history</code>. It is a resume file, not a "
-            "serving file."
+            "<code>balancer_weights</code>, <code>history</code>. The run manifest gains "
+            "<code>potential_basis</code> (version, dims, sha256, faces per window), "
+            "<code>causal_bins</code> and <code>causal_epsilon_by_stage</code>. It is a resume "
+            "file, not a serving file."
         ),
         equations=(
             Equation(
@@ -730,13 +746,28 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{l_m}{L_{\mathrm{ref}}}",
             ),
             Equation(
-                "4 &middot; mixing length, wall mask, quiescent gate and start-up gate (inside "
-                "the forward pass)",
+                "4 &middot; potential IC, velocity ansatz, wall mask, quiescent gate and "
+                "correction gate (inside the forward pass)",
                 r"l_m = \frac{H}{10} \tanh \left( 0.41 \frac{d_{\mathrm{wall}}}{H/10} \right), "
-                r"\quad \tilde{\mathbf{u}} = g(t) \, \psi(\mu) \, \ell(x) \, \mathbf{u}_{\mathrm{raw}}, "
+                r"\quad \tilde{\mathbf{u}} = \ell(x) \left( \mathbf{u}_{\mathrm{pot}}(x; \mu) + "
+                r"\psi(\mu) \, g_c(s) \, \mathbf{u}_{\mathrm{raw}} \right), "
+                r"\quad \mathbf{u}_{\mathrm{pot}}(x; \mu) = \sum_k \mu_k "
+                r"\mathbf{u}_{\mathrm{pot}}^{(k)}(x), "
                 r"\quad \ell(x) = \tanh \left( \frac{d_{\mathrm{wall}}}{0.12\,\mathrm{m}} \right), "
                 r"\quad \psi(\mu) = \tanh \left( \frac{\sum_k \mu_k}{0.02} \right), "
-                r"\quad g(t) = \tanh \left( \frac{t}{1\,\mathrm{s}} \right)",
+                r"\quad g_c(s) = 1 - \exp(-4 s)",
+            ),
+            Equation(
+                "4b &middot; the potential basis fields (solved once per window on the voxel "
+                "lattice, dimensionless tilde units)",
+                r"\mathbf{u}_{\mathrm{pot}}^{(k)} = \nabla \tilde{\phi}_k, \quad "
+                r"\nabla^2 \tilde{\phi}_k = 0 \ \mathrm{in\ the\ fluid}, \quad "
+                r"\frac{\partial \tilde{\phi}_k}{\partial n_{\mathrm{out}}} = "
+                r"-\frac{u_{\max}}{U_{\mathrm{ref}}} \mu_k \, \mathrm{frame}(x) \ "
+                r"\mathrm{on\ window\ } k, \quad "
+                r"\tilde{\phi}_k = 0 \ \mathrm{on\ the\ doors}, \quad "
+                r"\frac{\partial \tilde{\phi}_k}{\partial n} = 0 \ "
+                r"\mathrm{on\ walls\ and\ closed\ panes}",
             ),
             Equation(
                 "5 &middot; energy (temperature transport)",
@@ -759,11 +790,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\mathrm{Pr}_{\mathrm{turb}} = 0.85",
             ),
             Equation(
-                "7 &middot; window inlet velocity (Dirichlet, normal to the aperture)",
+                "7 &middot; window inlet velocity (Dirichlet, normal to the aperture, a step "
+                "at t = 0+ carried by the potential IC)",
                 r"\tilde{\mathbf{u}}_{\mathrm{win}} = \frac{u_{\max}}{U_{\mathrm{ref}}} \, "
-                r"\mu_k \, \mathrm{frame}(x) \, g(t) \, \mathbf{n}_{\mathrm{in}}, "
-                r"\quad \mathrm{frame}(x) = \tanh \left( \frac{d_{\mathrm{edge}}}{0.05\,\mathrm{m}} \right), "
-                r"\quad g(t) = \tanh \left( \frac{t}{1\,\mathrm{s}} \right)",
+                r"\mu_k \, \mathrm{frame}(x) \, \mathbf{n}_{\mathrm{in}}, "
+                r"\quad \mathrm{frame}(x) = \tanh \left( \frac{d_{\mathrm{edge}}}{0.05\,\mathrm{m}} \right)",
             ),
             Equation(
                 "8 &middot; window inlet temperature (self-switching blend)",
@@ -796,6 +827,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{\mathrm{d} s}{\mathrm{d} \tilde{t}} = "
                 r"\frac{1}{\log(1 + T/t_0) \, \tilde{t}_0 \, e^{s \log(1 + T/t_0)}}",
             ),
+            Equation(
+                "12 &middot; causal time weighting of the interior PDE terms",
+                r"w_m = \exp \left( -\epsilon_{\mathrm{causal}} \frac{\sum_{k < m} L_k}"
+                r"{\mathrm{mean}_{k \in \mathrm{pop}} L_k} \right), \quad "
+                r"\mathrm{min\_w\_causal} = \min_{m \in \mathrm{pop}} w_m, \quad "
+                r"\mathrm{CAUSAL\_BINS} = 16, \quad "
+                r"\epsilon_{\mathrm{causal}} = 0.5,\ 2,\ 5,\ 5",
+            ),
         ),
         symbols=(
             (
@@ -823,9 +862,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "g(t)",
                 (
-                    "Start-up gate <code>tanh(t / 1 s)</code> inside the forward pass: exactly 0 "
-                    "at t = 0 (rest, &theta; = &theta;<sub>room</sub>), 0.76 at 1 s, 0.995 at 3 s, "
-                    "1.0 exactly at t = 300 s."
+                    "Thermal start-up gate <code>tanh(t / 1 s)</code> inside the forward pass: "
+                    "exactly 0 at t = 0 (&theta; = &theta;<sub>room</sub>), 0.76 at 1 s, 0.995 at "
+                    "3 s, 1.0 exactly at t = 300 s. It multiplies the temperature mixing and the "
+                    "window inlet temperature only; the velocity has the potential IC and "
+                    "<code>g<sub>c</sub>(s)</code> instead."
                 ),
             ),
             (
@@ -952,9 +993,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "g(t) (ramp)",
                 (
-                    "<code>tanh(t / 1 s)</code> in every stage: the windows open from rest at "
-                    "t = 0, and the same gate multiplies the velocity, the temperature mixing "
-                    "and the window inlet target."
+                    "<code>tanh(t / 1 s)</code> in every stage on the temperature side: the room "
+                    "starts at &theta;<sub>room</sub> at t = 0 and the inlet air blends in with "
+                    "the same gate; the window velocity target is a step at t = 0+ (the "
+                    "potential IC carries it) and has no ramp."
                 ),
             ),
             (
@@ -1082,6 +1124,78 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "window temperature has switched halfway to &theta;<sub>in</sub>."
                 ),
             ),
+            (
+                "u<sub>pot</sub>, u<sub>pot</sub><sup>(k)</sup>",
+                (
+                    "Impulsive-start potential-flow basis on the fluid voxel lattice: "
+                    "<code>u<sub>pot</sub>(x; &mu;) = &Sigma;<sub>k</sub> &mu;<sub>k</sub> "
+                    "u<sub>pot</sub><sup>(k)</sup>(x)</code>, one field per window at "
+                    "&mu;<sub>k</sub> = 1, dimensionless (<code>u / U_ref</code>), stored as the "
+                    "<code>potential_basis</code> buffer of the wall mask."
+                ),
+            ),
+            (
+                "&phi;<sub>k</sub>",
+                (
+                    "Potential of window <i>k</i>: <code>u<sub>pot</sub><sup>(k)</sup> = "
+                    "&nabla;&phi;<sub>k</sub></code> with <code>&nabla;&sup2;&phi;<sub>k</sub> = "
+                    "0</code> in the fluid, the tapered inflow profile on window "
+                    "<i>k</i>, <code>&phi;<sub>k</sub> = 0</code> on the doors (uniform outlet "
+                    "pressure at the impulsive start) and a zero normal derivative on walls and "
+                    "closed panes."
+                ),
+            ),
+            (
+                "g<sub>c</sub>(s)",
+                (
+                    "Velocity correction gate <code>1 &minus; exp(&minus;4 s)</code>: 0 exactly "
+                    "at s = 0 (t = 0, where the field is the potential flow alone), 0.982 at "
+                    "s = 1 (t = 300 s). Separate from the thermal gate g(t)."
+                ),
+            ),
+            (
+                "CORRECTION_RAMP_RATE",
+                (
+                    "4.0, the rate of g<sub>c</sub>(s) = 1 &minus; exp(&minus;rate &middot; s); "
+                    "changing it needs a new model_arch."
+                ),
+            ),
+            (
+                "CAUSAL_BINS",
+                "16, the number of equal-width s bins the causal time weighting averages over.",
+            ),
+            (
+                "&epsilon;<sub>causal</sub>",
+                (
+                    "Causal time-weight sharpness per stage (CAUSAL_EPSILON_BY_STAGE = 0.5, 2, 5, "
+                    "5); 0 disables the weighting and reproduces the unweighted means."
+                ),
+            ),
+            (
+                "min_w_causal",
+                (
+                    "Smallest causal bin weight over the populated bins across the five interior "
+                    "PDE terms; logged per step (console <code>minw</code>, loss_history.csv "
+                    "column) and recorded in the manifest as the causal-front instrument."
+                ),
+            ),
+            (
+                "A15_t0_inlet_ratio",
+                (
+                    "Audit gate at s = 0 (t = 0, SNAPSHOT_PARAMS): measured mean normal speed at "
+                    "the six apertures over the imposed <code>0.5 &middot; (u_max/U_ref) "
+                    "&middot; frame</code>, computed like A7. Tests the potential IC's inlet "
+                    "delivery against the lattice discretisation."
+                ),
+            ),
+            (
+                "A15_t0_flux_ratio",
+                (
+                    "Audit gate at s = 0: door outflow over window inflow (Q<sub>door</sub> / "
+                    "Q<sub>win</sub>), computed like A1; nan when there is no inflow. Continuity "
+                    "of the potential IC says it is 1."
+                ),
+            ),
         ),
         conditions=(
             (
@@ -1121,11 +1235,24 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "initial condition",
                 (
-                    "structural, not a loss: the start-up gate g(t) = 0 at s(t) = 0 (t = 0) makes "
-                    "u = 0, &theta; = &theta;<sub>room</sub> and the thermal pressure "
-                    "perturbation 0 exactly there, in every stage. There is no ic term; the "
+                    "structural, not a loss: at s(t) = 0 (t = 0) the velocity is exactly the "
+                    "potential flow <code>&#8467;(x) u<sub>pot</sub>(x; &mu;)</code> (the "
+                    "correction vanishes through g<sub>c</sub>(0) = 0, whatever the weights), the "
+                    "temperature is &theta;<sub>room</sub> and the thermal "
+                    "pressure perturbation is 0, in every stage. There is no ic term; the "
                     "13 loss keys are momentum (3), continuity, energy, windows, windows_t, "
                     "doors, walls_t, flux, slab_flux, door_flux and sealed."
+                ),
+            ),
+            (
+                "causal time weighting",
+                (
+                    "the five interior PDE terms (momentum_x/y/z, continuity, energy) are "
+                    "weighted per time bin: w<sub>m</sub> = exp(&minus;&epsilon; "
+                    "&Sigma;<sub>k&lt;m</sub> L<sub>k</sub> / mean(L over populated bins)), "
+                    "&epsilon; = 0.5 / 2 / 5 / 5 by stage, 16 bins, detached weights. Boundary "
+                    "terms are unweighted. min_w_causal on the log line shows how strongly the "
+                    "late bins are held back."
                 ),
             ),
             (
@@ -1165,22 +1292,25 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "extrapolates."
             ),
             (
-                "The audit also records two transient numbers at the snapshot parameters (mu = "
-                "0.3, 16 &deg;C inlet, 22 &deg;C room): A15_t0_max_speed_ms (maximum speed at "
-                "t = 0, exactly 0 by the gate) and A15_t10_to_t300_cooling_ratio, the share of "
+                "The audit also records three transient numbers at the snapshot parameters (mu = "
+                "0.3, 16 &deg;C inlet, 22 &deg;C room): A15_t0_inlet_ratio (measured aperture "
+                "speed over the imposed, at t = 0), A15_t0_flux_ratio (door outflow over window "
+                "inflow at t = 0), both measuring the potential initial condition, and "
+                "A15_t10_to_t300_cooling_ratio, the share of "
                 "the room-mean temperature change from t = 0 to t = 300 s already present at "
                 "t = 10 s (1 = collapsed, 0 = frozen), so consecutive audit files show whether "
                 "the transient survived each stage."
             ),
             (
-                "Checkpoints with model_arch fourier_mlp_v7_buoyancy_pressure or older "
-                "(v6, v5, v4, v3) are refused by --resume; --warm-start accepts them for weights "
-                "only (v7 weights are exact at s = 1, t = 300 s)."
+                "Checkpoints with model_arch fourier_mlp_v8_global_time or older are refused by "
+                "--resume and by --warm-start: v9 adds the potential-flow basis, so an earlier "
+                "full-field weight set is not a correction for it."
             ),
             (
-                "The start-up gate assumes the room starts from rest with the windows opening at "
-                "t = 0; it forbids any flow before the gate opens, and its strength is "
-                "LOG_TIME_T0_S / RAMP_TIME_S (changing either needs a new model_arch)."
+                "The thermal start-up gate assumes the room starts at &theta;<sub>room</sub> "
+                "with the inlet air blending in from t = 0; its strength is "
+                "LOG_TIME_T0_S / RAMP_TIME_S and the velocity correction's is "
+                "CORRECTION_RAMP_RATE (changing either needs a new model_arch)."
             ),
         ),
     ),
