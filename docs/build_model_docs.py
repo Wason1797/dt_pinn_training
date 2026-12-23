@@ -620,9 +620,15 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "(u, v, w, p, &theta;). Data-free."
         ),
         overview=(
-            "<p>One Fourier-lifted MLP maps a point in the room, one global time, six window "
+            "<p>A Fourier-lifted MLP maps a point in the room, one global time, six window "
             "opening fractions and the inlet and room temperatures to the velocity, pressure and "
-            "temperature fields. The time column is the single monotone coordinate "
+            "temperature fields. The network is the v10 architecture "
+            "(<code>fourier_mlp_v10_msrff_silu</code>): the spatial lift is a fixed, seeded, "
+            "two-band Gaussian random Fourier feature matrix (<code>n_f</code> = 128 frequencies, "
+            "standard deviations 1.0 and 4.0, a non-trainable buffer in the state dict, so the "
+            "lift cannot shrink away) and the trunk is five 320-wide SiLU layers: 636 745 "
+            "trainable parameters, 1.50&times; fewer forward multiplies than the earlier "
+            "6 &times; 384 adaptive-GELU trunk. The time column is the single monotone coordinate "
             "<code>s(t) = ln(1 + t/5 s)/ln(1 + 300 s/5 s)</code> over the whole 300 s horizon, "
             "not a window-local tau that reset at every window edge. The velocity is the "
             "impulsive-start potential flow plus a gated rotational correction: "
@@ -638,8 +644,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "holds exactly at t = 0 and a later stage cannot overwrite the filling front. "
             "Velocity is zero on every wall by construction (a mask inside the forward pass) and "
             "exactly zero when every window is shut, because both velocity terms are linear in "
-            "&mu;. The five interior PDE losses are causally time-weighted per time bin so late "
-            "times cannot train before early ones. The temperature head is a bounded mixing "
+            "&mu;. The four time-derivative interior PDE losses (momentum x/y/z and energy) are "
+            "causally time-weighted per time bin with a floor of 0.15 so late times cannot train "
+            "before early ones and the late bins are never starved to zero; continuity is not "
+            "time-weighted (incompressibility is an instantaneous constraint). The temperature "
+            "head is a bounded mixing "
             "fraction, and the temperature field feeds back into the vertical momentum through "
             "the Richardson number (buoyancy). Training uses only the STL geometry and the "
             "sampled conditions: no measured data enters the loss, and the audit measures "
@@ -667,10 +676,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Command(
                 "uv run python training/train_rans_temperature.py --warm-start "
                 "outputs/<date>/<tag>/model_final.pth",
-                "Seed the weights from another v9 thermal checkpoint "
-                "(fourier_mlp_v9_potential_causal) is the only accepted source: v9 adds the "
-                "potential-flow basis, so an earlier full-field weight set is not a correction "
-                "for it. Fresh optimiser, stage 1.",
+                "Seed the weights from another v10 thermal checkpoint "
+                "(fourier_mlp_v10_msrff_silu) is the only accepted source: the v10 network has "
+                "a fixed Fourier lift and a SiLU trunk, and a v9 full-field weight set does not "
+                "fit that shape (the frequency matrix is a buffer). Fresh optimiser, stage 1.",
             ),
         ),
         inputs=(
@@ -697,9 +706,13 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>fourier_mlp_v9_potential_causal</code>. Keys: <code>model</code> (state dict), "
-            "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code>, "
-            "<code>width</code>, <code>layers</code>, <code>in_features</code> = 12, "
+            "<code>fourier_mlp_v10_msrff_silu</code>. Keys: <code>model</code> (state dict, "
+            "including the fixed <code>frequencies</code> buffer of shape "
+            "<code>(3, 128)</code>), "
+            "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code> = 128, "
+            "<code>width</code> = 320, <code>layers</code> = 5, "
+            "<code>fourier_scales</code> = [1.0, 4.0], "
+            "<code>in_features</code> = 12, "
             "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
             "spacing, dims, delta_wall, sealed_low, sealed_high, potential_basis "
             "<code>(6, nx, ny, nz, 3)</code> float32, 113 MB at 192&times;128&times;64), "
@@ -712,9 +725,12 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "<code>stage_index</code>, "
             "<code>stage_step</code>, <code>iteration</code>, <code>optimiser</code>, "
             "<code>balancer_weights</code>, <code>history</code>. The run manifest gains "
+            "<code>network</code> (model_arch, n_f 128, width 320, layers 5, "
+            "fourier_scales [1.0, 4.0]), "
             "<code>potential_basis</code> (version, dims, sha256, faces per window), "
-            "<code>causal_bins</code>, <code>causal_loss_ref</code> and "
-            "<code>causal_epsilon_by_stage</code>. It is a resume "
+            "<code>causal_bins</code>, <code>causal_loss_ref</code> (5e-3), "
+            "<code>causal_weight_floor</code> (0.15) and "
+            "<code>causal_epsilon_by_stage</code> (0.5, 1, 1.5, 1). It is a resume "
             "file, not a serving file."
         ),
         equations=(
@@ -830,13 +846,15 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{1}{\log(1 + T/t_0) \, \tilde{t}_0 \, e^{s \log(1 + T/t_0)}}",
             ),
             Equation(
-                "12 &middot; causal time weighting of the interior PDE terms",
-                r"w_m = \exp \left( -\epsilon_{\mathrm{causal}} \frac{\sum_{k < m} L_k}"
-                r"{M_{\mathrm{pop}} \, L_{\mathrm{ref}}} \right), \quad "
+                "12 &middot; causal time weighting of the four time-derivative interior terms "
+                "(continuity is never weighted)",
+                r"w_m = \max \left( 0.15, \exp \left( -\epsilon_{\mathrm{causal}} "
+                r"\frac{\sum_{k < m} L_k}{M_{\mathrm{pop}} \, L_{\mathrm{ref}}} \right) "
+                r"\right), \quad "
                 r"\mathrm{min\_w\_causal} = \min_{m \in \mathrm{pop}} w_m, \quad "
                 r"\mathrm{CAUSAL\_BINS} = 16, \quad "
-                r"L_{\mathrm{ref}} = 10^{-3}, \quad "
-                r"\epsilon_{\mathrm{causal}} = 0.5,\ 2,\ 5,\ 5",
+                r"L_{\mathrm{ref}} = 5 \times 10^{-3}, \quad "
+                r"\epsilon_{\mathrm{causal}} = 0.5,\ 1,\ 1.5,\ 1",
             ),
         ),
         symbols=(
@@ -1170,25 +1188,40 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "&epsilon;<sub>causal</sub>",
                 (
-                    "Causal time-weight sharpness per stage (CAUSAL_EPSILON_BY_STAGE = 0.5, 2, 5, "
-                    "5); 0 disables the weighting and reproduces the unweighted means."
+                    "Causal time-weight sharpness per stage (CAUSAL_EPSILON_BY_STAGE = 0.5, 1, "
+                    "1.5, 1); 0 disables the weighting and reproduces the unweighted means. The "
+                    "weights apply to the four time-derivative interior terms (momentum x/y/z and "
+                    "energy); continuity is an instantaneous constraint and is never weighted."
                 ),
             ),
             (
                 "CAUSAL_LOSS_REF",
                 (
-                    "10<sup>&minus;3</sup>, the target interior PDE MSE at which the late-time "
-                    "causal weights unlock toward 1; with the number of populated bins "
+                    "5 &times; 10<sup>&minus;3</sup>, the target interior PDE MSE at which the "
+                    "late-time causal weights unlock toward 1; with the number of populated bins "
                     "M<sub>pop</sub> it fixes the denominator so the weights depend on "
-                    "convergence rather than on the residual scale."
+                    "convergence rather than on the residual scale (calibrated on the measured "
+                    "interior MSEs of the 2026-12-23 run, where 10<sup>&minus;3</sup> sat "
+                    "20&ndash;120&times; below them and underflowed every bin after the first)."
+                ),
+            ),
+            (
+                "CAUSAL_WEIGHT_FLOOR",
+                (
+                    "0.15, the lower bound of every populated causal bin weight: no time bin is "
+                    "ever starved below 15 % of full weight. A run whose minimum sits on the "
+                    "floor for 200 consecutive steps logs one warning that only the earliest bin "
+                    "is training."
                 ),
             ),
             (
                 "min_w_causal",
                 (
-                    "Smallest causal bin weight over the populated bins across the five interior "
-                    "PDE terms; logged per step (console <code>minw</code>, loss_history.csv "
-                    "column) and recorded in the manifest as the causal-front instrument."
+                    "Smallest causal bin weight over the populated bins across the four weighted "
+                    "interior PDE terms (momentum x/y/z, energy); logged per step (console "
+                    "<code>minw</code>, loss_history.csv column) and recorded in the manifest as "
+                    "the causal-front instrument. The per-term last-bin weights are logged on "
+                    "the console and in four CSV columns (min_w_momentum_x/y/z, min_w_energy)."
                 ),
             ),
             (
@@ -1214,7 +1247,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "walls and sealed panes",
                 (
                     "u&#771; = 0 by the mask &#8467;(x); the two sealed panes also carry an "
-                    "explicit &ldquo;sealed&rdquo; loss term."
+                    "explicit &ldquo;sealed&rdquo; loss term, logged as an A2 cross-check: the "
+                    "exact-pane cap holds them still structurally, so the term is zero and "
+                    "carries no balancer weight."
                 ),
             ),
             (
@@ -1252,21 +1287,27 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "correction vanishes through g<sub>c</sub>(0) = 0, whatever the weights), the "
                     "temperature is &theta;<sub>room</sub> and the thermal "
                     "pressure perturbation is 0, in every stage. There is no ic term; the "
-                    "13 loss keys are momentum (3), continuity, energy, windows, windows_t, "
-                    "doors, walls_t, flux, slab_flux, door_flux and sealed."
+                    "13 logged loss keys are momentum (3), continuity, energy, windows, "
+                    "windows_t, "
+                    "doors, walls_t, flux, slab_flux, door_flux and sealed; the balancer "
+                    "excludes sealed (structurally zero), so 12 keys carry weights."
                 ),
             ),
             (
                 "causal time weighting",
                 (
-                    "the five interior PDE terms (momentum_x/y/z, continuity, energy) are "
-                    "weighted per time bin: w<sub>m</sub> = exp(&minus;&epsilon; "
+                    "the four time-derivative interior terms (momentum_x/y/z, energy) are "
+                    "weighted per time bin: w<sub>m</sub> = max(0.15, exp(&minus;&epsilon; "
                     "&Sigma;<sub>k&lt;m</sub> L<sub>k</sub> / (M<sub>pop</sub> &middot; "
-                    "L<sub>ref</sub>)) with the fixed target interior MSE L<sub>ref</sub> = "
-                    "10<sup>&minus;3</sup>, &epsilon; = 0.5 / 2 / 5 / 5 by stage, 16 bins, "
-                    "detached weights. Boundary "
+                    "L<sub>ref</sub>))) with the fixed target interior MSE L<sub>ref</sub> = "
+                    "5 &times; 10<sup>&minus;3</sup>, &epsilon; = 0.5 / 1 / 1.5 / 1 by stage, "
+                    "16 bins, "
+                    "detached weights. Continuity is not weighted (it is an instantaneous "
+                    "constraint: a bin-0-only continuity term was the single largest failure "
+                    "of the v9 run). Boundary "
                     "terms are unweighted. min_w_causal on the log line shows how strongly the "
-                    "late bins are held back; it rises toward 1 as the early bins converge."
+                    "late bins are held back; it rises toward 1 as the early bins converge, and "
+                    "a 200-step stay on the 0.15 floor logs a warning."
                 ),
             ),
             (
