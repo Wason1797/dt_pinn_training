@@ -57,7 +57,7 @@ def test_network_accepts_twelve_inputs_and_emits_five_outputs():
     changed = features.clone()
     changed[:, 10:] = torch.rand(7, 2)
     assert torch.equal(net.encode(changed), encoded)
-    assert rans_parameter_count(net) == 486_217
+    assert rans_parameter_count(net) == 636_745
 
 
 def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():

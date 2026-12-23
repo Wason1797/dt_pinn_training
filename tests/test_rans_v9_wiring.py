@@ -47,10 +47,11 @@ def test_the_manifest_record_names_the_basis_and_its_sha():
     assert record["faces_per_window"] == [1, 2, 3, 4, 5, 6]
 
 
-def test_the_default_run_is_a_384_wide_v9():
+def test_the_default_run_is_a_320_wide_v10():
     cfg = RunConfig()
-    assert cfg.width == 384
-    assert cfg.layers == 6
+    assert (cfg.width, cfg.layers, cfg.n_f) == (320, 5, 128)
+    assert cfg.fourier_scales == (1.0, 4.0)
+    assert cfg.interior_chunks == 1
     assert cfg.grid_dims == (192, 128, 64)
 
 

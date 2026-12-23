@@ -308,7 +308,7 @@ def test_the_t0_potential_gates_measure_the_inlet_delivery():
 def test_thermal_run_config_defaults_and_cli_overrides():
     cfg = parse_args([])
     assert cfg.tag == "rans_temperature"
-    assert cfg.interior_chunks == 2
+    assert cfg.interior_chunks == 1
     assert cfg.points_interior == 8_800
     assert round(cfg.points_interior * cfg.coarse_factor) == 5_280
     assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4

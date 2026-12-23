@@ -98,10 +98,15 @@ class RunConfig:
     # cannot see it, which is why the change looked safe there.
     grid_smooth_voxels: float = 1.0  # voxels of Gaussian smoothing on the wall distance
     # network
-    n_f: int = 64
-    width: int = 384
-    layers: int = 6
-    fourier_spatial: float = 3.0
+    n_f: int = 128
+    width: int = (
+        320  # 5 x 64-aligned for Metal GEMM tiles; 636 745 trainable parameters
+    )
+    layers: int = 5
+    # Fixed two-band Gaussian random Fourier features: sigma 1.0 carries the bulk circulation,
+    # sigma 4.0 the inlet jets, the door throat and the vertical shear across dz~ = 0.405.
+    # A trainable uniform [-3, 3] lift was free to shrink every active frequency to zero.
+    fourier_scales: Tuple[float, ...] = (1.0, 4.0)
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8  # parameter vectors per step
     # 10 250 points in ONE graph: 10 000 measured at 19.9 GB peak and 3.98 s/step on a 32 GB machine
@@ -111,12 +116,11 @@ class RunConfig:
     # 8,800 interior points (coarse 5,280): measured on the 32 GB M1 Pro (MPS) production grid at
     # width 256 with interior_chunks=1, 10,250 points peaked at 27.7 GB process footprint, above the
     # 26.8 GB recommended MPS limit; 8,800 peaked at 25.4 GB. At the v9 width 384 that single
-    # graph no longer fits: measured 2026-12-23 on the 192x128x64 lattice, chunks 1 runs the
+    # graph no longer fit: measured 2026-12-23 on the 192x128x64 lattice, chunks 1 ran the
     # coarse stages at 3.7-4.0 s/step but the first fine stage (8,800 points) pushed the 32 GB
     # machine into swap (2.9 GB swapped, >35 s/step, no step completed in 4 min); chunks 2 peaked
     # at 19.1 GB (peak memory footprint, /usr/bin/time -l) with 4.2-4.6 s/step coarse and
-    # ~6.2 s/step fine. Hence the default below is 2: causal weights are chunk-local
-    # (accumulate_step's docstring records it) and that is accepted for the ~1.67x smaller graph.
+    # ~6.2 s/step fine. v10 (320 wide, 5 layers) returns to 1 -- see the interior_chunks note below.
     points_interior: int = 8_800
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
@@ -124,10 +128,10 @@ class RunConfig:
     # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
     # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
-    # v9 width 384: 2 chunks, not 1 -- see the measured note above. 20 000 steps projected at the
-    # measured step costs: 8 000*4.5 + 4 000*4.3 + 2 * 4 000*6.2 = ~103 600 s = ~29 h
-    # (measured on the 32 GB M1 Pro; peak footprint 19.1 GB leaves room on a 42 GB machine).
-    interior_chunks: int = 2
+    # v10: width 320 x 5 layers, single graph at the fine budget (8 800 points) on the 42 GB M5
+    # (peak RSS and s/step recorded in the benchmark commit). chunks = 1 restores the exact
+    # full-batch causal weights (accumulate_step's chunk-local note).
+    interior_chunks: int = 1
     # optimisation
     lr: float = 3e-4  # stages 2-4
     lr_window1: float = 5e-4  # stage 1
@@ -251,8 +255,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument(
         "--interior-chunks",
         type=int,
-        default=2,
-        help="split interior autograd graph into N chunks (default 2, measured at 19 GB peak on the 192x128x64 grid; 1 thrashed the 32 GB machine in the fine stages)",
+        default=1,
+        help="split interior autograd graph into N chunks (default 1: the v10 5x320 graph fits the 42 GB M5; 2 is the fallback if a machine swaps)",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
@@ -2007,6 +2011,7 @@ def write_manifest(
     scales: Scales,
     path: Path,
     basis_record: Dict[str, object] | None = None,
+    network: Dict[str, object] | None = None,
 ) -> None:
     """JSON: every patch's name, kind, centre, normal, area, plus the scales. The run's receipt."""
 
@@ -2043,7 +2048,9 @@ def write_manifest(
         },
         "causal_bins": CAUSAL_BINS,
         "causal_loss_ref": float(CAUSAL_LOSS_REF),
+        "causal_weight_floor": float(CAUSAL_WEIGHT_FLOOR),
         "causal_epsilon_by_stage": [float(value) for value in CAUSAL_EPSILON_BY_STAGE],
+        "network": network or {},
         "potential_basis": basis_record,
         "stage_time_mix": [
             [
@@ -2160,7 +2167,19 @@ def write_startup_artifacts(
         + "\n"
     )
     manifest_path = run_dir / "geometry_manifest.json"
-    write_manifest(geometry, scales, manifest_path, basis_record=basis_record)
+    write_manifest(
+        geometry,
+        scales,
+        manifest_path,
+        basis_record=basis_record,
+        network={
+            "model_arch": MODEL_ARCH,
+            "n_f": int(cfg.n_f),
+            "width": int(cfg.width),
+            "layers": int(cfg.layers),
+            "fourier_scales": [float(value) for value in cfg.fourier_scales],
+        },
+    )
     plot_path = run_dir / "conditions_initial.png"
     plot_training_setup(
         geometry,
@@ -2631,18 +2650,7 @@ def plot_progress_at_times(
 # ---------------------------------------------------------------------------
 
 
-class AdaptiveGELU(nn.Module):
-    """GELU with one learnable slope per unit, initialised to 1 (plain GELU at step 0)."""
-
-    def __init__(self, width: int) -> None:
-        super().__init__()
-        self.slope = nn.Parameter(torch.ones(width))
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.gelu(self.slope * x)
-
-
-MODEL_ARCH = "fourier_mlp_v9_potential_causal"
+MODEL_ARCH = "fourier_mlp_v10_msrff_silu"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2668,6 +2676,11 @@ g_c(s) = 1 - exp(-CORRECTION_RAMP_RATE * s). theta keeps the v8 gate g(t) = tanh
 The interior PDE terms are causally time-weighted (CAUSAL_BINS, CAUSAL_EPSILON_BY_STAGE).
 An earlier airflow weight set is NOT a warm start for v9 (it is a full field, not a correction);
 warm_start_from accepts this architecture only.
+v10_msrff_silu: same (N, 12) contract and the same heads as v9. The spatial lift is a FIXED
+(non-trainable) two-band Gaussian random Fourier feature matrix (n_f = 128, sigmas 1.0 and
+4.0, a buffer in the state dict) and the trunk is 5 x 320 with SiLU (no per-unit activation
+slopes): 636 745 trainable parameters, 1.50x fewer forward MACs than 6 x 384 AdaptiveGELU.
+Continuity is not causally weighted; momentum_x/y/z and energy are, with a 0.15 weight floor.
 """
 
 AIRFLOW_PARAM_DIMS = 7  # tau + six mu; the airflow trunk never sees theta
@@ -2684,10 +2697,10 @@ class FourierMLP(nn.Module):
         self,
         in_features: int = 12,
         out_features: int = 5,
-        n_f: int = 64,
-        width: int = 256,
-        layers: int = 6,
-        fourier_spatial: float = 3.0,
+        n_f: int = 128,
+        width: int = 320,
+        layers: int = 5,
+        fourier_scales: Tuple[float, ...] = (1.0, 4.0),
         seed: int = 0,
     ) -> None:
         super().__init__()
@@ -2696,15 +2709,32 @@ class FourierMLP(nn.Module):
         self.param_dims = (
             int(in_features) - self.spatial_dims
         )  # 9 = tau + 6 mu + 2 theta
-        frequencies = (
-            torch.rand(self.spatial_dims, n_f, generator=generator) * 2.0 - 1.0
-        ) * fourier_spatial
-        self.frequencies = nn.Parameter(frequencies)
+        scales = tuple(float(value) for value in fourier_scales)
+        if not scales or any(value <= 0.0 for value in scales):
+            raise ValueError(
+                f"fourier_scales must all be positive sigmas, got {scales}"
+            )
+        per_band = int(n_f) // len(scales)
+        if per_band < 1:
+            raise ValueError(
+                f"n_f={n_f} cannot be split over {len(scales)} Fourier bands"
+            )
+        bands = []
+        for index, sigma in enumerate(scales):
+            count = (
+                per_band
+                if index < len(scales) - 1
+                else int(n_f) - per_band * (len(scales) - 1)
+            )
+            bands.append(
+                torch.randn(self.spatial_dims, count, generator=generator) * sigma
+            )
+        self.register_buffer("frequencies", torch.cat(bands, dim=1))
+        self.fourier_scales = scales
 
-        self.encoded_width = 2 * int(n_f) + AIRFLOW_PARAM_DIMS  # 128 + 7 = 135
+        self.encoded_width = 2 * int(n_f) + AIRFLOW_PARAM_DIMS  # 256 + 7 = 263
         self.first = nn.Linear(self.encoded_width, width)
         self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
-        self.activations = nn.ModuleList(AdaptiveGELU(width) for _ in range(layers))
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
         self.temperature_input_dims = self.param_dims + MU_GATE_DIMS
@@ -2780,10 +2810,10 @@ class FourierMLP(nn.Module):
         through ``thermal_input``, so the missing term is negligible. Kept as the v6 memory trade.
         """
         encoded = self.encode(features)
-        hidden_first = self.activations[0](self.first(encoded))
+        hidden_first = F.silu(self.first(encoded))
         hidden = hidden_first
-        for index, linear in enumerate(self.hidden):
-            hidden = self.activations[index + 1](linear(hidden))
+        for linear in self.hidden:
+            hidden = F.silu(linear(hidden))
         s_time = features[:, 3:4]
         g_t = startup_ramp_from_s(s_time)
         mu = features[:, 4:10]
@@ -5060,6 +5090,10 @@ def save_checkpoint(
                 "n_f": getattr(model, "n_f", cfg.n_f),
                 "width": getattr(model, "width", cfg.width),
                 "layers": getattr(model, "layers", cfg.layers),
+                "fourier_scales": [
+                    float(value)
+                    for value in getattr(model, "fourier_scales", cfg.fourier_scales)
+                ],
                 "in_features": getattr(model, "in_features", 12),
                 "out_features": getattr(model, "out_features", 5),
             },
@@ -5142,6 +5176,7 @@ def load_checkpoint(
         n_f=shape["n_f"],
         width=shape["width"],
         layers=shape["layers"],
+        fourier_scales=tuple(float(value) for value in shape["fourier_scales"]),
         in_features=shape["in_features"],
         out_features=shape.get("out_features", 5),
     ).to(device=device, dtype=run_dtype)
@@ -5182,6 +5217,9 @@ def load_checkpoint(
         )
         saved_geometry = GEOMETRY_DIR
     config_values["geometry_dir"] = saved_geometry
+    config_values["fourier_scales"] = tuple(
+        float(value) for value in config_values["fourier_scales"]
+    )
     config_values["window_edges"] = tuple(config_values["window_edges"])
     config_values["grid_dims"] = tuple(config_values["grid_dims"])
     config_values["inference_dims"] = tuple(config_values["inference_dims"])
@@ -5230,6 +5268,13 @@ def warm_start_from(
                 "needs the same network shape (change the flag or start this run without "
                 "--warm-start)."
             )
+    saved_fourier_scales = tuple(float(value) for value in shape["fourier_scales"])
+    if saved_fourier_scales != tuple(float(value) for value in model.fourier_scales):
+        raise ValueError(
+            f"{path} was built with fourier_scales={saved_fourier_scales}, this run builds "
+            f"{tuple(model.fourier_scales)}; a warm start needs the same input lift "
+            "(the frequency matrix is a buffer in the state dict)."
+        )
     wanted_in = int(model.in_features)
     wanted_out = int(model.out_features)
     loaded_in = int(shape["in_features"])
@@ -6416,7 +6461,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         n_f=cfg.n_f,
         width=cfg.width,
         layers=cfg.layers,
-        fourier_spatial=cfg.fourier_spatial,
+        fourier_scales=cfg.fourier_scales,
         seed=cfg.seed,
     )
     model = model.to(device=device, dtype=dtype)
