@@ -66,3 +66,47 @@ def test_jet_decay_length_recovers_an_exponential():
     assert probe.jet_decay_length(
         offsets, speeds, probe.JET_FIT_DEPTH_M
     ) == pytest.approx(1.3, rel=1e-9)
+
+
+def test_interior_points_stay_inside_the_fluid_and_drop_when_none_is():
+    import torch
+
+    probe = _probe()
+    values = np.full(
+        (6, 5, 4), 1.0, dtype=np.float32
+    )  # every node reads "far from a wall"
+    fluid = np.zeros(values.shape, dtype=bool)
+    fluid[2:4, 1:4, 1:3] = True  # 12 voxels inside, everything else is padding
+    payload = {
+        "mask": {
+            "values": torch.as_tensor(values),
+            "origin": torch.as_tensor([0.0, 0.0, 0.0]),
+            "spacing": torch.as_tensor([1.0, 1.0, 1.0]),
+        }
+    }
+    points = probe._interior_points(payload, 50, fluid)
+    index = np.rint(points).astype(int)
+    assert fluid[index[:, 0], index[:, 1], index[:, 2]].all()
+    assert len(np.unique(index, axis=0)) == 12
+    with pytest.raises(SystemExit):
+        probe._interior_points(payload, 50, np.zeros_like(fluid))
+
+
+def test_a_probe_speed_above_twice_u_max_is_rejected():
+    probe = _probe()
+    velocity = np.zeros((4, 3))
+    velocity[1] = [3.0, 4.0, 0.0]  # |u| = 5.0 dimensionless
+    # 5.0 * 1.0 = 5.0 m/s against 2 * u_max = 10.0 m/s: accepted and returned
+    assert probe._check_probe_speed(
+        velocity, u_ref=1.0, u_max=5.0, t_s=10.0
+    ) == pytest.approx(5.0)
+    # 5.0 * 4.0 = 20.0 m/s against 2 * u_max = 10.0 m/s: rejected
+    with pytest.raises(ValueError, match="outside the fluid domain"):
+        probe._check_probe_speed(velocity, u_ref=4.0, u_max=5.0, t_s=10.0)
+
+
+def test_a_probe_speed_that_is_not_finite_is_rejected():
+    probe = _probe()
+    velocity = np.array([[np.nan, 0.0, 0.0]])
+    with pytest.raises(ValueError, match="outside the fluid domain"):
+        probe._check_probe_speed(velocity, u_ref=1.0, u_max=5.0, t_s=0.0)

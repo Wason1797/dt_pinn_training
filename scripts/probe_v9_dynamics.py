@@ -92,13 +92,22 @@ def jet_decay_length(
     return float("nan") if slope >= 0.0 else float(-1.0 / slope)
 
 
-def _interior_points(payload: Dict, count: int) -> np.ndarray:
-    """Random lattice nodes further than INTERIOR_WALL_DISTANCE_M from every wall (metres)."""
+def _interior_points(payload: Dict, count: int, fluid: np.ndarray) -> np.ndarray:
+    """Random lattice nodes inside the fluid domain and further than the threshold from a wall.
+
+    ``payload["mask"]["values"]`` is the UNSIGNED wall distance over the padded bounding box, so
+    ``values > threshold`` also selects nodes outside the building -- those are untrained (the
+    mask only caps the distance at sealed panes) and reach 100 m/s. ``fluid`` is the boolean voxel
+    set from ``fluid_voxels`` and is what restricts the sample to the room, exactly as the
+    training samplers and the audit do.
+    """
     mask_data = payload["mask"]
     values = mask_data["values"].numpy()
     origin = np.asarray(mask_data["origin"].numpy(), dtype=np.float64)
     spacing = np.asarray(mask_data["spacing"].numpy(), dtype=np.float64)
-    candidates = np.argwhere(values > INTERIOR_WALL_DISTANCE_M)
+    if fluid.shape != values.shape:
+        raise ValueError(f"fluid lattice {fluid.shape} != mask lattice {values.shape}")
+    candidates = np.argwhere((values > INTERIOR_WALL_DISTANCE_M) & fluid)
     if len(candidates) == 0:
         raise SystemExit(
             "no fluid node is further than the interior threshold from a wall"
@@ -108,6 +117,19 @@ def _interior_points(payload: Dict, count: int) -> np.ndarray:
         rng.choice(len(candidates), size=min(count, len(candidates)), replace=False)
     ]
     return origin + chosen * spacing
+
+
+def _check_probe_speed(
+    velocity: np.ndarray, u_ref: float, u_max: float, t_s: float
+) -> float:
+    """Peak physical speed of one probe field; raises when it exceeds 2 * u_max."""
+    peak = float(np.linalg.norm(np.asarray(velocity), axis=1).max()) * float(u_ref)
+    if not np.isfinite(peak) or peak > 2.0 * float(u_max):
+        raise ValueError(
+            f"probe speed {peak:.1f} m/s at t = {t_s:g} s exceeds 2 * u_max = "
+            f"{2.0 * float(u_max):.1f}: a probe point is outside the fluid domain"
+        )
+    return peak
 
 
 def _jet_offsets(points_inlet_offsets: List[np.ndarray], geometry) -> np.ndarray:
@@ -131,11 +153,15 @@ def main(argv: Sequence[str] | None = None) -> int:
     import torch
 
     from training.train_rans_temperature import (
+        GRID_CACHE_VERSION,
         SNAPSHOT_PARAMS,
         evaluate,
+        fluid_seeds,
+        fluid_voxels,
         global_time_s,
         load_checkpoint,
         load_geometry,
+        load_grids,
         reference_scales,
         to_features,
     )
@@ -164,7 +190,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         delta_frame=config.delta_frame,
     )
 
-    points = _interior_points(payload, PROBE_POINTS)
+    grid_cache = Path(args.run_dir) / (
+        "distance_grids_v%d_%dx%dx%d.npz" % (GRID_CACHE_VERSION, *config.grid_dims)
+    )
+    if not grid_cache.exists():
+        print(f"the probe needs the run's distance grids; {grid_cache} is missing")
+        return 1
+    grids = load_grids(grid_cache)
+    fluid = fluid_voxels(grids.domain, seeds=fluid_seeds(geometry))
+    points = _interior_points(payload, PROBE_POINTS, fluid)
     rows_params = np.repeat(SNAPSHOT_PARAMS, len(points), axis=0)
     inlet_points = [
         np.asarray(patch.centre, dtype=np.float64)[None, :]
@@ -196,6 +230,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     for t_s in PROBE_TIMES_S:
         field = _evaluate(points, rows_params, t_s, jacobian=False)
         velocities[t_s] = field.uvw.detach().cpu().numpy().astype(np.float64)
+    for t_s, velocity in velocities.items():
+        try:
+            _check_probe_speed(
+                velocity, float(scales.u_ref), float(scales.u_max), float(t_s)
+            )
+        except ValueError as error:
+            raise SystemExit(str(error))
     reference = velocities[PROBE_TIMES_S[-1]]
     reference_norm = float(np.linalg.norm(reference))
     if reference_norm == 0.0:
