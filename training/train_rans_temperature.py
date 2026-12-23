@@ -3122,6 +3122,7 @@ def momentum_residual(
     keep_divergence: bool = True,
     jac: torch.Tensor | None = None,
     lap: torch.Tensor | None = None,
+    nu_grad: torch.Tensor | None = None,
     theta: torch.Tensor | None = None,
     theta_room: torch.Tensor | None = None,
     ri_0: float = 0.0,
@@ -3137,7 +3138,9 @@ def momentum_residual(
     ``dt_tau=None`` skips the time term (steady scoring), and passing a ``dt_tau`` without
     ``du_dtau`` is an error rather than a silent zero.
     ``jac``/``lap`` are optional precomputed derivatives: the trainer always passes them, the gates
-    never do. ``keep_divergence=False`` drops ``nu*dR_cont/dx_i``; the gate measures that difference
+    never do. ``nu_grad`` is the optional precomputed ``grad nu_eff`` (``interior_residuals``
+    computes it once for momentum and energy together). ``keep_divergence=False`` drops
+    ``nu*dR_cont/dx_i``; the gate measures that difference
     against ``nu*|dR_cont/dx_i|`` so nobody can "simplify" the term away later.
 
     Three details that are sign errors waiting to happen:
@@ -3175,7 +3178,9 @@ def momentum_residual(
         p, coords, torch.ones_like(p), create_graph=True, retain_graph=True
     )[0]
     strain = 0.5 * (jac + jac.transpose(1, 2))
-    if nu_eff.requires_grad:
+    if nu_grad is not None:
+        nu_gradient = nu_grad
+    elif nu_eff.requires_grad:
         nu_gradient = torch.autograd.grad(
             nu_eff.sum(), coords, create_graph=True, retain_graph=True
         )[0]
@@ -3224,13 +3229,14 @@ def energy_residual(
     jac: torch.Tensor | None = None,
     grad_theta: torch.Tensor | None = None,
     lap_theta: torch.Tensor | None = None,
+    alpha_grad: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """R_energy (N, 1): skew-symmetric variable-diffusivity thermal transport.
 
     R = dtheta/dtau / dt_tau + u_j dtheta/dx_j + 0.5 (theta - theta_room) div(u)
         - d alpha_eff/dx_j dtheta/dx_j - alpha_eff laplacian(theta).
     All derivatives are w.r.t. x~; dt_tau = 1.0 with the global time coordinate (``dtheta_dtau``
-    is already d/d(t~)).
+    is already d/d(t~)). ``alpha_grad`` is the optional precomputed ``grad alpha_eff``.
     """
     if dt_tau is not None and dtheta_dtau is None:
         raise ValueError("dt_tau without dtheta_dtau in transient energy residual")
@@ -3259,14 +3265,16 @@ def energy_residual(
     advection = (uvw * grad_theta).sum(dim=1, keepdim=True) + 0.5 * (
         theta - theta_room
     ) * divergence
-    if alpha_eff.requires_grad:
-        alpha_grad = torch.autograd.grad(
+    if alpha_grad is not None:
+        alpha_gradient = alpha_grad
+    elif alpha_eff.requires_grad:
+        alpha_gradient = torch.autograd.grad(
             alpha_eff.sum(), coords, create_graph=True, retain_graph=True
         )[0]
     else:
-        alpha_grad = torch.zeros_like(coords)
+        alpha_gradient = torch.zeros_like(coords)
     diffusion = (
-        -(alpha_grad * grad_theta).sum(dim=1, keepdim=True) - alpha_eff * lap_theta
+        -(alpha_gradient * grad_theta).sum(dim=1, keepdim=True) - alpha_eff * lap_theta
     )
     residual = advection + diffusion
     if dt_tau is not None and dtheta_dtau is not None:
@@ -4089,10 +4097,15 @@ def frame_weight_rows(
     return torch.tanh(edge / float(delta_frame)).unsqueeze(1)
 
 
-def _effective_viscosity(
+def _effective_viscosities(
     field: Field, scales: Scales, nu_floor: float = 0.0
-) -> torch.Tensor:
-    """(N,1) dimensionless: laminar ``1/Re_0`` plus Chen & Xu's ``nu_t``.
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(nu_eff, alpha_eff) in ONE ``eddy_viscosity`` call.
+
+    ``nu_eff = max(1/Re_0, nu_floor) + nu_t`` and
+    ``alpha_eff = max(1/Re_0, nu_floor)/Pr_laminar + nu_t/Pr_turbulent``. The two diffusivities
+    share ``nu_t`` (and therefore its gradient: ``d alpha_eff/dx = (d nu_eff/dx)/Pr_turbulent``
+    because the laminar part is a constant), which is why the residual engine computes both once.
 
     ``nu_floor`` raises the laminar part for a stage that asks for it -- a continuation device for a
     stiff start, never a default. It is a change of PDE, not a numerical trick: the first review's
@@ -4109,25 +4122,25 @@ def _effective_viscosity(
         ),
         min=float(nu_floor),
     )
-    return laminar + turbulence
+    nu_eff = laminar + turbulence
+    alpha_eff = laminar / float(scales.pr_laminar) + turbulence / float(
+        scales.pr_turbulent
+    )
+    return nu_eff, alpha_eff
+
+
+def _effective_viscosity(
+    field: Field, scales: Scales, nu_floor: float = 0.0
+) -> torch.Tensor:
+    """(N, 1) dimensionless viscosity: laminar 1/Re_0 plus Chen & Xu's nu_t (gates and tests)."""
+    return _effective_viscosities(field, scales, nu_floor)[0]
 
 
 def _effective_diffusivity(
     field: Field, scales: Scales, nu_floor: float = 0.0
 ) -> torch.Tensor:
-    """(N, 1) alpha~_eff = max(1/Re_0, nu_floor)/Pr + nu~_t / Pr_t."""
-    turbulence = eddy_viscosity(
-        field.uvw, field.wall_distance, scales.h_room, scales.l_ref
-    )
-    laminar_nu = torch.clamp(
-        torch.as_tensor(
-            1.0 / scales.re_0, dtype=turbulence.dtype, device=turbulence.device
-        ),
-        min=float(nu_floor),
-    )
-    return laminar_nu / float(scales.pr_laminar) + turbulence / float(
-        scales.pr_turbulent
-    )
+    """(N, 1) alpha_eff = max(1/Re_0, nu_floor)/Pr_laminar + nu_t / Pr_turbulent."""
+    return _effective_viscosities(field, scales, nu_floor)[1]
 
 
 def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
@@ -4201,16 +4214,26 @@ def interior_residuals(
     """
     dt_tau = 1.0 if transient else None
     interior = evaluate(model, mask_module, features, scales, transient)
-    alpha_eff = _effective_diffusivity(interior, scales, stage.nu_floor)
+    nu_eff, alpha_eff = _effective_viscosities(interior, scales, stage.nu_floor)
+    if nu_eff.requires_grad:
+        nu_grad = torch.autograd.grad(
+            nu_eff.sum(),
+            interior.coords,
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+    else:
+        nu_grad = torch.zeros_like(interior.coords)
     mom = momentum_residual(
         interior.uvw,
         interior.pressure,
         interior.coords,
-        _effective_viscosity(interior, scales, stage.nu_floor),
+        nu_eff,
         dt_tau=dt_tau,
         du_dtau=interior.du_dtau,
         jac=interior.jacobian,
         lap=interior.laplacian,
+        nu_grad=nu_grad,
         theta=interior.theta,
         theta_room=interior.theta_room,
         ri_0=scales.ri_0,
@@ -4230,6 +4253,7 @@ def interior_residuals(
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
+            alpha_grad=nu_grad / float(scales.pr_turbulent),
         ),
     }
 
