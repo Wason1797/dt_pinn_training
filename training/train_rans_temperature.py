@@ -128,9 +128,12 @@ class RunConfig:
     # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
     # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
-    # v10: width 320 x 5 layers, single graph at the fine budget (8 800 points) on the 42 GB M5
-    # (peak RSS and s/step recorded in the benchmark commit). chunks = 1 restores the exact
-    # full-batch causal weights (accumulate_step's chunk-local note).
+    # v10: width 320 x 5 layers, single graph at the fine budget (8 800 points). Measured
+    # 2026-12-23 on the 192x128x64 grid (32 GB M1 Pro, MPS, --max-iters 30, tag rans_v10_bench):
+    # peak memory footprint 21.95 GB (/usr/bin/time -l), 0 swaps, stage 1-2 2.3-2.5 s/step,
+    # stages 3-4 (fine budget + 1 320 RAR anchors) 4.5-6.1 s/step, 120 steps in 405 s. It fits
+    # the 42 GB M5 and this 32 GB machine. chunks = 1 restores the exact full-batch causal
+    # weights (accumulate_step's chunk-local note); 2 stays the fallback if a machine swaps.
     interior_chunks: int = 1
     # optimisation
     lr: float = 3e-4  # stages 2-4
