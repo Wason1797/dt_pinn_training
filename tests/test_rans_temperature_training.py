@@ -851,3 +851,11 @@ def test_the_causal_floor_warning_threshold_is_named_and_twenty_times_log_every(
     assert CAUSAL_WEIGHT_FLOOR == 0.15
     assert CAUSAL_FLOOR_WARNING_STEPS == 200
     assert CAUSAL_FLOOR_WARNING_STEPS >= 20 * RunConfig().log_every
+
+
+def test_the_structurally_zero_sealed_term_is_not_a_balancer_key():
+    from training.train_rans_temperature import BALANCED_KEYS, LOSS_KEYS
+
+    assert "sealed" not in BALANCED_KEYS
+    assert set(BALANCED_KEYS) == set(LOSS_KEYS) - {"sealed"}
+    assert len(BALANCED_KEYS) == 12

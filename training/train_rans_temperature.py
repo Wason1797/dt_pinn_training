@@ -3568,6 +3568,15 @@ Weights = Mapping[LossKey, float]
 TermValues = Dict[LossKey, float]
 TermTensors = Mapping[LossKey, "torch.Tensor"]
 
+BALANCED_KEYS: Tuple[LossKey, ...] = tuple(key for key in LOSS_KEYS if key != "sealed")
+"""Every loss term except ``sealed``.
+
+``sealed`` is 0.0e+00 on every logged step: the exact-pane cap in ``FluidMask.wall_distance``
+holds the two closed panes still structurally, so the term only consumed a balancer weight
+(0.11-0.31 on rans_dynamic_1). It stays in the log and the CSV as the A2 cross-check, weighted
+by zero: ``_weighted_loss`` reads ``weights.get("sealed", 0.0)``.
+"""
+
 
 class Residuals(TypedDict, total=False):
     """One step's raw residuals, in the shapes the reductions need.
@@ -6508,7 +6517,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         if index < stage_index:
             continue
         active_stage = index
-        keys: List[LossKey] = list(LOSS_KEYS)
+        keys: List[LossKey] = list(BALANCED_KEYS)
 
         def score_points(points: np.ndarray) -> np.ndarray:
             """Mean (|R_cont| + sum_i |R_mom,i| + |R_en|) over mu cases at RAR_SCORE_TIMES_S.
