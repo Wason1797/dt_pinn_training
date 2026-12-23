@@ -108,10 +108,15 @@ class RunConfig:
     # (recommended max 26.8 GB), so +2.5 % for the 250 extra bulk points is ~20.4 GB; 12 800 in one
     # graph peaks at 25 GB and thrashes to 9.7 s. The old 6 400 in 4 chunks of 1 600 was 3.2 GB and
     # 3.6 s/step at half the points.
-    # 8,800 interior points (coarse 5,280): measured on the 32 GB M1 Pro (MPS) production grid with
-    # interior_chunks=1, 10,250 points peaked at 27.7 GB process footprint and 9,000 points still
-    # peaked at 27.7 GB, above the 26.8 GB recommended MPS limit; 8,800 peaks at 25.4 GB (a clean
-    # allocator step below the limit) without chunking.
+    # 8,800 interior points (coarse 5,280): measured on the 32 GB M1 Pro (MPS) production grid at
+    # width 256 with interior_chunks=1, 10,250 points peaked at 27.7 GB process footprint, above the
+    # 26.8 GB recommended MPS limit; 8,800 peaked at 25.4 GB. At the v9 width 384 that single
+    # graph no longer fits: measured 2026-12-23 on the 192x128x64 lattice, chunks 1 runs the
+    # coarse stages at 3.7-4.0 s/step but the first fine stage (8,800 points) pushed the 32 GB
+    # machine into swap (2.9 GB swapped, >35 s/step, no step completed in 4 min); chunks 2 peaked
+    # at 19.1 GB (peak memory footprint, /usr/bin/time -l) with 4.2-4.6 s/step coarse and
+    # ~6.2 s/step fine. Hence the default below is 2: causal weights are chunk-local
+    # (accumulate_step's docstring records it) and that is accepted for the ~1.67x smaller graph.
     points_interior: int = 8_800
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
@@ -119,10 +124,10 @@ class RunConfig:
     # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
     # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
-    # one graph per step: measured on the 32 GB M1 Pro (MPS) production grid, reducing the interior
-    # budget to 8,800 points keeps the single-graph Stage 3 step under the 26.8 GB recommended limit
-    # and is faster than splitting into two chunks.
-    interior_chunks: int = 1
+    # v9 width 384: 2 chunks, not 1 -- see the measured note above. 20 000 steps projected at the
+    # measured step costs: 8 000*4.5 + 4 000*4.3 + 2 * 4 000*6.2 = ~103 600 s = ~29 h
+    # (measured on the 32 GB M1 Pro; peak footprint 19.1 GB leaves room on a 42 GB machine).
+    interior_chunks: int = 2
     # optimisation
     lr: float = 3e-4  # stages 2-4
     lr_window1: float = 5e-4  # stage 1
@@ -246,8 +251,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     parser.add_argument(
         "--interior-chunks",
         type=int,
-        default=1,
-        help="split interior autograd graph into N chunks (default 1; use 2 only if memory is tight)",
+        default=2,
+        help="split interior autograd graph into N chunks (default 2, measured at 19 GB peak on the 192x128x64 grid; 1 thrashed the 32 GB machine in the fine stages)",
     )
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument(
