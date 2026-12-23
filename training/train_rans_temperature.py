@@ -1085,6 +1085,14 @@ STAGE_SNAPSHOT_S: Tuple[float, ...] = (15.0, 75.0, 300.0, 300.0)
 PROGRESS_TIMES_S: Tuple[float, ...] = (0.0, 10.0, 300.0)
 # RAR scores the pool at the end of window 1 and at the steady instant.
 RAR_SCORE_TIMES_S: Tuple[float, ...] = (15.0, 300.0)
+# Causal time weighting of the interior PDE terms (Wang et al.): the residual of a later time bin is
+# weighted by exp(-epsilon * sum of the earlier bins' losses / the mean over POPULATED bins). The
+# division makes epsilon dimensionless -- the residuals here are mean squares of order 1e-4, where a
+# bare exp(-0.5 * 0.01) would be 0.995 and the weighting a no-op -- and it must average over the
+# populated bins only: stage 1 samples s in [0, 0.337], so 10 of the 16 bins are empty there, and a
+# mean over all 16 would divide the scale by 0.375 and multiply epsilon by 2.67 in stage 1 alone.
+CAUSAL_BINS = 16
+CAUSAL_EPSILON_BY_STAGE: Tuple[float, ...] = (0.5, 2.0, 5.0, 5.0)
 
 
 @overload
@@ -1868,6 +1876,8 @@ def write_manifest(geometry: Geometry, scales: Scales, path: Path) -> None:
             "log_time_t0_s": float(LOG_TIME_T0_S),
             "ramp_time_s": float(RAMP_TIME_S),
         },
+        "causal_bins": CAUSAL_BINS,
+        "causal_epsilon_by_stage": [float(value) for value in CAUSAL_EPSILON_BY_STAGE],
         "stage_time_mix": [
             [
                 {"low_s": row[0], "high_s": row[1], "share": row[2], "power": row[3]}
@@ -3348,6 +3358,9 @@ class Stage:
     nu_floor: float = (
         0.0  # dimensionless floor on the laminar part; 0.0 is the unmodified PDE
     )
+    causal_epsilon: float = (
+        0.0  # causal time-weight sharpness; 0 disables the weighting
+    )
 
 
 LossKey = Literal[
@@ -3522,12 +3535,14 @@ class StepRow(TypedDict, total=False):
     slab_flux: float
     door_flux: float
     sealed: float
+    min_w_causal: float
 
 
 def _step_row(
     total: float,
     values: TermValues,
     weights_after: TermValues | None = None,
+    min_w_causal: float = 1.0,
 ) -> StepRow:
     """Build the log row from the detached term values. One place, so the keys cannot drift."""
     row = StepRow(loss=total)
@@ -3535,10 +3550,16 @@ def _step_row(
         row[key] = value
     if weights_after is not None:
         row["weights_after"] = weights_after
+    row["min_w_causal"] = float(min_w_causal)
     return row
 
 
-def scalar_losses(residuals: Residuals, window_scale: float = 1.0) -> TermTensors:
+def scalar_losses(
+    residuals: Residuals,
+    window_scale: float = 1.0,
+    time_s: torch.Tensor | None = None,
+    causal_epsilon: float = 0.0,
+) -> TermTensors:
     """The thirteen numbers the optimiser sees, with stable keys.
 
     Momentum and continuity are mean squares; the boundary terms are the mean L1 norm over the
@@ -3548,19 +3569,31 @@ def scalar_losses(residuals: Residuals, window_scale: float = 1.0) -> TermTensor
     ``sealed`` is the two closed end panels, whose target is zero velocity. It is a term of its own
     because the mask cannot be relied on to hold them: its mean over a sealed pane is 0.02 at
     96x64x32 but 0.23 at 128x96x48, so the panes are told to be still rather than assumed still.
+
+    With ``time_s`` (the interior rows' network time s) and ``causal_epsilon > 0`` the five interior
+    PDE terms are causally time-weighted by ``causal_time_weights``; ``epsilon = 0`` (or no
+    ``time_s``) reproduces the unweighted means bit-for-bit.
     """
+
+    def interior_mean(squared: torch.Tensor) -> torch.Tensor:
+        """Mean square over the points, causally weighted by s when epsilon > 0."""
+        if time_s is None or float(causal_epsilon) <= 0.0:
+            return squared.mean()
+        weights, _ = causal_time_weights(squared, time_s, float(causal_epsilon))
+        return (weights * squared.reshape(-1)).sum() / weights.sum().clamp_min(1e-20)
+
     momentum = residuals.get("momentum")
     losses: TermTensors = {}
     if momentum is not None:
-        losses["momentum_x"] = momentum[:, 0].pow(2).mean()
-        losses["momentum_y"] = momentum[:, 1].pow(2).mean()
-        losses["momentum_z"] = momentum[:, 2].pow(2).mean()
+        losses["momentum_x"] = interior_mean(momentum[:, 0].pow(2))
+        losses["momentum_y"] = interior_mean(momentum[:, 1].pow(2))
+        losses["momentum_z"] = interior_mean(momentum[:, 2].pow(2))
     # the boundary terms are absent when this is called on an interior chunk alone, which is how
     # accumulate_step keeps the memory of one chunk while summing to the full-batch gradient
     if "continuity" in residuals:
-        losses["continuity"] = residuals["continuity"].pow(2).mean()
+        losses["continuity"] = interior_mean(residuals["continuity"].pow(2))
     if "energy" in residuals:
-        losses["energy"] = residuals["energy"].pow(2).mean()
+        losses["energy"] = interior_mean(residuals["energy"].pow(2))
     if "windows" in residuals:
         # Squared, not L1. Measured in stage 4: `windows` fell 1.3x in 2 000 steps while the squared
         # terms fell 14-21x, because an L1 gradient has magnitude 1 whether an inlet is 0.05 or
@@ -3586,6 +3619,60 @@ def scalar_losses(residuals: Residuals, window_scale: float = 1.0) -> TermTensor
     if "sealed" in residuals:
         losses["sealed"] = residuals["sealed"].abs().sum(dim=1).mean()
     return losses
+
+
+def causal_bin_weights(
+    bin_losses: torch.Tensor, epsilon: float, populated: torch.Tensor | None = None
+) -> torch.Tensor:
+    """(M,) detached w_m = exp(-epsilon * sum_{k < m} L_k / mean_{populated}(L)); w_0 = 1."""
+    detached = bin_losses.detach()
+    if populated is None:
+        scale = detached.mean().clamp_min(1e-20)
+    else:
+        present = populated.to(detached.device).bool()
+        if bool(present.any()):
+            scale = detached[present].mean().clamp_min(1e-20)
+        else:
+            scale = detached.new_full((), 1e-20)
+    shifted = torch.zeros_like(detached)
+    shifted[1:] = torch.cumsum(detached[:-1], dim=0)
+    return torch.exp(-float(epsilon) * shifted / scale).detach()
+
+
+def causal_time_weights(
+    squared: torch.Tensor, s_values: torch.Tensor, epsilon: float
+) -> Tuple[torch.Tensor, float]:
+    """(N,) per-point squared residual + (N,) s -> (per-point weights, smallest populated-bin weight)."""
+    values = squared.reshape(-1)
+    bins = (
+        (s_values.detach().reshape(-1) * CAUSAL_BINS).long().clamp(0, CAUSAL_BINS - 1)
+    )
+    counts = torch.bincount(bins, minlength=CAUSAL_BINS).to(values.dtype)
+    sums = torch.zeros(CAUSAL_BINS, dtype=values.dtype, device=values.device)
+    sums.scatter_add_(0, bins, values.detach())
+    populated = counts > 0
+    weights = causal_bin_weights(
+        sums / counts.clamp_min(1.0), epsilon, populated=populated
+    )
+    smallest = float(weights[populated].min()) if bool(populated.any()) else 1.0
+    return weights[bins], smallest
+
+
+def causal_min_weight(
+    residuals: Residuals, s_values: torch.Tensor, epsilon: float
+) -> float:
+    """Smallest causal weight over the populated bins, across the five interior PDE terms."""
+    squared = []
+    momentum = residuals.get("momentum")
+    if momentum is not None:
+        squared.extend(momentum[:, i].pow(2) for i in range(3))
+    for key in ("continuity", "energy"):
+        value = residuals.get(key)
+        if value is not None:
+            squared.append(value.reshape(-1).pow(2))
+    if not squared:
+        return 1.0
+    return min(causal_time_weights(item, s_values, epsilon)[1] for item in squared)
 
 
 BalancerKey = TypeVar("BalancerKey")
@@ -4123,18 +4210,29 @@ def training_step(
     This is the whole batch in one graph. ``accumulate_step`` is the memory-bounded equivalent and
     produces the same gradient; use it for anything larger than a few thousand interior points.
     """
+    interior = interior_residuals(model, mask_module, batch.interior, scales, stage)
     residuals: Residuals = {
-        **interior_residuals(model, mask_module, batch.interior, scales, stage),
+        **interior,
         **boundary_residuals(model, mask_module, batch, scales, stage),
     }
     window_scale = (scales.u_ref / scales.u_max) ** 2
-    terms = scalar_losses(residuals, window_scale=window_scale)
+    terms = scalar_losses(
+        residuals,
+        window_scale=window_scale,
+        time_s=batch.interior[:, 3],
+        causal_epsilon=stage.causal_epsilon,
+    )
     total = _weighted_loss(terms, weights)
     values: TermValues = {key: float(value.detach()) for key, value in terms.items()}
     next_weights = balancer.update(
         {key: value.detach() for key, value in terms.items()}
     )
-    return total, _step_row(float(total.detach()), values, next_weights)
+    min_weight = (
+        causal_min_weight(interior, batch.interior[:, 3], stage.causal_epsilon)
+        if stage.causal_epsilon > 0.0
+        else 1.0
+    )
+    return total, _step_row(float(total.detach()), values, next_weights, min_weight)
 
 
 def accumulate_step(
@@ -4156,6 +4254,11 @@ def accumulate_step(
 
     The caller owns ``optimiser.zero_grad()``; this function only calls ``backward()``. Returns
     ``(total, row, next_weights)`` -- the weights come out separately because ``row`` holds floats.
+
+    With ``stage.causal_epsilon > 0`` the five interior terms are weighted by causal bin weights
+    computed from each chunk's own residuals, so the exact full-batch identity below holds for the
+    unweighted terms and for the boundary terms only; the weighted interior sum is exact at
+    ``chunks == 1``. The weights are detached constants per chunk.
     """
     total_points = int(len(batch.interior))
     chunk_size = max(1, int(round(total_points / max(1, chunks))))
@@ -4165,13 +4268,22 @@ def accumulate_step(
     # GPU idle between each one. 18.2 % of a production step was this bucket, measured in T3.1.
     total = torch.zeros((), dtype=batch.interior.dtype, device=batch.interior.device)
     window_scale = (scales.u_ref / scales.u_max) ** 2
+    smallest_weight = 1.0
     for start in range(0, total_points, chunk_size):
         piece = batch.interior[start : start + chunk_size]
         share = len(piece) / total_points
+        chunk_residuals = interior_residuals(model, mask_module, piece, scales, stage)
         terms = scalar_losses(
-            interior_residuals(model, mask_module, piece, scales, stage),
+            chunk_residuals,
             window_scale=window_scale,
+            time_s=piece[:, 3],
+            causal_epsilon=stage.causal_epsilon,
         )
+        if stage.causal_epsilon > 0.0:
+            smallest_weight = min(
+                smallest_weight,
+                causal_min_weight(chunk_residuals, piece[:, 3], stage.causal_epsilon),
+            )
         chunk_loss = _weighted_loss(terms, weights)
         (chunk_loss * share).backward()
         total = total + chunk_loss.detach() * share
@@ -4207,7 +4319,7 @@ def accumulate_step(
     )
     return (
         float(total),
-        _step_row(float(total), terms_total, next_weights),
+        _step_row(float(total), terms_total, next_weights, smallest_weight),
         next_weights,
     )
 
@@ -4288,6 +4400,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
                 parameterised=True,
                 points=budget,
                 nu_floor=float(floors[index]),
+                causal_epsilon=float(CAUSAL_EPSILON_BY_STAGE[index]),
             )
         )
     return stages
@@ -6016,7 +6129,16 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     history_path = run_dir / "loss_history.csv"
     header = (
-        ["iteration", "stage", "window", "seconds", "lr", "total", "stage_start"]
+        [
+            "iteration",
+            "stage",
+            "window",
+            "seconds",
+            "lr",
+            "total",
+            "stage_start",
+            "min_w_causal",
+        ]
         + [f"L_{key}" for key in LOSS_KEYS]
         + [f"w_{key}" for key in LOSS_KEYS]
     )
@@ -6371,7 +6493,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     "Stage %d %s | %d/%d | total %.3e | momx %.1e momy %.1e momz %.1e | "
                     "cont %.1e en %.1e | win %.1e wint %.1e door %.1e wallt %.1e "
                     "seal %.1e flux %.1e slab %.1e dflux %.1e | "
-                    "lr %.2e | %.2f s/step | ETA %s",
+                    "lr %.2e minw %.2f | %.2f s/step | ETA %s",
                     index + 1,
                     stage.label,
                     step + 1,
@@ -6391,6 +6513,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                     row.get("slab_flux", 0.0),
                     row.get("door_flux", 0.0),
                     scheduler.get_last_lr()[0],
+                    row.get("min_w_causal", 1.0),
                     rate,
                     time.strftime(
                         "%Hh%M", time.gmtime(rate * (stage.iterations - step - 1))
@@ -6408,6 +6531,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                             f"{scheduler.get_last_lr()[0]:.3e}",
                             f"{row['loss']:.6e}",
                             int(step == 0),
+                            f"{row.get('min_w_causal', 1.0):.4f}",
                         ]
                         + [f"{row.get(key, 0.0):.6e}" for key in LOSS_KEYS]
                         + [f"{weights.get(key, 0.0):.4f}" for key in LOSS_KEYS]
