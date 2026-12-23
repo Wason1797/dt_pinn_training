@@ -3498,9 +3498,10 @@ class AuditNumbers(TypedDict):
     A14_thermal_response: (
         float  # RMS(theta - theta_room) at mu=0.5, theta_in=0, theta_room=0.5
     )
-    A15_t0_max_speed_ms: (
-        float  # m/s at s = 0 (t = 0), SNAPSHOT_PARAMS; the gate makes it 0.0
+    A15_t0_inlet_ratio: (
+        float  # measured aperture speed at s = 0 over the imposed, like A7
     )
+    A15_t0_flux_ratio: float  # Q_door / Q_win at s = 0, like A1 (nan when no inflow)
     A15_t10_to_t300_cooling_ratio: float  # (T(0) - T(10 s)) / (T(0) - T(300 s)) of the interior mean; 1 = collapsed
 
 
@@ -5246,7 +5247,8 @@ def audit_field(
     A6 sensitivity    field change between mu_k = 0.2 and mu_k = 1 on inlet k alone
     A7 jet momentum   flux-weighted mean speed at each inlet, divided by c_k
     A8 door split     share of Q_out through each door, and its spread over 20 random mu
-    A15 transient     max speed at t = 0 (must be 0 by the gate) and the fraction of the room-mean
+    A15 transient     at t = 0 (s = 0) the inlet delivery and the door/win ratio of the
+                      potential-flow IC (measured like A7/A1), then the fraction of the room-mean
                       T(0) -> T(300 s) change already present at t = 10 s, at SNAPSHOT_PARAMS
 
     No reference data is involved: this bounds what the field *is*, and makes no claim about what
@@ -5566,12 +5568,14 @@ def audit_field(
         model, mask_module, scales, grid, fluid
     )["theta_deviation_noniso"]
 
-    # ---- A15 transient: the hard gate must hold at t = 0 and the field must still be moving at
-    # 10 s. SNAPSHOT_PARAMS is the non-isothermal room the progress figure and the .vtu snapshots
-    # use (mu 0.3, 16 C inlet, 22 C room); the three instants go through global_time_s like every
-    # other consumer. The ratio is the share of the room-mean T(0) -> T(300 s) change already
-    # present at 10 s: 1.0 means 10 s equals 300 s (the transient collapsed), 0.0 means 10 s still
-    # equals t = 0 (frozen); nan when the room mean does not move between 0 and 300 s at all.
+    # ---- A15 transient: at t = 0 the field is the potential-flow IC, so its inlet delivery and
+    # door/win ratio are measured here (not a structural zero: the basis is a lattice field and the
+    # BC is imposed at face centres, so they differ by the discretisation error), and the field
+    # must still be moving at 10 s. SNAPSHOT_PARAMS is the non-isothermal room the progress figure
+    # and the .vtu snapshots use (mu 0.3, 16 C inlet, 22 C room); the three instants go through
+    # global_time_s like every other consumer. The ratio is the share of the room-mean
+    # T(0) -> T(300 s) change already present at 10 s: 1.0 means 10 s equals 300 s (the transient
+    # collapsed), 0.0 means 10 s still equals t = 0 (frozen); nan when the room mean does not move.
     snapshot_rows = np.repeat(SNAPSHOT_PARAMS, len(interior_points), axis=0)
     at_t0 = field_at(
         interior_points, snapshot_rows, float(global_time_s(np.asarray(0.0)))
@@ -5580,9 +5584,6 @@ def audit_field(
         interior_points, snapshot_rows, float(global_time_s(np.asarray(10.0)))
     )
     at_t300 = field_at(interior_points, snapshot_rows, 1.0)
-    numbers["A15_t0_max_speed_ms"] = float(
-        np.linalg.norm(at_t0.uvw.detach().cpu().numpy(), axis=1).max() * scales.u_ref
-    )
     mean_t = [
         float(scales.t_min + scales.t_span * field.theta.detach().cpu().numpy().mean())
         for field in (at_t0, at_t10, at_t300)
@@ -5590,6 +5591,27 @@ def audit_field(
     swing = mean_t[0] - mean_t[2]
     numbers["A15_t10_to_t300_cooling_ratio"] = (
         (mean_t[0] - mean_t[1]) / swing if abs(swing) > 1e-9 else float("nan")
+    )
+    t0_rows = np.repeat(half, samples, axis=0)
+    t0_inflow = 0.0
+    t0_outflow = 0.0
+    t0_inlet_ratios = []
+    for patch in list(geometry.inlets) + list(geometry.doors):
+        points = sample_patch(patch, samples, rng)
+        field = field_at(points, t0_rows, 0.0)
+        normal = patch.outward_normal if patch.kind == "outlet" else patch.inward_normal
+        mean_normal = float((field.uvw.detach().cpu().numpy() @ normal).mean())
+        flux = mean_normal * patch.area
+        if patch.kind == "outlet":
+            t0_outflow += flux
+        else:
+            t0_inflow += flux
+            frame = frame_weight(points, patch, scales.delta_frame).ravel()
+            imposed = 0.5 * (scales.u_max / scales.u_ref) * float(frame.mean())
+            t0_inlet_ratios.append(mean_normal / max(imposed, 1e-12))
+    numbers["A15_t0_inlet_ratio"] = float(np.mean(t0_inlet_ratios))
+    numbers["A15_t0_flux_ratio"] = (
+        float(t0_outflow / t0_inflow) if t0_inflow else float("nan")
     )
 
     return AuditNumbers(
@@ -5617,7 +5639,8 @@ def audit_field(
         A12_isothermal_theta_dev=numbers["A12_isothermal_theta_dev"],
         A13_buoyancy_delta_w_ms=numbers["A13_buoyancy_delta_w_ms"],
         A14_thermal_response=numbers["A14_thermal_response"],
-        A15_t0_max_speed_ms=numbers["A15_t0_max_speed_ms"],
+        A15_t0_inlet_ratio=numbers["A15_t0_inlet_ratio"],
+        A15_t0_flux_ratio=numbers["A15_t0_flux_ratio"],
         A15_t10_to_t300_cooling_ratio=numbers["A15_t10_to_t300_cooling_ratio"],
     )
 
@@ -5776,7 +5799,8 @@ def summarise_audit(numbers: AuditNumbers) -> Dict[str, float]:
         "A12_isothermal_theta_dev": round(numbers["A12_isothermal_theta_dev"], 4),
         "A13_buoyancy_delta_w_ms": round(numbers["A13_buoyancy_delta_w_ms"], 4),
         "A14_thermal_response": round(numbers["A14_thermal_response"], 4),
-        "A15_t0_max_speed_ms": round(numbers["A15_t0_max_speed_ms"], 6),
+        "A15_t0_inlet_ratio": round(numbers["A15_t0_inlet_ratio"], 4),
+        "A15_t0_flux_ratio": round(numbers["A15_t0_flux_ratio"], 4),
         "A15_t10_to_t300_cooling_ratio": round(
             numbers["A15_t10_to_t300_cooling_ratio"], 4
         ),

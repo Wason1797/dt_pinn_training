@@ -269,16 +269,40 @@ def test_audit_reports_the_thermal_numbers():
         "A12_isothermal_theta_dev",
         "A13_buoyancy_delta_w_ms",
         "A14_thermal_response",
-        "A15_t0_max_speed_ms",
+        "A15_t0_inlet_ratio",
         "A15_t10_to_t300_cooling_ratio",
     ):
         assert key in numbers, key
         assert numbers[key] == numbers[key]
-    # the hard gate makes the t = 0 field exactly at rest, so the audit's A15 reads 0.0 exactly
-    assert numbers["A15_t0_max_speed_ms"] == 0.0
+    # a mask without a potential basis has u(s = 0) = 0, so the measured inlet delivery at t = 0 is
+    # exactly zero; its flux ratio is the gate's nan branch (no inflow to divide by)
+    assert numbers["A15_t0_inlet_ratio"] == 0.0
+    assert numbers["A15_t0_flux_ratio"] != numbers["A15_t0_flux_ratio"]
     # an untrained model already moves between t = 0 and t = 10 s (g_t = 1 by then), so the ratio
     # is a real number, not the nan of a room whose mean never moves
     assert -10.0 <= numbers["A15_t10_to_t300_cooling_ratio"] <= 10.0
+
+
+def test_the_t0_potential_gates_measure_the_inlet_delivery():
+    geometry, scales, grids, fluid = _scene()
+    torch.manual_seed(0)
+    net = FourierMLP(n_f=8, width=16, layers=2).to(
+        torch.float32
+    )  # velocity head zero-init
+    # a uniform -y flow in every window basis: with mu = 0.5 on all six, u_pot = 6 * 0.5 * 0.4 = 1.2
+    # toward the doors, so u(0) = ell * u_pot and the inlet delivery is a real, non-zero number
+    basis = np.zeros((6, *grids.mask.dims, 3), dtype=np.float32)
+    basis[..., 1] = -0.4
+    mask = FluidMask(
+        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
+    )
+    numbers = audit_field(
+        net, mask, scales, geometry, grids.mask, fluid, RunConfig(), samples=200
+    )
+    assert (
+        numbers["A15_t0_inlet_ratio"] > 1.0
+    )  # ~1.2 * ell / 0.18: measured, not a structural 0/1
+    assert 0.05 < numbers["A15_t0_flux_ratio"] < 5.0
 
 
 def test_thermal_run_config_defaults_and_cli_overrides():
