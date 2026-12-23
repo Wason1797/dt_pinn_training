@@ -46,7 +46,6 @@ from training.train_rans_temperature import (
     eddy_viscosity,
     fluid_seeds,
     fluid_voxels,
-    global_time_s,
     load_checkpoint,
     load_geometry,
     load_grids,
@@ -708,7 +707,6 @@ def scales_from_payload(payload: Mapping[str, object]) -> Scales:
         re_0=float(saved["re_0"]),
         u_max=float(saved["u_max"]),
         window_edges=tuple(float(value) for value in saved["window_edges"]),
-        d_tau=tuple(float(value) for value in saved["d_tau"]),
         h_room=float(saved["h_room"]),
         delta_wall=float(saved["delta_wall"]),
         delta_frame=float(saved["delta_frame"]),
@@ -754,42 +752,23 @@ class FrozenFlowBackbone:
         mu: torch.Tensor,
         theta_in: torch.Tensor,
         theta_room: torch.Tensor,
-        tau_tilde: torch.Tensor | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-        """(N,3) x-tilde + (N,6) mu + (N,1) theta_in + (N,1) theta_room + scalar tau ->
+        """(N,3) x-tilde + (N,6) mu + (N,1) theta_in + (N,1) theta_room ->
 
-        detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1))``. ``tau_tilde`` is the scalar
-        model's time (t / HORIZON_S, shape (N, 1) or length-1); the flow network's time column is
-        ``global_time_s(t)``, so the backbone is evaluated at the same physical instant. ``None``
-        evaluates the steady field at t = HORIZON_S (s = 1).
+        detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1))``. The flow model is steady:
+        the scalar model alone owns time.
         """
-        n = x_tilde.shape[0]
         dtype, device = x_tilde.dtype, x_tilde.device
-        if tau_tilde is None:
-            time_column = torch.ones((n, 1), device=device, dtype=dtype)
-        else:
-            seconds = (
-                float(HORIZON_S)
-                * tau_tilde.detach().to(device=device, dtype=dtype).reshape(-1, 1)
-            ).clamp(0.0, float(HORIZON_S))
-            # a scalar / length-1 tau is one instant shared by every row; broadcast it so
-            # cat(..., dim=-1) never sees a (1, 1) column against (n, 3)
-            if seconds.shape[0] == 1 and n > 1:
-                seconds = seconds.expand(n, 1)
-            time_column = global_time_s(seconds)
         mu = mu.to(device=device, dtype=dtype)
         theta_in = theta_in.to(device=device, dtype=dtype)
         theta_room = theta_room.to(device=device, dtype=dtype)
-        features = torch.cat(
-            [x_tilde.detach(), time_column, mu, theta_in, theta_room], dim=-1
-        )
+        features = torch.cat([x_tilde.detach(), mu, theta_in, theta_room], dim=-1)
         with torch.enable_grad():
             field = evaluate_flow(
                 self.model,
                 self.mask_module,
                 features,
                 self.scales,
-                transient=False,
                 need_jacobian=True,
                 need_laplacian=False,
             )
@@ -1593,9 +1572,7 @@ def interior_residuals_for_scenario(
     mu = setup.window_mus[index].unsqueeze(0).expand(n, -1)
     theta_in = setup.theta_in[index].expand(n, 1)
     theta_room = setup.theta_room[index].expand(n, 1)
-    u_flow, nu_t, shear = flow.query(
-        x_tilde, mu, theta_in, theta_room, tau_tilde=tau_leaf
-    )
+    u_flow, nu_t, shear = flow.query(x_tilde, mu, theta_in, theta_room)
     n_people = setup.n_people[index].expand(n, 1)
     d_parallel = effective_diffusivity_parallel(nu_t, n_people)
     tv = virtual_temp_kelvin(pred[:, 2:3], pred[:, 1:2])
@@ -1704,7 +1681,6 @@ def compute_loss_terms(
             mu_w,
             setup.theta_in[index].expand(n_w, 1),
             setup.theta_room[index].expand(n_w, 1),
-            tau_tilde=tau_w,
         )
         inlet_normals = batch.inlet_normals.to(dtype=dtype, device=device)
         normals_w = inlet_normals.repeat_interleave(cfg.points_per_window, dim=0)
@@ -1759,7 +1735,6 @@ def compute_loss_terms(
             setup.window_mus[index].unsqueeze(0).expand(n_wall, -1),
             setup.theta_in[index].expand(n_wall, 1),
             setup.theta_room[index].expand(n_wall, 1),
-            tau_tilde=tau_wall,
         )
         d_par_wall = effective_diffusivity_parallel(
             nu_wall, setup.n_people[index].expand(n_wall, 1)
@@ -1810,7 +1785,6 @@ def compute_loss_terms(
             mu_g,
             setup.theta_in[index].expand(n_wg, 1),
             setup.theta_room[index].expand(n_wg, 1),
-            tau_tilde=batch.bulk_tau[index].expand(n_wg, 1),
         )
         normals_g = inlet_normals.repeat_interleave(cfg.global_patch_points, dim=0)
         u_in_g = (
@@ -2051,7 +2025,6 @@ def scales_dict(scales: Scales) -> dict[str, object]:
         "re_0": float(scales.re_0),
         "u_max": float(scales.u_max),
         "window_edges": list(scales.window_edges),
-        "d_tau": list(scales.d_tau),
         "h_room": float(scales.h_room),
         "delta_wall": float(scales.delta_wall),
         "delta_frame": float(scales.delta_frame),

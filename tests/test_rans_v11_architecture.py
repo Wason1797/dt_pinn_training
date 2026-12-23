@@ -1,4 +1,4 @@
-"""v10 network: fixed two-band Gaussian RFF, SiLU trunk, 5 x 320, 636 745 parameters."""
+"""v11 network: fixed two-band Gaussian RFF, SiLU trunk, 5 x 320, 636 169 parameters."""
 
 from __future__ import annotations
 
@@ -13,13 +13,13 @@ from training.train_rans_temperature import (
 )
 
 
-def test_the_default_v10_network_is_a_5x320_msrff_silu_trunk():
+def test_the_default_v11_network_is_a_5x320_msrff_silu_trunk():
     torch.manual_seed(0)
     net = FourierMLP()
-    assert MODEL_ARCH == "fourier_mlp_v10_msrff_silu"
+    assert MODEL_ARCH == "fourier_mlp_v11_steady_msrff"
     assert (net.layers, net.width, net.n_f) == (5, 320, 128)
-    assert net.encoded_width == 2 * 128 + 7
-    assert rans_parameter_count(net) == 636_745
+    assert net.encoded_width == 2 * 128 + 6
+    assert rans_parameter_count(net) == 636_169
 
 
 def test_the_frequencies_are_a_fixed_seeded_two_band_gaussian_buffer():
@@ -50,7 +50,7 @@ def test_scales_must_be_positive_and_split_the_feature_budget():
         FourierMLP(n_f=2, width=16, layers=2, fourier_scales=(1.0, 4.0, 8.0))
 
 
-def test_run_config_defaults_are_the_v10_architecture_and_one_chunk():
+def test_run_config_defaults_are_the_v11_architecture_and_one_chunk():
     cfg = RunConfig()
     assert (cfg.n_f, cfg.width, cfg.layers) == (128, 320, 5)
     assert cfg.fourier_scales == (1.0, 4.0)
@@ -72,11 +72,12 @@ def test_a_checkpoint_round_trips_fourier_scales(tmp_path):
     mask = FluidMask(grids.mask, 0.12)
     model = FourierMLP(n_f=8, width=16, layers=2, fourier_scales=(1.0, 4.0))
     path = save_checkpoint(
-        tmp_path / "v10.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+        tmp_path / "v11.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
     )
     loaded, _, _, payload = load_checkpoint(path, device="cpu")
     assert tuple(loaded.fourier_scales) == (1.0, 4.0)
     assert payload["model_shape"]["fourier_scales"] == [1.0, 4.0]
+    assert payload["model_shape"]["in_features"] == 11
     assert torch.equal(loaded.frequencies, model.frequencies)
 
 
@@ -94,19 +95,18 @@ def test_warm_start_refuses_a_different_fourier_scales_tuple(tmp_path):
     mask = FluidMask(grids.mask, 0.12)
     model = FourierMLP(n_f=8, width=16, layers=2, fourier_scales=(1.0, 4.0))
     path = save_checkpoint(
-        tmp_path / "v10.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+        tmp_path / "v11.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
     )
     other = FourierMLP(n_f=8, width=16, layers=2, fourier_scales=(2.0, 4.0))
     with pytest.raises(ValueError, match="fourier_scales"):
         warm_start_from(path, other, mask, scales)
 
 
-def test_write_manifest_records_the_network_and_the_causal_floor(tmp_path):
+def test_write_manifest_records_the_network(tmp_path):
     import json
 
     from tests.scalars_support import smoke_room
     from training.train_rans_temperature import (
-        CAUSAL_WEIGHT_FLOOR,
         reference_scales,
         write_manifest,
     )
@@ -128,4 +128,5 @@ def test_write_manifest_records_the_network_and_the_causal_floor(tmp_path):
     )
     saved = json.loads(path.read_text())
     assert saved["network"]["fourier_scales"] == [1.0, 4.0]
-    assert saved["causal_weight_floor"] == CAUSAL_WEIGHT_FLOOR
+    assert saved["network"]["model_arch"] == "fourier_mlp_v11_steady_msrff"
+    assert "causal_weight_floor" not in saved

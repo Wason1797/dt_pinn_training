@@ -50,10 +50,9 @@ def test_thermal_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
     mask = module.FluidMask(grids.mask, 0.12)
     n_points = 60
     stage = module.Stage(
-        label="window 1",
-        window=1,
+        label="coarse spin-up",
         iterations=1,
-        lr=5e-4,
+        lr=8e-4,
         parameterised=True,
         points=module.SampleConfig(n_points, 0, 0),
     )
@@ -92,10 +91,10 @@ def test_thermal_make_batch_shuffles_points_across_parameter_rows(monkeypatch):
         xs = features[:, 0]
         assert len(np.unique(np.round(xs, 6))) == 2
         left, right = float(xs.min()), float(xs.max())
-        rows = np.unique(np.round(features[:, 4:], 6), axis=0)
+        rows = np.unique(np.round(features[:, 3:], 6), axis=0)
         assert len(rows) == 2
         for row in rows:
-            selected = np.all(np.isclose(features[:, 4:], row), axis=1)
+            selected = np.all(np.isclose(features[:, 3:], row), axis=1)
             assert np.isclose(xs[selected], left).any()
             assert np.isclose(xs[selected], right).any()
 
@@ -161,7 +160,6 @@ def _dummy_scales() -> train_rans_temperature.Scales:
         re_0=6.4e6,
         u_max=5.0,
         window_edges=(0.0, 15.0, 75.0, 300.0),
-        d_tau=(24.26, 97.03, 363.87),
         ri_0=0.0488,
     )
 
@@ -169,12 +167,12 @@ def _dummy_scales() -> train_rans_temperature.Scales:
 def test_momentum_force_scale_amplifies_low_speed_buoyancy():
     module = train_rans_temperature
     scales = _dummy_scales()
-    features = torch.zeros((4, 12), dtype=torch.float64)
-    features[0, 4:10] = 0.9  # high speed
-    features[1, 4:10] = 0.5  # reference speed -> scale == 1.0
-    features[2, 4] = 0.08  # low-speed buoyant (A13 regime)
-    features[2, 10] = 1.0
-    features[2, 11] = 0.5
+    features = torch.zeros((4, 11), dtype=torch.float64)
+    features[0, 3:9] = 0.9  # high speed
+    features[1, 3:9] = 0.5  # reference speed -> scale == 1.0
+    features[2, 3] = 0.08  # low-speed buoyant (A13 regime)
+    features[2, 9] = 1.0
+    features[2, 10] = 0.5
     # row 3: closed room (mu == 0) -> scale == 1.0 (no amplification)
     scale = module.momentum_force_scale(features, scales)
     assert torch.isclose(scale[1], torch.tensor(1.0, dtype=torch.float64))

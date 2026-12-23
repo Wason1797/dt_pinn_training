@@ -519,10 +519,7 @@ def test_interrupted_run_saves_interrupted_and_latest_checkpoints(
     ), [record.getMessage() for record in caplog.records]
 
 
-def test_backbone_query_maps_scalar_tau_to_the_flow_global_time(tmp_path):
-    from training.train_rans_temperature import TIME_HORIZON_S
-    from training.train_scalars_pinn import HORIZON_S
-
+def test_backbone_query_returns_one_steady_field_detached(tmp_path):
     path, _ = tiny_flow_checkpoint(tmp_path)
     flow = FrozenFlowBackbone(path, device="cpu")
     n = 4
@@ -530,17 +527,14 @@ def test_backbone_query_maps_scalar_tau_to_the_flow_global_time(tmp_path):
     mu = torch.full((n, 6), 0.5, dtype=torch.float32)
     theta_in = torch.full((n, 1), 0.2, dtype=torch.float32)
     theta_room = torch.full((n, 1), 0.4, dtype=torch.float32)
-    at_zero = flow.query(x, mu, theta_in, theta_room, tau_tilde=torch.zeros(1))
-    at_zero_scalar = flow.query(
-        x, mu, theta_in, theta_room, tau_tilde=torch.tensor(0.0)
-    )
-    steady = flow.query(x, mu, theta_in, theta_room)
-    at_one = flow.query(x, mu, theta_in, theta_room, tau_tilde=torch.ones(1))
-    per_row = flow.query(x, mu, theta_in, theta_room, tau_tilde=torch.full((n, 1), 1.0))
-    assert HORIZON_S == TIME_HORIZON_S
-    assert torch.allclose(at_one[0], steady[0], atol=1e-5)
-    assert torch.allclose(per_row[0], steady[0], atol=1e-5)
-    assert torch.allclose(at_zero_scalar[0], at_zero[0])
-    # tau = 0 is t = 0: the hard gate makes the flow exactly at rest
-    assert float(at_zero[0].abs().max()) == 0.0
-    assert float(at_one[0].abs().max()) > 0.0
+    first = flow.query(x, mu, theta_in, theta_room)
+    again = flow.query(x, mu, theta_in, theta_room)
+    assert all(tuple(t.shape)[0] == n for t in first)
+    assert all(tuple(t.shape)[0] == n for t in again)
+    assert torch.allclose(first[0], again[0], atol=1e-6)
+    assert float(first[0].abs().max()) > 0.0
+    # a scalar tau cannot change it: the flow model has no time coordinate
+    import pytest
+
+    with pytest.raises(TypeError):
+        flow.query(x, mu, theta_in, theta_room, tau_tilde=torch.zeros(1))

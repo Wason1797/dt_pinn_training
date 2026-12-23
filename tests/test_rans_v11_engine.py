@@ -1,4 +1,4 @@
-"""Equivalence tests for the v10 autograd reductions (no residual may change)."""
+"""Equivalence tests for the v10/v11 autograd reductions (no residual may change)."""
 
 from __future__ import annotations
 
@@ -7,6 +7,7 @@ import torch
 
 from tests.scalars_support import smoke_room
 from training.train_rans_temperature import (
+    FEATURE_DIM,
     FluidMask,
     FourierMLP,
     SampleConfig,
@@ -18,11 +19,9 @@ from training.train_rans_temperature import (
     boundary_residuals,
     continuity,
     continuity_velocity_scale,
-    ds_dt_tilde,
     energy_residual,
     evaluate,
     frame_weight_rows,
-    global_time_s,
     interior_residuals,
     jacobian,
     laplacian_and_div_grad,
@@ -31,7 +30,6 @@ from training.train_rans_temperature import (
     momentum_residual,
     quiescent_gate,
     reference_scales,
-    startup_ramp_from_s,
     to_features,
     wall_surface_pool,
     window_residual,
@@ -40,7 +38,7 @@ from training.train_rans_temperature import (
 DTYPE = torch.float64
 
 
-def _v10_scene():
+def _v11_scene():
     geometry, grids, fluid = smoke_room()
     scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
     torch.manual_seed(0)
@@ -49,19 +47,11 @@ def _v10_scene():
         model.temperature[-1].weight.normal_(0.0, 1.0)
         model.velocity.weight.normal_(0.0, 1.0)
         model.velocity.bias.normal_(0.0, 1.0)
-    basis = (
-        np.random.default_rng(0)
-        .normal(scale=0.2, size=(6, *grids.mask.dims, 3))
-        .astype(np.float32)
-    )
-    mask = FluidMask(
-        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
-    )
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     stage = Stage(
-        label="w1",
-        window=1,
+        label="coarse spin-up",
         iterations=1,
-        lr=5e-4,
+        lr=8e-4,
         parameterised=True,
         points=SampleConfig(6, 4, 4),
     )
@@ -78,24 +68,18 @@ def _v10_scene():
     params = np.concatenate(
         [np.full((len(points), 6), 0.4), np.tile([0.2, 0.6], (len(points), 1))], axis=1
     )
-    s_value = float(global_time_s(np.asarray(10.0)))
-    features = to_features(
-        points, np.full((len(points), 1), s_value), params, scales
-    ).to(DTYPE)
+    features = to_features(points, params, scales).to(DTYPE)
     return geometry, grids, fluid, scales, model, mask, stage, features
 
 
 def _reference_interior_residuals(model, mask, features, scales, stage):
-    """The v9 residual path: no shared gradients, everything recomputed inside the residuals."""
-    interior = evaluate(model, mask, features, scales, True)
-    dt_tau = 1.0
+    """The unshared residual path: no shared gradients, everything recomputed inside them."""
+    interior = evaluate(model, mask, features, scales)
     mom = momentum_residual(
         interior.uvw,
         interior.pressure,
         interior.coords,
         _effective_viscosity(interior, scales, stage.nu_floor),
-        dt_tau=dt_tau,
-        du_dtau=interior.du_dtau,
         jac=interior.jacobian,
         lap=interior.laplacian,
         theta=interior.theta,
@@ -111,8 +95,6 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
             interior.theta_room,
             interior.coords,
             _effective_diffusivity(interior, scales, stage.nu_floor),
-            dt_tau=dt_tau,
-            dtheta_dtau=interior.dtheta_dtau,
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
@@ -128,8 +110,8 @@ def _parameter_gradients(model, residuals):
 
 
 def test_the_shared_viscosity_path_matches_the_unshared_residuals_and_their_gradients():
-    _, _, _, scales, model, mask, stage, features = _v10_scene()
-    fast = interior_residuals(model, mask, features, scales, stage, transient=True)
+    _, _, _, scales, model, mask, stage, features = _v11_scene()
+    fast = interior_residuals(model, mask, features, scales, stage)
     slow = _reference_interior_residuals(model, mask, features, scales, stage)
     for key in ("momentum", "continuity", "energy"):
         assert fast[key].shape == slow[key].shape
@@ -141,9 +123,9 @@ def test_the_shared_viscosity_path_matches_the_unshared_residuals_and_their_grad
 
 
 def test_the_effective_viscosities_are_one_call_with_two_outputs():
-    _, _, _, scales, model, mask, stage, features = _v10_scene()
+    _, _, _, scales, model, mask, stage, features = _v11_scene()
     interior = evaluate(
-        model, mask, features, scales, True, need_jacobian=True, need_laplacian=False
+        model, mask, features, scales, need_jacobian=True, need_laplacian=False
     )
     nu, alpha = _effective_viscosities(interior, scales, 0.0)
     assert torch.allclose(nu, _effective_viscosity(interior, scales, 0.0), atol=1e-12)
@@ -152,25 +134,21 @@ def test_the_effective_viscosities_are_one_call_with_two_outputs():
     )
 
 
-def test_the_four_column_leaf_gives_the_same_jacobian_time_term_and_theta_gradients():
-    _, _, _, scales, model, mask, stage, features = _v10_scene()
+def test_the_spatial_leaf_gives_the_jacobian_and_theta_gradient_exactly():
+    _, _, _, scales, model, mask, stage, features = _v11_scene()
     field = evaluate(
-        model, mask, features, scales, True, need_jacobian=True, need_laplacian=True
+        model, mask, features, scales, need_jacobian=True, need_laplacian=True
     )
     assert field.jacobian.shape == (len(features), 3, 3)
-    assert field.du_dtau.shape == (len(features), 3)
     assert field.grad_theta.shape == (len(features), 3)
-    assert field.dtheta_dtau.shape == (len(features), 1)
-    # reference: separate leaves for x and s, the pre-v10 layout
+    # reference: a separate spatial leaf built directly from the rows, quota-masked
     x = features[:, :3].detach().clone().requires_grad_(True)
-    s = features[:, 3:4].detach().clone().requires_grad_(True)
-    linked = torch.cat([x, s, features[:, 4:]], dim=-1)
+    linked = torch.cat([x, features[:, 3:]], dim=-1)
     raw_uvw, _, theta = model.forward_fields(linked)
     centre = torch.as_tensor(scales.centre, dtype=x.dtype)
     coords_m = x * scales.l_ref + centre
     ell = torch.tanh(mask.wall_distance(coords_m) / mask.delta_wall)
-    mu = linked[:, 4:10]
-    uvw = ell * (mask.potential_velocity(coords_m, mu) + quiescent_gate(mu) * raw_uvw)
+    uvw = quiescent_gate(linked[:, 3:9]) * ell * raw_uvw
     jac = torch.stack(
         [
             torch.autograd.grad(
@@ -180,26 +158,11 @@ def test_the_four_column_leaf_gives_the_same_jacobian_time_term_and_theta_gradie
         ],
         dim=1,
     )
-    du_ds = torch.stack(
-        [
-            torch.autograd.grad(
-                uvw[:, i].sum(), s, create_graph=True, retain_graph=True
-            )[0][:, 0]
-            for i in range(3)
-        ],
-        dim=1,
-    )
     theta_grad = torch.autograd.grad(
         theta, x, torch.ones_like(theta), create_graph=True, retain_graph=True
     )[0]
-    dtheta_ds = torch.autograd.grad(
-        theta, s, torch.ones_like(theta), create_graph=True, retain_graph=True
-    )[0]
     assert torch.allclose(field.jacobian, jac, atol=1e-12, rtol=1e-10)
-    chain = ds_dt_tilde(s.detach(), scales)
-    assert torch.allclose(field.du_dtau, du_ds * chain, atol=1e-12, rtol=1e-10)
     assert torch.allclose(field.grad_theta, theta_grad, atol=1e-12, rtol=1e-10)
-    assert torch.allclose(field.dtheta_dtau, dtheta_ds * chain, atol=1e-12, rtol=1e-10)
 
 
 def test_laplacian_and_div_grad_are_exact_on_a_quadratic_field():
@@ -219,14 +182,12 @@ def test_laplacian_and_div_grad_are_exact_on_a_quadratic_field():
 
 
 def test_momentum_residual_uses_a_supplied_div_grad_exactly():
-    _, _, _, scales, model, mask, stage, features = _v10_scene()
+    _, _, _, scales, model, mask, stage, features = _v11_scene()
     field = evaluate(
-        model, mask, features, scales, True, need_jacobian=True, need_laplacian=True
+        model, mask, features, scales, need_jacobian=True, need_laplacian=True
     )
     nu_eff, _ = _effective_viscosities(field, scales, 0.0)
     kwargs = dict(
-        dt_tau=1.0,
-        du_dtau=field.du_dtau,
         jac=field.jacobian,
         lap=field.laplacian,
         theta=field.theta,
@@ -259,19 +220,11 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
     with torch.no_grad():
         model.temperature[-1].weight.normal_(0.0, 1.0)
         model.velocity.weight.normal_(0.0, 1.0)
-    basis = (
-        np.random.default_rng(0)
-        .normal(scale=0.2, size=(6, *grids.mask.dims, 3))
-        .astype(np.float32)
-    )
-    mask = FluidMask(
-        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
-    )
+    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     stage = Stage(
-        label="w1",
-        window=1,
+        label="coarse spin-up",
         iterations=1,
-        lr=5e-4,
+        lr=8e-4,
         parameterised=True,
         points=SampleConfig(12, 10, 6, n_per_slab=4, n_walls=5),
     )
@@ -294,7 +247,6 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         mask,
         batch.walls,
         scales,
-        False,
         need_jacobian=False,
         need_laplacian=False,
     )
@@ -305,9 +257,8 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
     win_field = evaluate(
         model,
         mask,
-        batch.windows.reshape(-1, 12),
+        batch.windows.reshape(-1, FEATURE_DIM),
         scales,
-        False,
         need_jacobian=False,
         need_laplacian=False,
     )
@@ -315,7 +266,7 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
     index = torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu)
     mu_rows = batch.mu.repeat_interleave(n_windows * per_window, dim=0)
     centre = torch.as_tensor(scales.centre, dtype=batch.interior.dtype)
-    points_m = batch.windows.reshape(-1, 12)[:, :3] * scales.l_ref + centre
+    points_m = batch.windows.reshape(-1, FEATURE_DIM)[:, :3] * scales.l_ref + centre
     frame = frame_weight_rows(
         points_m,
         batch.aperture_low[index],
@@ -323,7 +274,6 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         batch.in_plane[index],
         scales.delta_frame,
     )
-    ramp = startup_ramp_from_s(batch.windows[..., 3:4].reshape(-1, 1))
     expected = window_residual(
         win_field,
         index,
@@ -331,7 +281,6 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         frame,
         batch.inward[index],
         scales.u_max / scales.u_ref,
-        torch.ones_like(ramp),
     )
     assert torch.allclose(residuals["windows"], expected, atol=1e-6)
 

@@ -31,11 +31,6 @@ def tiny_flow_checkpoint(tmp_path):
     scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
     torch.manual_seed(0)
     model = FourierMLP(n_f=8, width=16, layers=2)
-    # v9 zero-initialises the velocity head: give the fixture weights so the flow is not identically
-    # zero at t > 0 (tau_tilde = 1 must differ from the rest state)
-    with torch.no_grad():
-        model.velocity.weight.normal_(0.0, 1.0)
-        model.velocity.bias.normal_(0.0, 1.0)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     path = save_checkpoint(
         tmp_path / "flow_fixture.pth",

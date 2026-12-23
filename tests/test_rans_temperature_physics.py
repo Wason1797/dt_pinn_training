@@ -17,7 +17,6 @@ from training.train_rans_temperature import (
     eddy_viscosity,
     energy_residual,
     evaluate,
-    global_time_s,
     jacobian,
     laplacian_from_jacobian,
     load_geometry,
@@ -42,22 +41,22 @@ def test_reference_scales_carries_the_thermal_constants_and_ri0():
     assert abs(scales.ri_0 - 0.0488) < 5e-4
 
 
-def test_network_accepts_twelve_inputs_and_emits_five_outputs():
+def test_network_accepts_eleven_inputs_and_emits_five_outputs():
     torch.manual_seed(0)
     net = FourierMLP()
-    assert net.in_features == 12
+    assert net.in_features == 11
     assert net.out_features == 5
     assert net.frequencies.shape == (3, net.n_f)
-    assert net.encoded_width == 2 * net.n_f + 7
-    features = torch.rand(7, 12)
+    assert net.encoded_width == 2 * net.n_f + 6
+    features = torch.rand(7, 11)
     out = net(features)
     assert out.shape == (7, 5)
     encoded = net.encode(features)
-    assert torch.allclose(encoded[:, -7:], features[:, 3:10])
+    assert torch.allclose(encoded[:, -6:], features[:, 3:9])
     changed = features.clone()
-    changed[:, 10:] = torch.rand(7, 2)
+    changed[:, 9:] = torch.rand(7, 2)
     assert torch.equal(net.encode(changed), encoded)
-    assert rans_parameter_count(net) == 636_745
+    assert rans_parameter_count(net) == 636_169
 
 
 def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
@@ -70,34 +69,34 @@ def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
     with torch.no_grad():
         params["temperature.4.weight"].normal_(0.0, 1.0)
         params["temperature.4.bias"].normal_(0.0, 1.0)
-    features = torch.rand(512, 12)
-    features[:, 4:10] = 0.5
+    features = torch.rand(512, 11)
+    features[:, 3:9] = 0.5
     theta = net(features)[:, 4]
-    low = torch.minimum(features[:, 10], features[:, 11])
-    high = torch.maximum(features[:, 10], features[:, 11])
+    low = torch.minimum(features[:, 9], features[:, 10])
+    high = torch.maximum(features[:, 9], features[:, 10])
     assert torch.all(theta >= low - 1e-6)
     assert torch.all(theta <= high + 1e-6)
     iso = features.clone()
-    iso[:, 10] = iso[:, 11]
-    assert torch.allclose(net(iso)[:, 4], iso[:, 11], atol=1e-6)
+    iso[:, 9] = iso[:, 10]
+    assert torch.allclose(net(iso)[:, 4], iso[:, 10], atol=1e-6)
     closed = features.clone()
-    closed[:, 4:10] = 0.0
-    assert torch.allclose(net(closed)[:, 4], closed[:, 11], atol=1e-6)
+    closed[:, 3:9] = 0.0
+    assert torch.allclose(net(closed)[:, 4], closed[:, 10], atol=1e-6)
 
 
 def test_airflow_encode_ignores_the_theta_columns():
     net = FourierMLP(n_f=8, width=16, layers=2)
-    features = torch.rand(4, 12)
+    features = torch.rand(4, 11)
     changed = features.clone()
-    changed[:, 10:] = torch.rand(4, 2)
-    assert net.encoded_width == 2 * net.n_f + 7
+    changed[:, 9:] = torch.rand(4, 2)
+    assert net.encoded_width == 2 * net.n_f + 6
     assert torch.equal(net.encode(features), net.encode(changed))
 
 
 def test_forward_fields_matches_forward_outputs():
     torch.manual_seed(0)
     net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
-    features = torch.rand(16, 12, dtype=DTYPE)
+    features = torch.rand(16, 11, dtype=DTYPE)
     uvw, pressure, theta = net.forward_fields(features)
     combined = net(features)
     assert torch.equal(torch.cat([uvw, pressure, theta], dim=-1), combined)
@@ -109,17 +108,17 @@ def test_buoyancy_branch_is_zero_at_init_and_gated_by_temperature_contrast():
     params = dict(net.named_parameters())
     assert torch.count_nonzero(params["buoyancy_vel.4.weight"]) == 0
     assert torch.count_nonzero(params["buoyancy_vel.4.bias"]) == 0
-    features = torch.rand(64, 12, dtype=DTYPE)
-    features[:, 4:10] = 0.3
+    features = torch.rand(64, 11, dtype=DTYPE)
+    features[:, 3:9] = 0.3
     iso_cold = features.clone()
+    iso_cold[:, 9] = 0.2
     iso_cold[:, 10] = 0.2
-    iso_cold[:, 11] = 0.2
     iso_hot = features.clone()
+    iso_hot[:, 9] = 0.8
     iso_hot[:, 10] = 0.8
-    iso_hot[:, 11] = 0.8
     noniso = features.clone()
-    noniso[:, 10] = 0.2
-    noniso[:, 11] = 0.8
+    noniso[:, 9] = 0.2
+    noniso[:, 10] = 0.8
     with torch.no_grad():
         assert torch.allclose(net(iso_cold)[:, :3], net(iso_hot)[:, :3], atol=1e-12)
         assert torch.allclose(net(iso_cold)[:, :3], net(noniso)[:, :3], atol=1e-12)
@@ -137,7 +136,6 @@ def _scales_simple() -> Scales:
         re_0=2.0e6,
         u_max=1.0,
         window_edges=(0.0, 15.0, 75.0, 300.0),
-        d_tau=(24.26, 97.03, 363.87),
         h_room=3.0,
         delta_wall=0.12,
         delta_frame=0.05,
@@ -155,40 +153,32 @@ class _FlatMask(torch.nn.Module):
     def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
         return torch.ones(coords.shape[0], 1, dtype=coords.dtype, device=coords.device)
 
-    def potential_velocity(
-        self, coords: torch.Tensor, mu: torch.Tensor
-    ) -> torch.Tensor:
-        """No basis on the flat fixture: u_pot is zero, as on a FluidMask without one."""
-        return torch.zeros_like(coords)
-
 
 def test_evaluate_computes_thermal_derivatives_and_theta_is_unmasked():
     torch.manual_seed(5)
     model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     scales = _scales_simple()
-    features = torch.rand(6, 12, dtype=DTYPE)
-    features[:, 4:10] = 0.0
-    features[:, 10] = 0.2
-    features[:, 11] = 0.7
+    features = torch.rand(6, 11, dtype=DTYPE)
+    features[:, 3:9] = 0.0
+    features[:, 9] = 0.2
+    features[:, 10] = 0.7
     field = evaluate(
         model,
         _FlatMask(),
         features,
         scales,
-        transient=True,
         need_jacobian=True,
         need_laplacian=True,
     )
     assert field.theta.shape == (6, 1)
     assert field.theta_room.shape == (6, 1)
-    assert torch.allclose(field.theta_room, features[:, 11:12])
+    assert torch.allclose(field.theta_room, features[:, 10:11])
     assert torch.allclose(field.uvw, torch.zeros_like(field.uvw))
     assert field.grad_theta is not None and field.grad_theta.shape == (6, 3)
     assert field.lap_theta is not None and field.lap_theta.shape == (6, 1)
-    assert field.dtheta_dtau is not None and field.dtheta_dtau.shape == (6, 1)
-    for tensor in (field.theta, field.grad_theta, field.lap_theta, field.dtheta_dtau):
+    for tensor in (field.theta, field.grad_theta, field.lap_theta):
         assert torch.isfinite(tensor).all()
-    linked = torch.cat([field.coords, features[:, 3:4], features[:, 4:]], dim=-1)
+    linked = torch.cat([field.coords, features[:, 3:]], dim=-1)
     assert torch.allclose(field.theta, model(linked)[:, 4:5])
 
 
@@ -258,33 +248,26 @@ def test_buoyancy_only_changes_the_z_momentum_component():
 def test_energy_residual_matches_sympy_manufactured_solution():
     import sympy as sp
 
-    xs, ys, zs, ts = sp.symbols("x y z t", real=True)
+    xs, ys, zs = sp.symbols("x y z", real=True)
     u = sp.sin(sp.pi * xs) * sp.cos(sp.pi * ys)
     v = -sp.cos(sp.pi * xs) * sp.sin(sp.pi * ys)
     w = sp.Rational(1, 5) * sp.sin(sp.pi * zs)
-    theta_s = (
-        sp.Rational(2, 5)
-        + sp.Rational(3, 10)
-        * sp.cos(sp.pi * xs)
-        * sp.sin(sp.pi * ys)
-        * sp.cos(sp.pi * zs)
-        + sp.Rational(1, 10) * ts
-    )
+    theta_s = sp.Rational(2, 5) + sp.Rational(3, 10) * sp.cos(sp.pi * xs) * sp.sin(
+        sp.pi * ys
+    ) * sp.cos(sp.pi * zs)
     alpha_s = sp.Rational(2, 100) + sp.Rational(1, 100) * xs**2
     theta_room_s = sp.Rational(2, 5)
-    dt_tau = 25.0
     divergence = sp.diff(u, xs) + sp.diff(v, ys) + sp.diff(w, zs)
     advection = (
         u * sp.diff(theta_s, xs) + v * sp.diff(theta_s, ys) + w * sp.diff(theta_s, zs)
     )
     diffusion = sum(sp.diff(alpha_s * sp.diff(theta_s, q), q) for q in (xs, ys, zs))
     exact = (
-        sp.diff(theta_s, ts) / dt_tau
-        + advection
+        advection
         + sp.Rational(1, 2) * (theta_s - theta_room_s) * divergence
         - diffusion
     )
-    residual_fn = sp.lambdify((xs, ys, zs, ts), exact, "numpy")
+    residual_fn = sp.lambdify((xs, ys, zs), exact, "numpy")
     pts = np.array(
         [
             [-0.31, 0.12, -0.44],
@@ -296,9 +279,7 @@ def test_energy_residual_matches_sympy_manufactured_solution():
         ],
         dtype=np.float64,
     )
-    tau_value = 0.37
     x = torch.as_tensor(pts, dtype=DTYPE).requires_grad_(True)
-    tau = torch.full((len(pts), 1), tau_value, dtype=DTYPE, requires_grad=True)
     x0, x1, x2 = x[:, 0:1], x[:, 1:2], x[:, 2:3]
     uvw = torch.cat(
         [
@@ -308,13 +289,8 @@ def test_energy_residual_matches_sympy_manufactured_solution():
         ],
         dim=1,
     )
-    theta = (
-        0.4
-        + 0.3
-        * torch.cos(math.pi * x0)
-        * torch.sin(math.pi * x1)
-        * torch.cos(math.pi * x2)
-        + 0.1 * tau
+    theta = 0.4 + 0.3 * torch.cos(math.pi * x0) * torch.sin(math.pi * x1) * torch.cos(
+        math.pi * x2
     )
     alpha = 0.02 + 0.01 * x0**2
     jac = jacobian(uvw, x)
@@ -327,84 +303,20 @@ def test_energy_residual_matches_sympy_manufactured_solution():
         )[0][:, j : j + 1]
         for j in range(3)
     )
-    dtheta_dtau = torch.autograd.grad(
-        theta.sum(), tau, create_graph=True, retain_graph=True
-    )[0]
     residual = energy_residual(
         uvw,
         theta,
         torch.full_like(theta, 0.4),
         x,
         alpha,
-        dt_tau=dt_tau,
-        dtheta_dtau=dtheta_dtau,
         jac=jac,
         grad_theta=grad_theta,
         lap_theta=lap_theta,
     )
-    expected = residual_fn(pts[:, 0], pts[:, 1], pts[:, 2], tau_value).reshape(-1, 1)
+    expected = residual_fn(pts[:, 0], pts[:, 1], pts[:, 2]).reshape(-1, 1)
     assert np.max(np.abs(expected)) > 1e-3
     error = float((residual - torch.as_tensor(expected, dtype=DTYPE)).abs().max())
     assert error < 1e-10, error
-
-
-def test_energy_residual_transient_term_uses_dt_tau_and_validates_pair():
-    n = 5
-    coords = torch.zeros(n, 3, dtype=DTYPE)
-    uvw = torch.zeros(n, 3, dtype=DTYPE)
-    theta = torch.full((n, 1), 0.5, dtype=DTYPE)
-    theta_room = torch.full((n, 1), 0.5, dtype=DTYPE)
-    alpha = torch.zeros(n, 1, dtype=DTYPE)
-    ones = torch.ones(n, 3, dtype=DTYPE)
-    grad_theta = torch.stack(
-        [0.2 * ones[:, 0], torch.zeros(n, dtype=DTYPE), torch.zeros(n, dtype=DTYPE)],
-        dim=1,
-    )
-    jac = torch.zeros(n, 3, 3, dtype=DTYPE)
-    lap_theta = torch.zeros(n, 1, dtype=DTYPE)
-    dtheta_dtau = torch.ones(n, 1, dtype=DTYPE)
-    steady = energy_residual(
-        uvw,
-        theta,
-        theta_room,
-        coords,
-        alpha,
-        jac=jac,
-        grad_theta=grad_theta,
-        lap_theta=lap_theta,
-    )
-    assert torch.allclose(steady, torch.zeros_like(steady), atol=1e-13)
-    transient = energy_residual(
-        uvw,
-        theta,
-        theta_room,
-        coords,
-        alpha,
-        dt_tau=24.26,
-        dtheta_dtau=dtheta_dtau,
-        jac=jac,
-        grad_theta=grad_theta,
-        lap_theta=lap_theta,
-    )
-    assert torch.allclose(
-        transient, torch.full_like(transient, 1.0 / 24.26), atol=1e-13
-    )
-    try:
-        energy_residual(
-            uvw,
-            theta,
-            theta_room,
-            coords,
-            alpha,
-            dt_tau=24.26,
-            jac=jac,
-            grad_theta=grad_theta,
-            lap_theta=lap_theta,
-        )
-    except ValueError as error:
-        assert "dtheta_dtau" in str(error)
-    else:
-        raise AssertionError("dt_tau without dtheta_dtau must raise")
 
 
 def test_door_residual_appends_scaled_normal_temperature_gradient():
@@ -437,23 +349,21 @@ def test_door_residual_appends_scaled_normal_temperature_gradient():
 
 
 def test_window_thermal_residual_is_theta_room_when_shut_and_theta_in_when_open():
-    theta = torch.tensor([[0.1], [0.9], [0.9], [0.9]], dtype=DTYPE)
+    theta = torch.tensor([[0.1], [0.9], [0.5], [0.5]], dtype=DTYPE)
     drive = torch.tensor([[0.0], [1.0], [1.0], [0.0]], dtype=DTYPE)
     theta_in = torch.tensor([[0.9], [0.9], [0.9], [0.9]], dtype=DTYPE)
     theta_room = torch.tensor([[0.1], [0.1], [0.1], [0.1]], dtype=DTYPE)
-    ramp = torch.tensor([[1.0], [1.0], [0.0], [0.0]], dtype=DTYPE)
     frame = torch.ones_like(theta)
-    residual = window_thermal_residual(theta, drive, theta_in, theta_room, ramp, frame)
+    residual = window_thermal_residual(theta, drive, theta_in, theta_room, frame)
     assert torch.allclose(residual[0], torch.zeros(1, dtype=DTYPE), atol=1e-6)
     assert torch.allclose(residual[1], torch.zeros(1, dtype=DTYPE), atol=1e-6)
-    assert torch.allclose(residual[2], torch.full((1,), 0.8, dtype=DTYPE), atol=1e-6)
-    assert torch.allclose(residual[3], torch.full((1,), 0.8, dtype=DTYPE), atol=1e-6)
+    assert torch.allclose(residual[2], torch.full((1,), -0.4, dtype=DTYPE), atol=1e-6)
+    assert torch.allclose(residual[3], torch.full((1,), 0.4, dtype=DTYPE), atol=1e-6)
     edge = window_thermal_residual(
         torch.tensor([[0.9]], dtype=DTYPE),
         torch.tensor([[1.0]], dtype=DTYPE),
         torch.tensor([[0.9]], dtype=DTYPE),
         torch.tensor([[0.1]], dtype=DTYPE),
-        torch.tensor([[1.0]], dtype=DTYPE),
         torch.tensor([[0.0]], dtype=DTYPE),
     )
     assert torch.allclose(edge, torch.full((1, 1), 0.8, dtype=DTYPE), atol=1e-6)
@@ -462,22 +372,21 @@ def test_window_thermal_residual_is_theta_room_when_shut_and_theta_in_when_open(
 def test_v6_theta_head_starts_near_the_room_baseline_in_the_mixing_bounds():
     torch.manual_seed(3)
     net = FourierMLP(n_f=8, width=16, layers=2)
-    features = torch.rand(64, 12)
-    features[:, 3] = 1.0
-    features[:, 4:10] = 0.5
+    features = torch.rand(64, 11)
+    features[:, 3:9] = 0.5
     theta = net(features)[:, 4]
     mix0 = float(torch.sigmoid(torch.tensor(-3.0)))
-    expected = features[:, 11] + (features[:, 10] - features[:, 11]) * mix0
+    expected = features[:, 10] + (features[:, 9] - features[:, 10]) * mix0
     assert torch.allclose(theta, expected, atol=1e-5)
     iso = features.clone()
-    iso[:, 10] = iso[:, 11]
-    assert torch.allclose(net(iso)[:, 4], iso[:, 11], atol=1e-6)
+    iso[:, 9] = iso[:, 10]
+    assert torch.allclose(net(iso)[:, 4], iso[:, 10], atol=1e-6)
 
 
 def test_temperature_branch_reads_hidden_zero_and_the_parameter_columns():
     net = FourierMLP(n_f=8, width=16, layers=2)
     assert net.temperature[0].in_features == net.width + net.param_dims + 6
-    assert net.temperature[0].in_features == 31
+    assert net.temperature[0].in_features == 30
 
 
 def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
@@ -489,10 +398,9 @@ def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
     with torch.no_grad():
         # Mimic the measured warm-start collapse: the layer the v4 head read is input-independent.
         net.hidden[-1].weight.zero_()
-    features = torch.rand(256, 12)
-    features[:, 3] = 1.0
-    theta_in = features[:, 10:11]
-    theta_room = features[:, 11:12]
+    features = torch.rand(256, 11)
+    theta_in = features[:, 9:10]
+    theta_room = features[:, 10:11]
     target = theta_room + 0.4 * (theta_in - theta_room)
     optimiser = torch.optim.Adam(net.temperature.parameters(), lr=5e-3)
     for _ in range(150):
@@ -514,17 +422,17 @@ def test_v7_thermal_pressure_is_isothermal_invariant_and_responds_to_contrast():
     with torch.no_grad():
         params["buoyancy_vel.4.weight"].normal_(0.0, 1.0)
         params["buoyancy_vel.4.bias"].normal_(0.0, 1.0)
-    features = torch.rand(64, 12, dtype=DTYPE)
-    features[:, 4:10] = 0.3
+    features = torch.rand(64, 11, dtype=DTYPE)
+    features[:, 3:9] = 0.3
     iso_cold = features.clone()
+    iso_cold[:, 9] = 0.2
     iso_cold[:, 10] = 0.2
-    iso_cold[:, 11] = 0.2
     iso_hot = features.clone()
+    iso_hot[:, 9] = 0.8
     iso_hot[:, 10] = 0.8
-    iso_hot[:, 11] = 0.8
     noniso = features.clone()
-    noniso[:, 10] = 0.2
-    noniso[:, 11] = 0.8
+    noniso[:, 9] = 0.2
+    noniso[:, 10] = 0.8
     with torch.no_grad():
         p_cold = net(iso_cold)[:, 3:4]
         p_hot = net(iso_hot)[:, 3:4]
@@ -539,18 +447,16 @@ def test_v7_thermal_pressure_row_receives_a_gradient_from_the_momentum_residual(
     net.train()
     scales = _scales_simple()
     n = 8
-    features = torch.zeros(n, 12, dtype=DTYPE)
+    features = torch.zeros(n, 11, dtype=DTYPE)
     features[:, :3] = 0.1 * torch.rand(n, 3, dtype=DTYPE)
-    features[:, 3] = 1.0
-    features[:, 4:10] = 0.08
-    features[:, 10] = 0.0
-    features[:, 11] = 0.5
+    features[:, 3:9] = 0.08
+    features[:, 9] = 0.0
+    features[:, 10] = 0.5
     field = evaluate(
         net,
         _FlatMask(),
         features,
         scales,
-        transient=False,
         need_jacobian=True,
         need_laplacian=True,
     )
@@ -582,79 +488,15 @@ def test_v7_thermal_pressure_is_quiescent_when_all_windows_are_shut():
     with torch.no_grad():
         params["buoyancy_vel.4.weight"].normal_(0.0, 1.0)
         params["buoyancy_vel.4.bias"].normal_(0.0, 1.0)
-    features = torch.rand(32, 12, dtype=DTYPE)
-    features[:, 4:10] = 0.0
+    features = torch.rand(32, 11, dtype=DTYPE)
+    features[:, 3:9] = 0.0
     iso = features.clone()
+    iso[:, 9] = 0.2
     iso[:, 10] = 0.2
-    iso[:, 11] = 0.2
     cold_in = features.clone()
-    cold_in[:, 10] = 0.2
-    cold_in[:, 11] = 0.8
+    cold_in[:, 9] = 0.2
+    cold_in[:, 10] = 0.8
     with torch.no_grad():
         p_iso = net(iso)[:, 3:4]
         p_cold = net(cold_in)[:, 3:4]
     assert torch.allclose(p_iso, p_cold, atol=1e-12)
-
-
-def test_evaluate_chains_du_dtau_to_the_global_time_derivative():
-    torch.manual_seed(7)
-    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
-    with torch.no_grad():
-        # the temperature head is zero-initialised; give it a weight so mix depends on s too
-        model.temperature[-1].weight.normal_(0.0, 1.0)
-    scales = _scales_simple()
-    s_value = 0.1  # t = 2.54 s: g_t = 0.988 and dg_t/ds > 0 (at s = 0.4 tanh saturates)
-    base = torch.rand(5, 12, dtype=DTYPE)
-    base[:, 3] = s_value
-    base[:, 4:10] = 0.5
-    base[:, 10] = 0.2
-    base[:, 11] = 0.7
-    features = base.clone()
-    field = evaluate(
-        model,
-        _FlatMask(),
-        features,
-        scales,
-        transient=True,
-        need_jacobian=True,
-        need_laplacian=False,
-    )
-    s_leaf = base[:, 3:4].clone().requires_grad_(True)
-    relinked = torch.cat([base[:, :3], s_leaf, base[:, 4:]], dim=-1)
-    pred = model(relinked)
-    # evaluate applies ell = tanh(d / 0.12) = 1 - 1.2e-7 on the flat mask to the velocity only
-    uvw = pred[:, :3] * field.mask.detach()
-    theta = pred[:, 4:5]
-    du_ds = torch.stack(
-        [
-            torch.autograd.grad(uvw[:, i].sum(), s_leaf, retain_graph=True)[0][:, 0]
-            for i in range(3)
-        ],
-        dim=1,
-    )
-    dtheta_ds = torch.autograd.grad(theta.sum(), s_leaf, retain_graph=True)[0][:, 0:1]
-    chain = float(
-        (
-            math.log(1 + 300.0 / 5.0)
-            * (5.0 * scales.u_ref / scales.l_ref)
-            * math.exp(s_value * math.log(1 + 300.0 / 5.0))
-        )
-        ** -1
-    )
-    assert torch.allclose(field.du_dtau, du_ds * chain, atol=1e-9)
-    assert torch.allclose(field.dtheta_dtau, dtheta_ds * chain, atol=1e-9)
-    assert float(field.dtheta_dtau.abs().max()) > 0.0
-
-
-def test_the_ramp_zeroes_the_window_target_at_t0_and_reaches_one_by_five_seconds():
-    from training.train_rans_temperature import startup_ramp_from_s
-
-    for t, expected, tol in (
-        (0.0, 0.0, 1e-12),
-        (1.0, 0.7616, 1e-3),
-        (3.0, 0.9951, 1e-3),
-        (5.0, 1.0, 1e-4),
-        (300.0, 1.0, 1e-4),
-    ):
-        s = torch.tensor([[float(global_time_s(np.array(t)))]], dtype=torch.float64)
-        assert abs(float(startup_ramp_from_s(s)) - expected) < tol, t

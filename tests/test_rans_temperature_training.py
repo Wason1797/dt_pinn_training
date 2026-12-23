@@ -11,15 +11,11 @@ import pyvista as pv
 import torch
 
 from training.train_rans_temperature import (
+    FEATURE_DIM,
     GEOMETRY_DIR,
-    LOG_TIME_T0_S,
     LOSS_KEYS,
-    PROGRESS_TIMES_S,
-    RAMP_TIME_S,
+    PROGRESS_SCENARIOS,
     SNAPSHOT_PARAMS,
-    STAGE_SNAPSHOT_S,
-    STAGE_TIME_MIX,
-    TIME_HORIZON_S,
     FluidMask,
     FourierMLP,
     LossBalancer,
@@ -29,26 +25,20 @@ from training.train_rans_temperature import (
     a10_monotone,
     audit_field,
     build_grids,
-    ds_dt_tilde,
     evaluate,
     export_snapshot,
     fluid_seeds,
     fluid_voxels,
-    global_time_s,
     load_geometry,
     make_batch,
     parse_args,
-    physical_time_s,
     plan_stages,
-    plot_progress_at_times,
+    plot_progress_scenarios,
     plot_training_setup,
     reference_scales,
     sample_interior,
     sample_parameters,
-    sample_stage_time_s,
     scalar_losses,
-    stage_vector_times_s,
-    startup_ramp_from_s,
     thermal_response,
     to_features,
     wall_surface_pool,
@@ -88,7 +78,7 @@ def test_sparse_rows_include_low_speeds_but_stay_above_one_percent():
     assert float(nonzero.min()) < 0.2
 
 
-def test_to_features_has_twelve_columns_in_the_documented_order():
+def test_to_features_has_eleven_columns_in_the_documented_order():
     from training.train_rans_temperature import Scales
 
     scales = Scales(
@@ -98,17 +88,15 @@ def test_to_features_has_twelve_columns_in_the_documented_order():
         re_0=1e6,
         u_max=5.0,
         window_edges=(0.0, 15.0, 75.0, 300.0),
-        d_tau=(1.0, 2.0, 3.0),
     )
     points = np.array([[3.0, 2.0, 3.0]])
-    tau = np.array([[0.25]])
     params = np.array([[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
-    features = to_features(points, tau, params, scales)
-    assert features.shape == (1, 12)
-    expected = np.array([[1.0, 0.0, 0.0, 0.25, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
+    features = to_features(points, params, scales)
+    assert features.shape == (1, 11)
+    expected = np.array([[1.0, 0.0, 0.0, 0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8]])
     assert np.allclose(features.numpy(), expected, atol=1e-12)
-    with pytest.raises(ValueError, match="12"):
-        to_features(points, tau, params[:, :6], scales)
+    with pytest.raises(ValueError, match="11"):
+        to_features(points, params[:, :6], scales)
 
 
 def test_wall_surface_pool_is_non_empty_inside_the_room_and_away_from_openings():
@@ -121,17 +109,16 @@ def test_wall_surface_pool_is_non_empty_inside_the_room_and_away_from_openings()
     assert pool[:, 2].min() >= bounds[4] - 1e-9 and pool[:, 2].max() <= bounds[5] + 1e-9
 
 
-def test_make_batch_carries_twelve_column_features_and_no_ic_rows():
+def test_make_batch_carries_eleven_column_features_and_no_ic_rows():
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
     model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     pool = wall_surface_pool(grids.mask, fluid, geometry, band=0.04)
     stage = Stage(
-        label="window 1",
-        window=1,
+        label="coarse spin-up",
         iterations=1,
-        lr=5e-4,
+        lr=8e-4,
         parameterised=True,
         points=SampleConfig(40, 24, 18, n_per_slab=8, n_walls=12),
     )
@@ -148,19 +135,16 @@ def test_make_batch_carries_twelve_column_features_and_no_ic_rows():
         anchors=None,
         wall_pool=pool,
     )
-    assert batch.interior.shape[1] == 12
-    assert batch.windows.shape[-1] == 12
-    assert batch.doors.shape[-1] == 12
+    assert batch.interior.shape[1] == FEATURE_DIM
+    assert batch.windows.shape[-1] == FEATURE_DIM
+    assert batch.doors.shape[-1] == FEATURE_DIM
     assert not hasattr(batch, "initial")
     assert not hasattr(batch, "previous_theta")
-    assert batch.walls is not None and batch.walls.shape[1] == 12
+    assert batch.walls is not None and batch.walls.shape[1] == FEATURE_DIM
     assert batch.mu.shape == (2, 6)
-    # the initial condition is in the architecture now (g(t) = 0 at s = 0), not a loss batch
-    assert float(batch.interior[:, 3].min()) > 0.0
-    assert (
-        float(batch.interior[:, 3].max())
-        <= float(global_time_s(np.asarray(15.0))) + 1e-9
-    )
+    # every mu column is the draw's, not a time: the steady field has no time coordinate
+    assert float(batch.interior[:, 3:9].min()) >= 0.0
+    assert float(batch.interior[:, 3:9].max()) <= 1.0
 
 
 def test_loss_keys_are_the_thirteen_terms_without_ic():
@@ -195,13 +179,17 @@ def test_scalar_losses_include_thermal_terms_with_declared_norms():
     assert abs(float(losses["walls_t"]) - 0.625) < 1e-12
 
 
-def test_stage_plan_is_twenty_thousand_steps_with_stage_one_heavy():
+def test_stage_plan_is_three_steady_stages_of_twelve_thousand_steps():
     stages = plan_stages(RunConfig())
-    assert [stage.iterations for stage in stages] == [8_000, 4_000, 4_000, 4_000]
-    assert sum(stage.iterations for stage in stages) == 20_000
-    assert [stage.lr for stage in stages] == [5e-4, 3e-4, 3e-4, 3e-4]
-    assert [stage.window for stage in stages] == [1, 2, 3, 4]
-    assert not hasattr(stages[0], "transient")
+    assert [stage.iterations for stage in stages] == [12_000, 12_000, 12_000]
+    assert sum(stage.iterations for stage in stages) == 36_000
+    assert [stage.lr for stage in stages] == [8e-4, 3e-4, 8e-5]
+    assert [stage.label for stage in stages] == [
+        "coarse spin-up",
+        "fine resolution",
+        "fine polish",
+    ]
+    assert not hasattr(stages[0], "window")
 
 
 def test_balancer_floors_are_scaled_below_the_term_count():
@@ -219,14 +207,14 @@ def test_balancer_floors_are_scaled_below_the_term_count():
         "slab_flux": cfg.floor_slab_flux,
         "door_flux": cfg.floor_door_flux,
     }
-    steady = Stage("steady", 4, 1, 3e-4, True, SampleConfig(1, 1, 1))
+    steady = Stage("steady", 1, 3e-4, True, SampleConfig(1, 1, 1))
     assert sum(floors.values()) == 11.0
     assert floors["momentum_z"] == 1.5
     assert floors["momentum_z"] > floors["momentum_x"]
     assert sum(floors.values()) < len(LOSS_KEYS)
-    assert steady.window == 4
     assert floors["continuity"] == 2.0
     assert floors["windows"] >= floors["continuity"] > floors["walls_t"]
+    assert steady.iterations == 1
 
 
 def test_export_snapshot_writes_temperature_arrays_in_celsius(tmp_path):
@@ -242,7 +230,6 @@ def test_export_snapshot_writes_temperature_arrays_in_celsius(tmp_path):
         fluid,
         (48, 32, 16),
         SNAPSHOT_PARAMS,
-        300.0,
         tmp_path / "thermal.vtu",
     )
     cloud = pv.read(path)
@@ -269,40 +256,10 @@ def test_audit_reports_the_thermal_numbers():
         "A12_isothermal_theta_dev",
         "A13_buoyancy_delta_w_ms",
         "A14_thermal_response",
-        "A15_t0_inlet_ratio",
-        "A15_t10_to_t300_cooling_ratio",
     ):
         assert key in numbers, key
         assert numbers[key] == numbers[key]
-    # a mask without a potential basis has u(s = 0) = 0, so the measured inlet delivery at t = 0 is
-    # exactly zero; its flux ratio is the gate's nan branch (no inflow to divide by)
-    assert numbers["A15_t0_inlet_ratio"] == 0.0
-    assert numbers["A15_t0_flux_ratio"] != numbers["A15_t0_flux_ratio"]
-    # an untrained model already moves between t = 0 and t = 10 s (g_t = 1 by then), so the ratio
-    # is a real number, not the nan of a room whose mean never moves
-    assert -10.0 <= numbers["A15_t10_to_t300_cooling_ratio"] <= 10.0
-
-
-def test_the_t0_potential_gates_measure_the_inlet_delivery():
-    geometry, scales, grids, fluid = _scene()
-    torch.manual_seed(0)
-    net = FourierMLP(n_f=8, width=16, layers=2).to(
-        torch.float32
-    )  # velocity head zero-init
-    # a uniform -y flow in every window basis: with mu = 0.5 on all six, u_pot = 6 * 0.5 * 0.4 = 1.2
-    # toward the doors, so u(0) = ell * u_pot and the inlet delivery is a real, non-zero number
-    basis = np.zeros((6, *grids.mask.dims, 3), dtype=np.float32)
-    basis[..., 1] = -0.4
-    mask = FluidMask(
-        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
-    )
-    numbers = audit_field(
-        net, mask, scales, geometry, grids.mask, fluid, RunConfig(), samples=200
-    )
-    assert (
-        numbers["A15_t0_inlet_ratio"] > 1.0
-    )  # ~1.2 * ell / 0.18: measured, not a structural 0/1
-    assert 0.05 < numbers["A15_t0_flux_ratio"] < 5.0
+    assert not any(key.startswith("A15") for key in numbers)
 
 
 def test_thermal_run_config_defaults_and_cli_overrides():
@@ -311,7 +268,7 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     assert cfg.interior_chunks == 1
     assert cfg.points_interior == 8_800
     assert round(cfg.points_interior * cfg.coarse_factor) == 5_280
-    assert cfg.lr == 3e-4 and cfg.lr_window1 == 5e-4
+    assert (cfg.lr_stage1, cfg.lr, cfg.lr_stage3) == (8e-4, 3e-4, 8e-5)
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
     assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (
         0.5,
@@ -320,21 +277,21 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     )
     assert cfg.floor_continuity == 2.0
     assert (cfg.floor_momentum, cfg.floor_momentum_z) == (0.5, 1.5)
-    assert (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3) == (
-        8_000,
-        4_000,
-        4_000,
-        4_000,
+    assert (cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish) == (
+        12_000,
+        12_000,
+        12_000,
     )
     uniform = parse_args(["--lr", "7e-4"])
-    assert uniform.lr == 7e-4 and uniform.lr_window1 == 7e-4
+    assert uniform.lr == 7e-4 and uniform.lr_stage1 == 7e-4
+    assert uniform.lr_stage3 == 7e-4
     assert parse_args(["--interior-chunks", "2"]).interior_chunks == 2
     assert parse_args(["--interior-chunks", "0"]).interior_chunks == 1
     smoke = parse_args(["--smoke"])
     assert smoke.max_iters == 10
     assert smoke.points_walls == 64
     assert smoke.grid_dims == (96, 64, 32)
-    assert [stage.iterations for stage in plan_stages(smoke)] == [10, 10, 10, 10]
+    assert [stage.iterations for stage in plan_stages(smoke)] == [10, 10, 10]
 
 
 def test_geometry_manifest_includes_thermal_scales(tmp_path):
@@ -345,6 +302,7 @@ def test_geometry_manifest_includes_thermal_scales(tmp_path):
     for key in ("t_min", "t_span", "ri_0", "pr_laminar", "pr_turbulent"):
         assert key in saved, key
     assert saved["t_min"] == 10.0 and saved["t_span"] == 30.0
+    assert "d_tau" not in saved
 
 
 def test_progress_figure_draws_the_startup_conditions(tmp_path):
@@ -357,20 +315,28 @@ def test_progress_figure_draws_the_startup_conditions(tmp_path):
     assert path.exists() and path.stat().st_size > 60_000
 
 
-def test_progress_figure_draws_three_times_on_shared_scales(tmp_path):
+def test_progress_figure_draws_three_scenarios_on_shared_scales(tmp_path):
     from training.train_rans_temperature import plan_slice
 
     geometry, scales, grids, fluid = _scene()
     coords = plan_slice(geometry, grids.mask, fluid)
     n = len(coords)
     snapshots = [
-        (0.0, np.zeros((n, 3)), np.full(n, 22.0)),
-        (10.0, np.tile([0.0, -0.4, 0.0], (n, 1)), np.linspace(16.0, 22.0, n)),
-        (300.0, np.tile([0.0, -0.8, 0.0], (n, 1)), np.linspace(16.0, 21.0, n)),
+        (PROGRESS_SCENARIOS[0][0], np.zeros((n, 3)), np.full(n, 22.0)),
+        (
+            PROGRESS_SCENARIOS[1][0],
+            np.tile([0.0, -0.4, 0.0], (n, 1)),
+            np.linspace(16.0, 22.0, n),
+        ),
+        (
+            PROGRESS_SCENARIOS[2][0],
+            np.tile([0.0, -0.8, 0.0], (n, 1)),
+            np.linspace(16.0, 21.0, n),
+        ),
     ]
-    assert PROGRESS_TIMES_S == (0.0, 10.0, 300.0)
-    path = tmp_path / "progress_3times.png"
-    plot_progress_at_times(
+    assert len(PROGRESS_SCENARIOS) == 3
+    path = tmp_path / "progress_scenarios.png"
+    plot_progress_scenarios(
         path,
         geometry,
         scales,
@@ -431,9 +397,6 @@ def test_balancer_preserves_sub_unit_floors_and_base_weight():
     }
 
 
-@pytest.mark.parametrize(
-    "arch", ["fourier_mlp_v4_thermal", "fourier_mlp_v5_thermal_branch"]
-)
 class _StubThermalModel(torch.nn.Module):
     """Zero velocity/pressure; theta is constant, a room echo, or a 50 % inlet blend."""
 
@@ -448,13 +411,13 @@ class _StubThermalModel(torch.nn.Module):
         zeros3 = torch.zeros(n, 3, dtype=features.dtype, device=features.device)
         zeros1 = torch.zeros(n, 1, dtype=features.dtype, device=features.device)
         if self.blend is not None:
-            theta_in = features[:, 10:11]
-            theta_room = features[:, 11:12]
+            theta_in = features[:, 9:10]
+            theta_room = features[:, 10:11]
             theta = theta_room + self.blend * (theta_in - theta_room)
         elif self.value is not None:
             theta = torch.full_like(zeros1, self.value)
         else:
-            theta = features[:, 11:12]
+            theta = features[:, 10:11]
         return torch.cat([zeros3, zeros1, theta], dim=-1)
 
 
@@ -520,91 +483,6 @@ def test_a10_monotone_rejects_a_flat_one_window_ladder():
     assert result["reason"] == "Q_win barely moves"
 
 
-def test_global_time_maps_the_horizon_and_the_window_joins():
-    assert (TIME_HORIZON_S, LOG_TIME_T0_S, RAMP_TIME_S) == (300.0, 5.0, 1.0)
-    assert PROGRESS_TIMES_S == (0.0, 10.0, 300.0)
-    assert STAGE_SNAPSHOT_S == (15.0, 75.0, 300.0, 300.0)
-    s = global_time_s(np.array([0.0, 10.0, 15.0, 75.0, 300.0]))
-    assert s[0] == 0.0 and abs(s[-1] - 1.0) < 1e-12
-    assert abs(s[1] - 0.2672) < 5e-4
-    assert abs(s[2] - 0.3372) < 5e-4
-    assert abs(s[3] - 0.6745) < 5e-4
-    back = physical_time_s(torch.as_tensor(s, dtype=torch.float64))
-    assert torch.allclose(
-        back,
-        torch.tensor([0.0, 10.0, 15.0, 75.0, 300.0], dtype=torch.float64),
-        atol=1e-9,
-    )
-    ramp = startup_ramp_from_s(torch.as_tensor(s, dtype=torch.float64))
-    assert float(ramp[0]) == 0.0
-    assert (
-        abs(float(ramp[1]) - 1.0) < 1e-8
-    )  # tanh(10) = 1 - 4.1e-9; 1.0 exactly in float32
-    one_second = torch.tensor(
-        [[float(global_time_s(np.array(1.0)))]], dtype=torch.float64
-    )
-    assert abs(float(startup_ramp_from_s(one_second)) - 0.7616) < 1e-3
-    for stage in STAGE_TIME_MIX:
-        assert abs(sum(row[2] for row in stage) - 1.0) < 1e-12
-        for low, high, _share, power in stage:
-            assert 0.0 <= low <= high <= TIME_HORIZON_S
-            assert power > 0.0
-    assert RunConfig().window_edges[-1] == TIME_HORIZON_S
-
-
-def test_ds_dt_tilde_matches_finite_difference():
-    from training.train_rans_temperature import Scales
-
-    scales = Scales(
-        centre=np.zeros(3),
-        l_ref=7.7355,
-        u_ref=12.51,
-        re_0=1.0e6,
-        u_max=1.0,
-        window_edges=(0.0, TIME_HORIZON_S),
-        d_tau=(1.0,),
-    )
-    for t in (0.5, 7.5, 40.0, 200.0, 299.0):
-        s = float(global_time_s(np.array(t)))
-        t_tilde = t * scales.u_ref / scales.l_ref
-        h = 1e-4
-        plus = float(
-            global_time_s(np.array((t_tilde + h) * scales.l_ref / scales.u_ref))
-        )
-        minus = float(
-            global_time_s(np.array((t_tilde - h) * scales.l_ref / scales.u_ref))
-        )
-        numeric = (plus - minus) / (2.0 * h)
-        analytic = float(ds_dt_tilde(torch.tensor([[s]], dtype=torch.float64), scales))
-        assert abs(analytic - numeric) <= 1e-4 * max(abs(analytic), 1e-6) + 1e-7, (
-            t,
-            analytic,
-            numeric,
-        )
-
-
-def test_hard_gate_makes_the_t0_initial_condition_exact():
-    torch.manual_seed(0)
-    net = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    with torch.no_grad():
-        net.buoyancy_vel[-1].weight.normal_(0.0, 1.0)
-        net.buoyancy_vel[-1].bias.normal_(0.0, 1.0)
-        net.temperature[-1].weight.normal_(0.0, 1.0)
-    features = torch.rand(64, 12, dtype=torch.float32)
-    features[:, 3] = float(global_time_s(np.array(0.0)))
-    features[:, 4:10] = 0.5
-    features[:, 10] = 0.2
-    features[:, 11] = 0.7
-    with torch.no_grad():
-        uvw, pressure, theta = net.forward_fields(features)
-    assert torch.count_nonzero(uvw) == 0
-    assert torch.allclose(theta, features[:, 11:12])
-    assert torch.count_nonzero(pressure) > 0  # the base pressure head is not gated
-    features[:, 3] = 1.0
-    with torch.no_grad():
-        assert torch.count_nonzero(net.forward_fields(features)[0]) > 0
-
-
 def test_warm_start_refuses_an_earlier_architecture_by_name(tmp_path):
     from training.train_rans_temperature import save_checkpoint
 
@@ -616,177 +494,18 @@ def test_warm_start_refuses_an_earlier_architecture_by_name(tmp_path):
         tmp_path / "old.pth", old, mask, RunConfig(tag="f"), scales, 0, 0, []
     )
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["model_arch"] = "fourier_mlp_v8_global_time"
+    payload["model_arch"] = "fourier_mlp_v10_msrff_silu"
     old_path = tmp_path / "old_arch.pth"
     torch.save(payload, old_path)
     new = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    with pytest.raises(ValueError, match="fourier_mlp_v8_global_time"):
+    with pytest.raises(ValueError, match="fourier_mlp_v10_msrff_silu"):
         warm_start_from(old_path, new, mask, scales)
 
 
-def test_warm_start_refuses_a_checkpoint_with_a_different_potential_basis(tmp_path):
-    from training.train_rans_temperature import save_checkpoint
-
-    geometry, scales, grids, _ = _scene()
-    torch.manual_seed(0)
-    old = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    rng = np.random.default_rng(0)
-    basis = rng.normal(scale=0.1, size=(6, *grids.mask.dims, 3)).astype(np.float32)
-    mask = FluidMask(
-        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
-    )
-    path = save_checkpoint(
-        tmp_path / "basis.pth", old, mask, RunConfig(tag="f"), scales, 0, 0, []
-    )
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["mask"]["potential_basis"] = payload["mask"]["potential_basis"] * 2.0
-    changed_path = tmp_path / "basis_changed.pth"
-    torch.save(payload, changed_path)
-    new = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    with pytest.raises(ValueError, match="potential-flow basis"):
-        warm_start_from(changed_path, new, mask, scales)
-
-
-def test_warm_start_refuses_a_v8_checkpoint_with_a_different_time_coordinate(tmp_path):
-    from training.train_rans_temperature import save_checkpoint
-
-    geometry, scales, grids, _ = _scene()
-    torch.manual_seed(0)
-    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    path = save_checkpoint(
-        tmp_path / "v8.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
-    )
-    payload = torch.load(path, map_location="cpu", weights_only=False)
-    assert payload["scales"]["log_time_t0_s"] == LOG_TIME_T0_S
-    assert payload["scales"]["ramp_time_s"] == RAMP_TIME_S
-    fresh = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    # a different ramp means column 3 is a different coordinate: the weights cannot be carried over
-    edited = {
-        **payload,
-        "scales": {**payload["scales"], "ramp_time_s": 3.0},
-    }
-    changed = tmp_path / "v8_ramp3.pth"
-    torch.save(edited, changed)
-    with pytest.raises(ValueError, match="ramp_time_s"):
-        warm_start_from(changed, fresh, mask, scales)
-    edited_t0 = {
-        **payload,
-        "scales": {**payload["scales"], "log_time_t0_s": 10.0},
-    }
-    changed_t0 = tmp_path / "v8_t0.pth"
-    torch.save(edited_t0, changed_t0)
-    with pytest.raises(ValueError, match="log_time_t0_s"):
-        warm_start_from(changed_t0, fresh, mask, scales)
-    missing = {
-        key: value for key, value in payload["scales"].items() if key != "ramp_time_s"
-    }
-    absent = tmp_path / "v8_no_ramp.pth"
-    torch.save({**payload, "scales": missing}, absent)
-    with pytest.raises(ValueError, match="no ramp_time_s"):
-        warm_start_from(absent, fresh, mask, scales)
-
-
-def test_stage_time_sampler_realises_the_mix_and_stays_in_its_intervals():
-    rng = np.random.default_rng(0)
-    for window in (1, 2, 3, 4):
-        stage = Stage(
-            label="s",
-            window=window,
-            iterations=1,
-            lr=3e-4,
-            parameterised=True,
-            points=SampleConfig(4, 1, 1),
-        )
-        draws = sample_stage_time_s(stage, 4_000, rng)
-        assert draws.shape == (4_000, 1)
-        assert draws.min() >= 0.0 and draws.max() <= 1.0
-        seconds = physical_time_s(torch.as_tensor(draws, dtype=torch.float64)).numpy()
-        for low, high, share, _power in STAGE_TIME_MIX[window - 1]:
-            if high <= low:
-                inside = np.abs(seconds - low) < 1e-6
-            else:
-                inside = (seconds > low + 1e-6) & (seconds < high - 1e-6)
-            assert abs(inside.mean() - share) < 0.025, (
-                window,
-                low,
-                high,
-                inside.mean(),
-                share,
-            )
-    stage4 = Stage(
-        label="s",
-        window=4,
-        iterations=1,
-        lr=3e-4,
-        parameterised=True,
-        points=SampleConfig(4, 1, 1),
-    )
-    vectors = stage_vector_times_s(stage4, 8, rng)
-    assert vectors.shape == (8, 1)
-    t = (
-        physical_time_s(torch.as_tensor(vectors, dtype=torch.float64))
-        .numpy()
-        .reshape(-1)
-    )
-    assert abs(float(t[0]) - 300.0) < 1e-3
-    assert float(t[1]) <= 15.0 + 1e-3
-    single = stage_vector_times_s(
-        Stage(
-            label="s",
-            window=1,
-            iterations=1,
-            lr=3e-4,
-            parameterised=True,
-            points=SampleConfig(4, 1, 1),
-        ),
-        2,
-        rng,
-    )
-    seconds = physical_time_s(torch.as_tensor(single, dtype=torch.float64)).numpy()
-    assert seconds.max() <= 15.0 + 1e-3
-
-
-def test_make_batch_draws_times_from_the_stage_mix():
+def test_export_snapshot_writes_the_steady_field_it_is_evaluated_on(tmp_path):
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
     model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    stage = Stage(
-        label="s4",
-        window=4,
-        iterations=1,
-        lr=3e-4,
-        parameterised=True,
-        points=SampleConfig(60, 24, 18, n_per_slab=8, n_walls=12),
-    )
-    batch = make_batch(
-        model,
-        mask,
-        geometry,
-        grids,
-        fluid,
-        scales,
-        stage,
-        np.random.default_rng(0),
-        batch_mu=2,
-        wall_pool=wall_surface_pool(grids.mask, fluid, geometry, band=0.04),
-    )
-    # vector 0 is the steady instant (s = 1), vector 1 a replay instant (s <= s(15 s))
-    assert float(batch.windows[0, 0, 0, 3]) == 1.0
-    assert float(batch.windows[1, 0, 0, 3]) < 0.34
-    assert 0.0 <= float(batch.interior[:, 3].min())
-    assert float(batch.interior[:, 3].max()) <= 1.0
-
-
-def test_export_snapshot_evaluates_at_the_time_it_labels(tmp_path):
-    geometry, scales, grids, fluid = _scene()
-    torch.manual_seed(0)
-    model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    # the velocity head is zero-initialised on v9: give it weights so u(t) is not identically zero
-    with torch.no_grad():
-        model.velocity.weight.normal_(0.0, 1.0)
-        model.velocity.bias.normal_(0.0, 1.0)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     path = export_snapshot(
         model,
@@ -796,61 +515,26 @@ def test_export_snapshot_evaluates_at_the_time_it_labels(tmp_path):
         fluid,
         (48, 32, 16),
         SNAPSHOT_PARAMS,
-        10.0,
-        tmp_path / "t010.vtu",
+        tmp_path / "steady.vtu",
     )
     cloud = pv.read(path)
-    assert np.allclose(np.asarray(cloud["time_s"]), 10.0)
+    assert "time_s" not in cloud.point_data
     points = np.asarray(cloud.points)
     params = np.repeat(SNAPSHOT_PARAMS, len(points), axis=0)
-    features_10 = to_features(
-        points,
-        np.full((len(points), 1), float(global_time_s(np.array(10.0)))),
-        params,
-        scales,
-    ).to(torch.float32)
-    features_300 = to_features(
-        points,
-        np.ones((len(points), 1)),
-        params,
-        scales,
-    ).to(torch.float32)
+    features = to_features(points, params, scales).to(torch.float32)
     with torch.no_grad():
-        v10 = evaluate(
+        expected = evaluate(
             model,
             mask,
-            features_10,
+            features,
             scales,
-            transient=False,
-            need_jacobian=False,
-            need_laplacian=False,
-        ).uvw.numpy()
-        v300 = evaluate(
-            model,
-            mask,
-            features_300,
-            scales,
-            transient=False,
             need_jacobian=False,
             need_laplacian=False,
         ).uvw.numpy()
     written = np.stack(
         [cloud["velocity_u"], cloud["velocity_v"], cloud["velocity_w"]], axis=1
     )
-    assert not np.allclose(v10, v300)
-    assert np.allclose(written, v10 * scales.u_ref, atol=1e-5)
-
-
-def test_the_causal_floor_warning_threshold_is_named_and_twenty_times_log_every():
-    from training.train_rans_temperature import (
-        CAUSAL_FLOOR_WARNING_STEPS,
-        CAUSAL_WEIGHT_FLOOR,
-        RunConfig,
-    )
-
-    assert CAUSAL_WEIGHT_FLOOR == 0.15
-    assert CAUSAL_FLOOR_WARNING_STEPS == 200
-    assert CAUSAL_FLOOR_WARNING_STEPS >= 20 * RunConfig().log_every
+    assert np.allclose(written, expected * scales.u_ref, atol=1e-5)
 
 
 def test_the_structurally_zero_sealed_term_is_not_a_balancer_key():
@@ -861,11 +545,11 @@ def test_the_structurally_zero_sealed_term_is_not_a_balancer_key():
     assert len(BALANCED_KEYS) == 12
 
 
-def test_max_iters_notice_names_the_silent_four_times_override():
+def test_max_iters_notice_names_the_silent_three_times_override():
     from training.train_rans_temperature import max_iters_notice
 
     assert max_iters_notice(RunConfig()) is None
     notice = max_iters_notice(RunConfig(max_iters=8_000))
     assert notice is not None
-    assert "4 x 8000 = 32000" in notice
-    assert "8000/4000/4000/4000" in notice
+    assert "3 x 8000 = 24000" in notice
+    assert "12000/12000/12000" in notice
