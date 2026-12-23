@@ -869,6 +869,7 @@ class FluidMask(nn.Module):
         grid: DistanceGrid,
         delta_wall: float,
         closed_windows: Sequence[Patch] = (),
+        potential_basis: np.ndarray | None = None,
     ) -> None:
         super().__init__()
         volume = torch.as_tensor(grid.values, dtype=torch.float32).permute(
@@ -905,6 +906,24 @@ class FluidMask(nn.Module):
             self.register_buffer("sealed_low", torch.zeros((0, 3), dtype=torch.float32))
             self.register_buffer(
                 "sealed_high", torch.zeros((0, 3), dtype=torch.float32)
+            )
+        # Impulsive-start potential flow, one field per window at mu_k = 1, sampled exactly like the
+        # wall distance. 113 MB at 192x128x64, so it is a buffer on the mask (which the checkpoint
+        # already stores) rather than a second module to pass around.
+        if potential_basis is not None:
+            basis = torch.as_tensor(np.asarray(potential_basis), dtype=torch.float32)
+            if basis.ndim != 5 or basis.shape[1:] != tuple(grid.dims) + (3,):
+                raise ValueError(
+                    "potential_basis must be (n_windows, nx, ny, nz, 3) on the mask lattice, "
+                    f"got {tuple(basis.shape)} for dims {tuple(grid.dims)}"
+                )
+            volume = basis.permute(0, 4, 3, 2, 1).reshape(
+                1, 3 * basis.shape[0], *reversed(grid.dims)
+            )
+            self.register_buffer("potential_basis", volume)
+        else:
+            self.register_buffer(
+                "potential_basis", torch.zeros((0,), dtype=torch.float32)
             )
 
     def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
@@ -950,6 +969,32 @@ class FluidMask(nn.Module):
 
     def forward(self, coords: torch.Tensor) -> torch.Tensor:
         return torch.tanh(self.wall_distance(coords) / self.delta_wall)
+
+    def potential_velocity(
+        self, coords: torch.Tensor, mu: torch.Tensor
+    ) -> torch.Tensor:
+        """(N, 3) metres + (N, 6) mu -> (N, 3) dimensionless u_pot(x; mu) = sum_k mu_k u_pot^(k)(x).
+
+        Zero when the mask carries no basis and at mu = 0 (the zero-drive room stays exact).
+        """
+        basis = _buffer(self, "potential_basis")
+        if basis.numel() == 0:
+            return torch.zeros_like(coords)
+        origin = _buffer(self, "origin").to(coords.dtype)
+        dims = _buffer(self, "dims").to(coords.dtype)
+        spacing = _buffer(self, "spacing").to(coords.dtype)
+        unit = (coords - origin) / ((dims - 1.0) * spacing)
+        sample = (2.0 * unit - 1.0).reshape(1, 1, 1, -1, 3)
+        values = F.grid_sample(
+            basis.to(coords.dtype),
+            sample,
+            mode="bilinear",
+            align_corners=True,
+            padding_mode="border",
+        )  # (1, 3K, 1, 1, N)
+        n_windows = basis.shape[1] // 3
+        per_window = values.reshape(n_windows, 3, -1).permute(2, 0, 1)  # (N, K, 3)
+        return (mu.to(coords.dtype).unsqueeze(-1) * per_window).sum(dim=1)
 
 
 # ---------------------------------------------------------------------------
@@ -4603,6 +4648,16 @@ def _triple(value: torch.Tensor) -> Tuple[float, float, float]:
     return (flat[0], flat[1], flat[2])
 
 
+def _potential_basis_payload(mask_module: FluidMask) -> torch.Tensor:
+    """(n_windows, nx, ny, nz, 3) physical layout, or an empty tensor when the mask has no basis."""
+    basis = _buffer(mask_module, "potential_basis")
+    if basis.numel() == 0:
+        return torch.zeros((0,))
+    n_windows = basis.shape[1] // 3
+    volume = basis.detach().cpu().reshape(n_windows, 3, *basis.shape[2:])
+    return volume.permute(0, 4, 3, 2, 1).contiguous()
+
+
 def save_checkpoint(
     path: Path,
     model: nn.Module,
@@ -4647,6 +4702,7 @@ def save_checkpoint(
                 # the grid cannot resolve again, and A2 drifts back to 0.0449
                 "sealed_low": _buffer(mask_module, "sealed_low").detach().cpu(),
                 "sealed_high": _buffer(mask_module, "sealed_high").detach().cpu(),
+                "potential_basis": _potential_basis_payload(mask_module),
             },
             "config": {
                 key: (str(value) if isinstance(value, Path) else value)
@@ -4724,9 +4780,15 @@ def load_checkpoint(
         origin=_triple(mask_data["origin"]),
         spacing=_triple(mask_data["spacing"]),
     )
-    mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
-        device=device, dtype=run_dtype
+    saved_basis = mask_data.get("potential_basis")
+    basis_values = (
+        saved_basis.numpy()
+        if saved_basis is not None and int(saved_basis.numel()) > 0
+        else None
     )
+    mask_module = FluidMask(
+        grid, delta_wall=float(mask_data["delta_wall"]), potential_basis=basis_values
+    ).to(device=device, dtype=run_dtype)
     sealed_low = mask_data.get("sealed_low")
     if sealed_low is not None and sealed_low.numel():
         # to the device as well as the dtype: the checkpoint always stores them on the CPU, and a
