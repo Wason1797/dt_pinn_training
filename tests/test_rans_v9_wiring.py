@@ -52,3 +52,52 @@ def test_the_default_run_is_a_384_wide_v9():
     assert cfg.width == 384
     assert cfg.layers == 6
     assert cfg.grid_dims == (192, 128, 64)
+
+
+def test_load_checkpoint_falls_back_when_the_saved_geometry_dir_is_gone(tmp_path):
+    from pathlib import Path
+
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import (
+        GEOMETRY_DIR,
+        FluidMask,
+        FourierMLP,
+        load_checkpoint,
+        reference_scales,
+        save_checkpoint,
+    )
+
+    geometry, grids, _ = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    mask = FluidMask(grids.mask, 0.12)
+    cfg = RunConfig(
+        tag="fixture", geometry_dir=Path("/nonexistent/other_machine/geometries")
+    )
+    path = save_checkpoint(
+        tmp_path / "g.pth",
+        FourierMLP(n_f=8, width=16, layers=2),
+        mask,
+        cfg,
+        scales,
+        0,
+        0,
+        [],
+    )
+    _, _, loaded, _ = load_checkpoint(path, device="cpu")
+    assert loaded.geometry_dir == GEOMETRY_DIR
+    # and an existing saved directory is kept as written
+    local = tmp_path / "geometries"
+    local.mkdir()
+    cfg_local = RunConfig(tag="fixture", geometry_dir=local)
+    path_local = save_checkpoint(
+        tmp_path / "local.pth",
+        FourierMLP(n_f=8, width=16, layers=2),
+        mask,
+        cfg_local,
+        scales,
+        0,
+        0,
+        [],
+    )
+    _, _, loaded_local, _ = load_checkpoint(path_local, device="cpu")
+    assert loaded_local.geometry_dir == local

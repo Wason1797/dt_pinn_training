@@ -5171,7 +5171,17 @@ def load_checkpoint(
             device=device, dtype=run_dtype
         )
     config_values = dict(payload["config"])
-    config_values["geometry_dir"] = Path(config_values["geometry_dir"])
+    saved_geometry = Path(config_values["geometry_dir"])
+    if not saved_geometry.exists():
+        # checkpoints written on another machine (or before the repo moved) carry an absolute
+        # geometry_dir that does not exist here; the local checkout has the same STLs
+        log.warning(
+            "checkpoint geometry_dir %s does not exist here; using %s instead",
+            saved_geometry,
+            GEOMETRY_DIR,
+        )
+        saved_geometry = GEOMETRY_DIR
+    config_values["geometry_dir"] = saved_geometry
     config_values["window_edges"] = tuple(config_values["window_edges"])
     config_values["grid_dims"] = tuple(config_values["grid_dims"])
     config_values["inference_dims"] = tuple(config_values["inference_dims"])
