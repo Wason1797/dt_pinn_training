@@ -708,11 +708,13 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "pr_turbulent, window_edges, grid_dims, network sizes, stage lengths, floors, "
             "seed, tag), <code>scales</code> (centre, l_ref, u_ref, re_0, u_max, window_edges, "
             "d_tau, h_room, delta_wall, delta_frame, t_min, t_span, ri_0, pr_laminar, "
-            "pr_turbulent, log_time_t0_s, ramp_time_s), <code>stage_index</code>, "
+            "pr_turbulent, log_time_t0_s, ramp_time_s, correction_ramp_rate), "
+            "<code>stage_index</code>, "
             "<code>stage_step</code>, <code>iteration</code>, <code>optimiser</code>, "
             "<code>balancer_weights</code>, <code>history</code>. The run manifest gains "
             "<code>potential_basis</code> (version, dims, sha256, faces per window), "
-            "<code>causal_bins</code> and <code>causal_epsilon_by_stage</code>. It is a resume "
+            "<code>causal_bins</code>, <code>causal_loss_ref</code> and "
+            "<code>causal_epsilon_by_stage</code>. It is a resume "
             "file, not a serving file."
         ),
         equations=(
@@ -830,9 +832,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Equation(
                 "12 &middot; causal time weighting of the interior PDE terms",
                 r"w_m = \exp \left( -\epsilon_{\mathrm{causal}} \frac{\sum_{k < m} L_k}"
-                r"{\mathrm{mean}_{k \in \mathrm{pop}} L_k} \right), \quad "
+                r"{M_{\mathrm{pop}} \, L_{\mathrm{ref}}} \right), \quad "
                 r"\mathrm{min\_w\_causal} = \min_{m \in \mathrm{pop}} w_m, \quad "
                 r"\mathrm{CAUSAL\_BINS} = 16, \quad "
+                r"L_{\mathrm{ref}} = 10^{-3}, \quad "
                 r"\epsilon_{\mathrm{causal}} = 0.5,\ 2,\ 5,\ 5",
             ),
         ),
@@ -1172,6 +1175,15 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 ),
             ),
             (
+                "CAUSAL_LOSS_REF",
+                (
+                    "10<sup>&minus;3</sup>, the target interior PDE MSE at which the late-time "
+                    "causal weights unlock toward 1; with the number of populated bins "
+                    "M<sub>pop</sub> it fixes the denominator so the weights depend on "
+                    "convergence rather than on the residual scale."
+                ),
+            ),
+            (
                 "min_w_causal",
                 (
                     "Smallest causal bin weight over the populated bins across the five interior "
@@ -1249,10 +1261,12 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 (
                     "the five interior PDE terms (momentum_x/y/z, continuity, energy) are "
                     "weighted per time bin: w<sub>m</sub> = exp(&minus;&epsilon; "
-                    "&Sigma;<sub>k&lt;m</sub> L<sub>k</sub> / mean(L over populated bins)), "
-                    "&epsilon; = 0.5 / 2 / 5 / 5 by stage, 16 bins, detached weights. Boundary "
+                    "&Sigma;<sub>k&lt;m</sub> L<sub>k</sub> / (M<sub>pop</sub> &middot; "
+                    "L<sub>ref</sub>)) with the fixed target interior MSE L<sub>ref</sub> = "
+                    "10<sup>&minus;3</sup>, &epsilon; = 0.5 / 2 / 5 / 5 by stage, 16 bins, "
+                    "detached weights. Boundary "
                     "terms are unweighted. min_w_causal on the log line shows how strongly the "
-                    "late bins are held back."
+                    "late bins are held back; it rises toward 1 as the early bins converge."
                 ),
             ),
             (

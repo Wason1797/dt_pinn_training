@@ -624,6 +624,29 @@ def test_warm_start_refuses_an_earlier_architecture_by_name(tmp_path):
         warm_start_from(old_path, new, mask, scales)
 
 
+def test_warm_start_refuses_a_checkpoint_with_a_different_potential_basis(tmp_path):
+    from training.train_rans_temperature import save_checkpoint
+
+    geometry, scales, grids, _ = _scene()
+    torch.manual_seed(0)
+    old = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    rng = np.random.default_rng(0)
+    basis = rng.normal(scale=0.1, size=(6, *grids.mask.dims, 3)).astype(np.float32)
+    mask = FluidMask(
+        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
+    )
+    path = save_checkpoint(
+        tmp_path / "basis.pth", old, mask, RunConfig(tag="f"), scales, 0, 0, []
+    )
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["mask"]["potential_basis"] = payload["mask"]["potential_basis"] * 2.0
+    changed_path = tmp_path / "basis_changed.pth"
+    torch.save(payload, changed_path)
+    new = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    with pytest.raises(ValueError, match="potential-flow basis"):
+        warm_start_from(changed_path, new, mask, scales)
+
+
 def test_warm_start_refuses_a_v8_checkpoint_with_a_different_time_coordinate(tmp_path):
     from training.train_rans_temperature import save_checkpoint
 

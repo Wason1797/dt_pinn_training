@@ -1230,12 +1230,16 @@ PROGRESS_TIMES_S: Tuple[float, ...] = (0.0, 10.0, 300.0)
 # RAR scores the pool at the end of window 1 and at the steady instant.
 RAR_SCORE_TIMES_S: Tuple[float, ...] = (15.0, 300.0)
 # Causal time weighting of the interior PDE terms (Wang et al.): the residual of a later time bin is
-# weighted by exp(-epsilon * sum of the earlier bins' losses / the mean over POPULATED bins). The
-# division makes epsilon dimensionless -- the residuals here are mean squares of order 1e-4, where a
-# bare exp(-0.5 * 0.01) would be 0.995 and the weighting a no-op -- and it must average over the
-# populated bins only: stage 1 samples s in [0, 0.337], so 10 of the 16 bins are empty there, and a
-# mean over all 16 would divide the scale by 0.375 and multiply epsilon by 2.67 in stage 1 alone.
+# weighted by exp(-epsilon * sum of the earlier bins' losses / (M_pop * CAUSAL_LOSS_REF)), where
+# M_pop is the number of populated bins (stage 1 samples s in [0, 0.337], so 10 of the 16 bins are
+# empty there) and CAUSAL_LOSS_REF is the target interior PDE MSE at which late-time bins unlock.
+# Do NOT normalise by the bins' own mean: that makes the exponent scale-free, so equal residuals
+# of any size give w_m = exp(-epsilon m) and stage 4's steady rows never unlock (review finding:
+# 7e-30 % of the interior gradient on the 5 931 steady points).
 CAUSAL_BINS = 16
+CAUSAL_LOSS_REF = (
+    1e-3  # target interior PDE MSE where late-time causal weights unlock toward 1.0
+)
 CAUSAL_EPSILON_BY_STAGE: Tuple[float, ...] = (0.5, 2.0, 5.0, 5.0)
 
 
@@ -2024,8 +2028,10 @@ def write_manifest(
             "pr_turbulent": float(scales.pr_turbulent),
             "log_time_t0_s": float(LOG_TIME_T0_S),
             "ramp_time_s": float(RAMP_TIME_S),
+            "correction_ramp_rate": float(CORRECTION_RAMP_RATE),
         },
         "causal_bins": CAUSAL_BINS,
+        "causal_loss_ref": float(CAUSAL_LOSS_REF),
         "causal_epsilon_by_stage": [float(value) for value in CAUSAL_EPSILON_BY_STAGE],
         "potential_basis": basis_record,
         "stage_time_mix": [
@@ -3776,19 +3782,26 @@ def scalar_losses(
 def causal_bin_weights(
     bin_losses: torch.Tensor, epsilon: float, populated: torch.Tensor | None = None
 ) -> torch.Tensor:
-    """(M,) detached w_m = exp(-epsilon * sum_{k < m} L_k / mean_{populated}(L)); w_0 = 1."""
+    """(M,) detached w_m = exp(-epsilon * sum_{k < m} L_k / (M_pop * CAUSAL_LOSS_REF)); w_0 = 1.
+
+    The denominator is a FIXED loss reference times the number of populated bins, not the bins'
+    own mean: a mean-normalised exponent is scale-free and therefore independent of convergence --
+    equal residuals of any size give w_m = exp(-epsilon * m) and the late bins never unlock
+    (measured on the stage-4 draw: 5 931 steady-point rows in bin 15 carried 7e-30 % of the
+    interior gradient at epsilon = 5). With the fixed reference, unconverged early bins still hold
+    the late ones back, and converged bins (L ~ 1e-4) release them: w_15 ~ 0.63 at epsilon = 5.
+    """
     detached = bin_losses.detach()
     if populated is None:
-        scale = detached.mean().clamp_min(1e-20)
+        n_pop = max(1, int(detached.numel()))
     else:
         present = populated.to(detached.device).bool()
-        if bool(present.any()):
-            scale = detached[present].mean().clamp_min(1e-20)
-        else:
-            scale = detached.new_full((), 1e-20)
+        n_pop = max(1, int(present.sum().item()))
     shifted = torch.zeros_like(detached)
     shifted[1:] = torch.cumsum(detached[:-1], dim=0)
-    return torch.exp(-float(epsilon) * shifted / scale).detach()
+    return torch.exp(
+        -float(epsilon) * shifted / (float(n_pop) * CAUSAL_LOSS_REF)
+    ).detach()
 
 
 def causal_time_weights(
@@ -5021,6 +5034,7 @@ def save_checkpoint(
                 "pr_turbulent": scales.pr_turbulent,
                 "log_time_t0_s": float(LOG_TIME_T0_S),
                 "ramp_time_s": float(RAMP_TIME_S),
+                "correction_ramp_rate": float(CORRECTION_RAMP_RATE),
             },
             "stage_index": int(stage_index),
             "stage_step": int(stage_step),
@@ -5143,14 +5157,10 @@ def warm_start_from(
                 "needs the same network shape (change the flag or start this run without "
                 "--warm-start)."
             )
-    if saved_arch == "fourier_mlp_v3":
-        wanted_in, wanted_out = 10, 4
-    else:
-        wanted_in, wanted_out = int(model.in_features), int(model.out_features)
+    wanted_in = int(model.in_features)
+    wanted_out = int(model.out_features)
     loaded_in = int(shape["in_features"])
-    loaded_out = int(
-        shape.get("out_features", 4 if saved_arch == "fourier_mlp_v3" else 5)
-    )
+    loaded_out = int(shape.get("out_features", 5))
     if (loaded_in, loaded_out) != (wanted_in, wanted_out):
         raise ValueError(
             f"{path} has in_features={loaded_in}, out_features={loaded_out}, this warm-start "
@@ -5179,6 +5189,7 @@ def warm_start_from(
     for name, now in (
         ("log_time_t0_s", float(LOG_TIME_T0_S)),
         ("ramp_time_s", float(RAMP_TIME_S)),
+        ("correction_ramp_rate", float(CORRECTION_RAMP_RATE)),
     ):
         if name not in saved:
             if saved_arch == MODEL_ARCH:
@@ -5223,7 +5234,27 @@ def warm_start_from(
         origin=_triple(mask_data["origin"]),
         spacing=_triple(mask_data["spacing"]),
     )
-    loaded_mask = FluidMask(loaded_grid, delta_wall=float(mask_data["delta_wall"]))
+    saved_basis = mask_data.get("potential_basis")
+    basis_values = (
+        saved_basis.numpy()
+        if saved_basis is not None and int(saved_basis.numel()) > 0
+        else None
+    )
+    loaded_mask = FluidMask(
+        loaded_grid,
+        delta_wall=float(mask_data["delta_wall"]),
+        potential_basis=basis_values,
+    )
+    local_basis = _buffer(mask_module, "potential_basis")
+    loaded_basis = _buffer(loaded_mask, "potential_basis").to(device=local_basis.device)
+    if tuple(local_basis.shape) != tuple(loaded_basis.shape) or (
+        loaded_basis.numel() > 0
+        and not torch.allclose(local_basis.float(), loaded_basis.float(), atol=1e-6)
+    ):
+        raise ValueError(
+            f"{path} carries a potential-flow basis that differs from this run's; a warm "
+            "start must use the same grid_dims and the same basis version."
+        )
     local_volume = _buffer(mask_module, "values")
     loaded_volume = _buffer(loaded_mask, "values").to(device=local_volume.device)
     if tuple(local_volume.shape) != tuple(loaded_volume.shape) or not torch.allclose(
@@ -6310,6 +6341,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         closed_windows=geometry.closed_windows,
         potential_basis=basis,
     ).to(device=device, dtype=dtype)
+    del basis  # the mask buffer holds the tensor copy; release the 113 MB host array
     if cfg.warm_start:
         model, mask_module = warm_start_from(
             Path(cfg.warm_start), model, mask_module, scales
