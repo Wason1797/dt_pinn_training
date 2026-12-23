@@ -185,3 +185,19 @@ def test_solving_two_windows_equals_the_sum_of_two_single_solves():
     phi_a = solve_potential_phi(fluid, origin, spacing, [window_a], [door])
     phi_b = solve_potential_phi(fluid, origin, spacing, [window_b], [door])
     assert np.allclose(phi_both[0] + phi_both[1], phi_a[0] + phi_b[0], atol=1e-6)
+
+
+def test_a_one_voxel_wall_does_not_let_one_side_overwrite_the_others_ghost_cell():
+    # a solid slab one voxel thick at x = 4: nodes x = 3 and x = 5 both put a ghost cell at x = 4
+    # (a shared padded array made the -1 write overwrite the +1 ghost). With phi = x and a no-flow
+    # ghost the central difference is 0.5 on both sides; the old version read 1.5 at x = 3.
+    fluid = np.ones((9, 3, 3), dtype=bool)
+    fluid[4, :, :] = False
+    h = 0.1
+    x = np.arange(9) * h
+    phi = np.broadcast_to(x[None, :, None, None], (1, 9, 3, 3)).astype(np.float64)
+    basis = potential_basis_from_phi(phi, fluid, (0.0, 0.0, 0.0), (h, h, h), [], [])
+    assert basis[0, 3, 1, 1, 0] == pytest.approx(0.5, rel=1e-5)
+    assert basis[0, 5, 1, 1, 0] == pytest.approx(0.5, rel=1e-5)
+    assert float(np.abs(basis[0, :, :, :, 1:]).max()) == 0.0
+    assert np.count_nonzero(basis[0, 4]) == 0

@@ -240,40 +240,40 @@ def potential_basis_from_phi(
     windows: Sequence[ApertureSpec],
     doors: Sequence[ApertureSpec],
 ) -> np.ndarray:
-    """(n_windows, nx, ny, nz, 3) float32 basis u_tilde^(k) = grad phi_k / U_ref, zero off-fluid."""
+    """(n_windows, nx, ny, nz, 3) float32 basis u_tilde^(k) = grad phi_k, zero off-fluid.
+
+    ``phi_k`` is already the dimensionless potential (``solve_potential_phi`` stores it scaled by
+    1 / U_ref), so its finite-difference gradient is the dimensionless velocity basis directly.
+    The ghost values are built per direction with ``_shifted`` instead of through one shared padded
+    array: with a shared array the ``step = -1`` ghost write overwrote the ``step = +1`` ghost of a
+    1-voxel-thick solid wall with fluid on both sides (measured 2.99e-2 error on a synthetic
+    1-voxel pillar; the room's walls and pillars are multi-voxel thick, but the fix is free).
+    """
     tables = build_face_tables(fluid, origin, spacing, windows, doors)
     h = np.asarray(spacing, dtype=np.float64)
     shape = fluid.shape
     basis = np.zeros((phi.shape[0], *shape, 3), dtype=np.float32)
     for k in range(phi.shape[0]):
-        padded = np.zeros(tuple(size + 2 for size in shape), dtype=np.float64)
-        padded[1:-1, 1:-1, 1:-1] = phi[k]
-        for axis, step in DIRECTIONS:
-            neighbour = _shifted(fluid, axis, step, False)
-            boundary = fluid & ~neighbour
-            ghost = phi[k].copy()
-            window_here = tables.window_g.get((axis, step))
-            if window_here is not None:
-                ghost = ghost + h[axis] * window_here[k]
-            door_here = tables.door.get((axis, step))
-            if door_here is not None:
-                ghost = np.where(door_here, 0.0, ghost)
-            ghost = np.where(boundary, ghost, 0.0)
-            target = [slice(1, -1)] * 3
-            if step > 0:
-                target[axis] = slice(2, None)
-            else:
-                target[axis] = slice(0, -2)
-            view = padded[tuple(target)]
-            padded[tuple(target)] = np.where(boundary, ghost, view)
         for axis in range(3):
-            low = [slice(1, -1)] * 3
-            high = [slice(1, -1)] * 3
-            low[axis] = slice(0, -2)
-            high[axis] = slice(2, None)
-            derivative = (padded[tuple(high)] - padded[tuple(low)]) / (2.0 * h[axis])
-            basis[k, ..., axis] = derivative.astype(np.float32)
-        basis[k][~fluid] = 0.0
+            side_values: Dict[int, np.ndarray] = {}
+            for step in (1, -1):
+                key = (axis, step)
+                neighbour = _shifted(fluid, axis, step, False)
+                boundary = fluid & ~neighbour
+                # ghost cell on a boundary face: phi_i + h * (u . n_out); doors are phi = 0
+                ghost = phi[k].copy()
+                window_here = tables.window_g.get(key)
+                if window_here is not None:
+                    ghost = ghost + h[axis] * window_here[k]
+                door_here = tables.door.get(key)
+                if door_here is not None:
+                    ghost = np.where(door_here, 0.0, ghost)
+                neighbour_phi = _shifted(phi[k], axis, step, 0.0)
+                side_values[step] = np.where(
+                    neighbour, neighbour_phi, np.where(boundary, ghost, 0.0)
+                )
+            derivative = (side_values[1] - side_values[-1]) / (2.0 * h[axis])
+            basis[k, ..., axis] = np.where(fluid, derivative, 0.0).astype(np.float32)
     return basis
 
 

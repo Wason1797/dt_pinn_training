@@ -5183,9 +5183,10 @@ def warm_start_from(
                 f"{path} was written for {name}={before:.6g}, this run has {name}={now:.6g}; "
                 "a warm start must use the same thermal scales."
             )
-    # The time column means s(t) with these two constants; a run with a different t0 or ramp would
-    # read a v8 weight set as a different coordinate (MODEL_ARCH is bumped when they change, so
-    # this only catches an edited constant or a hand-built payload).
+    # The time column means s(t) with these constants, and the velocity correction is gated by
+    # CORRECTION_RAMP_RATE; a run with a different t0, ramp or correction rate would read a v9
+    # weight set as a different coordinate (MODEL_ARCH is bumped when they change, so this only
+    # catches an edited constant or a hand-built payload).
     for name, now in (
         ("log_time_t0_s", float(LOG_TIME_T0_S)),
         ("ramp_time_s", float(RAMP_TIME_S)),
@@ -6142,7 +6143,15 @@ content* is unchanged from 2 -- but the bump stays. A v2 cache written before th
 fine is exactly what this counter exists to rule out. Rebuilding is 7 s.
 """
 
-POTENTIAL_BASIS_VERSION = 1  # bump when the solver, the BCs or the taper profile change
+POTENTIAL_BASIS_VERSION = 2
+"""Bumped when the solver, the BCs, the taper profile or the gradient stencil change.
+
+2: potential_basis_from_phi builds ghost values per (axis, direction) with _shifted instead of one
+shared padded array. The shared array let a ghost write in one direction overwrite a ghost in
+another (not only 1-voxel walls: any solid boundary cell face-adjacent to two fluid cells, e.g. a
+corner -- measured on the 96x64x32 room lattice: 8 283 of the boundary nodes differed, max 0.58).
+A v1 cache file is rejected and rebuilt on the next run.
+"""
 
 
 def main(argv: Sequence[str] | None = None) -> int:
