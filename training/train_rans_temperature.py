@@ -3160,6 +3160,7 @@ def momentum_residual(
     keep_divergence: bool = True,
     jac: torch.Tensor | None = None,
     lap: torch.Tensor | None = None,
+    div_grad: torch.Tensor | None = None,
     nu_grad: torch.Tensor | None = None,
     theta: torch.Tensor | None = None,
     theta_room: torch.Tensor | None = None,
@@ -3176,9 +3177,10 @@ def momentum_residual(
     ``dt_tau=None`` skips the time term (steady scoring), and passing a ``dt_tau`` without
     ``du_dtau`` is an error rather than a silent zero.
     ``jac``/``lap`` are optional precomputed derivatives: the trainer always passes them, the gates
-    never do. ``nu_grad`` is the optional precomputed ``grad nu_eff`` (``interior_residuals``
-    computes it once for momentum and energy together). ``keep_divergence=False`` drops
-    ``nu*dR_cont/dx_i``; the gate measures that difference
+    never do. ``div_grad`` is the optional precomputed ``grad(div u~)`` (``evaluate``'s Laplacian
+    loop produces it) and ``nu_grad`` the optional ``grad nu_eff`` (``interior_residuals``
+    computes it once for momentum and energy together); when omitted they are computed here.
+    ``keep_divergence=False`` drops ``nu*dR_cont/dx_i``; the gate measures that difference
     against ``nu*|dR_cont/dx_i|`` so nobody can "simplify" the term away later.
 
     Three details that are sign errors waiting to happen:
@@ -3229,7 +3231,9 @@ def momentum_residual(
         nu_gradient = torch.zeros_like(coords)
     product_rule = -2.0 * (strain * nu_gradient.unsqueeze(1)).sum(dim=-1)
     if keep_divergence:
-        if divergence.requires_grad:
+        if div_grad is not None:
+            divergence_gradient = div_grad
+        elif divergence.requires_grad:
             divergence_gradient = torch.autograd.grad(
                 divergence.sum(), coords, create_graph=True, retain_graph=True
             )[0]
@@ -4271,6 +4275,7 @@ def interior_residuals(
         du_dtau=interior.du_dtau,
         jac=interior.jacobian,
         lap=interior.laplacian,
+        div_grad=interior.div_grad,
         nu_grad=nu_grad,
         theta=interior.theta,
         theta_room=interior.theta_room,

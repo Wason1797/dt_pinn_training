@@ -21,6 +21,8 @@ from training.train_rans_temperature import (
     evaluate,
     global_time_s,
     interior_residuals,
+    jacobian,
+    laplacian_and_div_grad,
     momentum_force_scale,
     momentum_residual,
     quiescent_gate,
@@ -191,3 +193,52 @@ def test_the_four_column_leaf_gives_the_same_jacobian_time_term_and_theta_gradie
     assert torch.allclose(field.du_dtau, du_ds * chain, atol=1e-12, rtol=1e-10)
     assert torch.allclose(field.grad_theta, theta_grad, atol=1e-12, rtol=1e-10)
     assert torch.allclose(field.dtheta_dtau, dtheta_ds * chain, atol=1e-12, rtol=1e-10)
+
+
+def test_laplacian_and_div_grad_are_exact_on_a_quadratic_field():
+    coords = torch.tensor(
+        [[0.0, 0.0, 0.0], [0.3, -0.7, 1.1], [-2.0, 0.5, 0.25]],
+        dtype=torch.float64,
+        requires_grad=True,
+    )
+    x, y, z = coords[:, 0:1], coords[:, 1:2], coords[:, 2:3]
+    uvw = torch.cat([x.pow(2) + 3.0 * y * z, y.pow(2), 2.0 * x * z + z.pow(2)], dim=1)
+    jac = jacobian(uvw, coords)
+    lap, div_grad = laplacian_and_div_grad(jac, coords)
+    assert torch.allclose(lap, torch.full_like(lap, 2.0), atol=1e-12)
+    # div = 2x + 2y + (2x + 2z) = 4x + 2y + 2z -> grad = (4, 2, 2)
+    expected = torch.tensor([[4.0, 2.0, 2.0]] * 3, dtype=torch.float64)
+    assert torch.allclose(div_grad, expected, atol=1e-12)
+
+
+def test_momentum_residual_uses_a_supplied_div_grad_exactly():
+    _, _, _, scales, model, mask, stage, features = _v10_scene()
+    field = evaluate(
+        model, mask, features, scales, True, need_jacobian=True, need_laplacian=True
+    )
+    nu_eff, _ = _effective_viscosities(field, scales, 0.0)
+    kwargs = dict(
+        dt_tau=1.0,
+        du_dtau=field.du_dtau,
+        jac=field.jacobian,
+        lap=field.laplacian,
+        theta=field.theta,
+        theta_room=field.theta_room,
+        ri_0=scales.ri_0,
+    )
+    supplied = momentum_residual(
+        field.uvw,
+        field.pressure,
+        field.coords,
+        nu_eff,
+        div_grad=field.div_grad,
+        **kwargs,
+    )
+    computed = momentum_residual(
+        field.uvw, field.pressure, field.coords, nu_eff, **kwargs
+    )
+    assert torch.allclose(supplied, computed, atol=1e-12, rtol=1e-10)
+    dropped = momentum_residual(
+        field.uvw, field.pressure, field.coords, nu_eff, keep_divergence=False, **kwargs
+    )
+    assert not torch.allclose(supplied, dropped)
