@@ -4617,6 +4617,23 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
     return stages
 
 
+def max_iters_notice(cfg: RunConfig) -> str | None:
+    """Warning text when ``max_iters`` overrides every stage length, else None.
+
+    ``plan_stages`` sets ``lengths = [cfg.max_iters] * 4``: passing ``--max-iters 8000`` turned
+    the configured 8 000/4 000/4 000/4 000 = 20 000 steps into 4 x 8 000 = 32 000 in
+    rans_dynamic_1 with nothing on the log line saying so.
+    """
+    if cfg.max_iters <= 0:
+        return None
+    planned = (cfg.stage1_w1, cfg.stage1_w2, cfg.stage2_w3, cfg.stage3)
+    return (
+        f"--max-iters {cfg.max_iters} overrides every stage length: this run is "
+        f"4 x {cfg.max_iters} = {4 * cfg.max_iters} steps, not the configured "
+        f"{'/'.join(str(value) for value in planned)} = {sum(planned)} schedule"
+    )
+
+
 def resolve_device(requested: str) -> str:
     """``auto`` -> mps, then cuda, then cpu. Recorded in the config and the manifest."""
     if requested != "auto":
@@ -6338,6 +6355,9 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     rng = np.random.default_rng(cfg.seed)
     stages = plan_stages(cfg)
+    notice = max_iters_notice(cfg)
+    if notice is not None:
+        log.warning("%s", notice)
     sampled = sample_interior(cfg.points_interior, grids.mask, fluid, geometry, rng)
     print(
         "[4/7] samples ......... %d interior, mix %s"

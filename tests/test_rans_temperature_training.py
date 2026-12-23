@@ -859,3 +859,13 @@ def test_the_structurally_zero_sealed_term_is_not_a_balancer_key():
     assert "sealed" not in BALANCED_KEYS
     assert set(BALANCED_KEYS) == set(LOSS_KEYS) - {"sealed"}
     assert len(BALANCED_KEYS) == 12
+
+
+def test_max_iters_notice_names_the_silent_four_times_override():
+    from training.train_rans_temperature import max_iters_notice
+
+    assert max_iters_notice(RunConfig()) is None
+    notice = max_iters_notice(RunConfig(max_iters=8_000))
+    assert notice is not None
+    assert "4 x 8000 = 32000" in notice
+    assert "8000/4000/4000/4000" in notice
