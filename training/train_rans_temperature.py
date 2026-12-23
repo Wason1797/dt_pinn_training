@@ -2886,6 +2886,9 @@ class Field:
     grad_theta: torch.Tensor | None = None  # (N, 3) d theta / d x~
     lap_theta: torch.Tensor | None = None  # (N, 1) sum_j d2 theta / dx~_j^2
     dtheta_dtau: torch.Tensor | None = None  # (N, 1) d theta / d(t~)
+    div_grad: torch.Tensor | None = (
+        None  # (N, 3) grad(div u~) from the Laplacian's passes
+    )
 
 
 def jacobian(field: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
@@ -2899,19 +2902,34 @@ def jacobian(field: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
     return torch.stack(rows, dim=1)
 
 
-def laplacian_from_jacobian(jac: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
-    """(N,3,3) -> (N,3): the second derivatives only, using the Jacobian already in hand. Nine passes."""
+def laplacian_and_div_grad(
+    jac: torch.Tensor, coords: torch.Tensor
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """(N,3,3) -> (lap (N,3), grad(div u~) (N,3)) in nine backward passes total.
+
+    ``grad(div u)`` is ``sum_i d^2 u_i / (dx_i dx_k)`` = ``sum_i`` of the nine gradients at
+    ``i == j``, so it falls out of the Laplacian's own loop at no extra pass. ``coords`` is the
+    derivative leaf: (N, 3) in a steady pass, (N, 4) when the global time column is a leaf too;
+    only the first three columns are spatial.
+    """
     rows = []
+    div_grad = torch.zeros_like(coords[:, :3])
     for i in range(3):
-        rows.append(
-            sum(
-                torch.autograd.grad(
-                    jac[:, i, j].sum(), coords, create_graph=True, retain_graph=True
-                )[0][:, j]
-                for j in range(3)
-            )
-        )
-    return torch.stack(rows, dim=1)
+        row_total = None
+        for j in range(3):
+            g_ij = torch.autograd.grad(
+                jac[:, i, j].sum(), coords, create_graph=True, retain_graph=True
+            )[0][:, :3]
+            row_total = g_ij[:, j] if row_total is None else row_total + g_ij[:, j]
+            if i == j:
+                div_grad = div_grad + g_ij
+        rows.append(row_total)
+    return torch.stack(rows, dim=1), div_grad
+
+
+def laplacian_from_jacobian(jac: torch.Tensor, coords: torch.Tensor) -> torch.Tensor:
+    """(N,3,3) -> (N,3): the second derivatives only, using the Jacobian already in hand."""
+    return laplacian_and_div_grad(jac, coords)[0]
 
 
 QUIESCENT_DELTA = 0.004
@@ -2949,12 +2967,17 @@ def evaluate(
 
     * the residual is dimensionless, so the spatial leaf is ``x̃`` -- differentiating in metres scales
       advection by ``L_ref = 7.74`` and diffusion by ``L_ref² = 59.8``;
-    * the transient term needs du/d(t~), so **the time column must be a leaf too** when
-      ``transient`` is true. The network's column is the global time s, so the derivative
-      differentiated here is d/ds and multiplied by ``ds/dt~`` (``ds_dt_tilde``): what comes out is
-      already d/d(t~), which is why ``interior_residuals`` hands the residual ``dt_tau = 1.0``. A
-      plain ``cat`` of the columns leaves the column without a graph and ``autograd.grad`` raises
+    * the transient term needs du/d(t~), so the time column must be differentiable in the graph.
+      In v10 the three spatial columns and the time column share ONE ``(N, 4)`` leaf ``xt``; the
+      slices ``x_tilde`` / ``tau`` are built from it and the forward pass reads ``linked`` built
+      from those slices, so ``x_tilde`` stays an ancestor of the pressure and viscosity fields
+      that ``momentum_residual`` differentiates w.r.t. ``coords``. The network's column is the
+      global time s, so the derivative differentiated here is d/ds and multiplied by ``ds/dt~``
+      (``ds_dt_tilde``): what comes out is already d/d(t~), which is why ``interior_residuals``
+      hands the residual ``dt_tau = 1.0``. A plain ``cat`` of the columns without a leaf raises
       ``One of the differentiated Tensors does not require grad``.
+    * three backward passes on ``uvw`` w.r.t. ``xt`` give the Jacobian (columns 0:3) and du/ds
+      (column 3) at once, and one on ``theta`` gives grad theta and dtheta/ds.
 
     The centre is built on ``x_tilde.device``: a CPU tensor here makes every later subtraction fail on
     MPS with ``Expected all tensors to be on the same device``.
@@ -2972,13 +2995,27 @@ def evaluate(
             "graph. Wrap the call in torch.enable_grad() or pass "
             "need_jacobian=False, need_laplacian=False"
         )
-    x_tilde = features[:, :3].detach().clone().requires_grad_(True)
-    tau = features[:, 3:4].detach().clone()
     if transient:
-        tau.requires_grad_(True)
-    linked = torch.cat(
-        [x_tilde, tau, features[:, 4:]], dim=-1
-    )  # params: 6 mu + theta_in + theta_room pass through untouched
+        # One (N, 4) leaf: the three spatial columns and the global time column together. Three
+        # backward passes on uvw then give both the Jacobian (columns 0:3) and du/ds (column 3),
+        # and one on theta gives both grad theta and dtheta/ds: four fewer passes per step than
+        # differentiating x and s separately, with identical values.
+        xt = features[:, :4].detach().clone().requires_grad_(True)
+        x_tilde = xt[:, :3]
+        tau = xt[:, 3:4]
+        derivative_leaf = xt
+        # Build `linked` from the SLICES x_tilde and tau, not from xt directly: x_tilde is what
+        # Field.coords carries, and momentum_residual / interior_residuals differentiate p and
+        # nu_eff w.r.t. coords. A sibling slice of xt is NOT in p's graph (xt -> cat -> head),
+        # so autograd.grad(p, x_tilde) would raise "One of the differentiated Tensors appears to
+        # not have been used in the graph". Through x_tilde the leaf is still xt, so
+        # jacobian(uvw, derivative_leaf) and theta_grad w.r.t. xt keep working.
+        linked = torch.cat([x_tilde, tau, features[:, 4:]], dim=-1)
+    else:
+        x_tilde = features[:, :3].detach().clone().requires_grad_(True)
+        tau = features[:, 3:4].detach().clone()
+        derivative_leaf = x_tilde
+        linked = torch.cat([x_tilde, tau, features[:, 4:]], dim=-1)
     if isinstance(model, FourierMLP):
         raw_uvw, raw_pressure, theta = model.forward_fields(linked)
     else:
@@ -2989,58 +3026,70 @@ def evaluate(
     coords_m = x_tilde * scales.l_ref + centre
     distance = mask_module.wall_distance(coords_m)  # metres, differentiable
     ell = torch.tanh(distance / mask_module.delta_wall)
-    # v9: the total velocity is the impulsive-start potential flow plus the gated correction. Both
-    # are linear in mu (u_pot = sum_k mu_k u_pot^(k)), so a shut room is exactly still; the wall
-    # mask multiplies the sum, so continuity and momentum see the masked field. Pressure and
-    # temperature are deliberately not masked.
+    # v9 ansatz, unchanged: the total velocity is the potential flow plus the gated correction
     mu = linked[:, 4:10]
     u_pot = mask_module.potential_velocity(coords_m, mu)
     uvw = ell * (u_pot + quiescent_gate(mu) * raw_uvw)
     # theta is NOT masked by ell or quiescent_gate
     theta_room = linked[:, 11:12]
-    jac = jacobian(uvw, x_tilde) if need_jacobian else None
-    lap = (
-        laplacian_from_jacobian(jac, x_tilde)
-        if need_laplacian and jac is not None
-        else None
-    )
+    chain = ds_dt_tilde(tau.detach(), scales) if transient else None
+    full_jac = (
+        jacobian(uvw, derivative_leaf) if need_jacobian else None
+    )  # (N, 3, 3 or 4)
+    jac = full_jac[:, :, :3] if full_jac is not None else None
     du_dtau = None
-    chain = None
     if transient:
-        # du/d(t~) = (du/ds)(ds/dt~): the network's time column is the global s, and the residuals
-        # add du_dtau / dt_tau with dt_tau = 1.0, so this is the physical-time derivative the old
-        # window-local tau/dt_tau pair produced. The chain factor is detached: it depends on the
-        # time column only, never on a parameter, and detaching it keeps an ExpBackward0 and a
-        # MulBackward0 node per derivative pass out of every backward for no gradient change.
-        chain = ds_dt_tilde(tau.detach(), scales)
-        du_dtau = (
-            torch.stack(
-                [
-                    torch.autograd.grad(
-                        uvw[:, i].sum(), tau, create_graph=True, retain_graph=True
-                    )[0][:, 0]
-                    for i in range(3)
-                ],
-                dim=1,
+        if full_jac is not None:
+            du_dtau = full_jac[:, :, 3] * chain
+        else:
+            du_dtau = (
+                torch.stack(
+                    [
+                        torch.autograd.grad(
+                            uvw[:, i].sum(),
+                            derivative_leaf,
+                            create_graph=True,
+                            retain_graph=True,
+                        )[0][:, 3]
+                        for i in range(3)
+                    ],
+                    dim=1,
+                )
+                * chain
             )
-            * chain
-        )
+    lap = None
+    div_grad = None
+    if need_laplacian and jac is not None:
+        lap, div_grad = laplacian_and_div_grad(jac, derivative_leaf)
     grad_theta = None
     lap_theta = None
+    dtheta_dtau = None
     if need_jacobian:
-        grad_theta = torch.autograd.grad(
+        theta_grad = torch.autograd.grad(
             theta,
-            x_tilde,
+            derivative_leaf,
             torch.ones_like(theta),
             create_graph=True,
             retain_graph=True,
         )[0]
+        grad_theta = theta_grad[:, :3]
+        if transient:
+            dtheta_dtau = theta_grad[:, 3:4] * chain
+    elif transient:
+        time_grad = torch.autograd.grad(
+            theta,
+            derivative_leaf,
+            torch.ones_like(theta),
+            create_graph=True,
+            retain_graph=True,
+        )[0]
+        dtheta_dtau = time_grad[:, 3:4] * chain
     if need_laplacian and grad_theta is not None:
         lap_theta = torch.stack(
             [
                 torch.autograd.grad(
                     grad_theta[:, j].sum(),
-                    x_tilde,
+                    derivative_leaf,
                     create_graph=True,
                     retain_graph=True,
                 )[0][:, j]
@@ -3048,18 +3097,6 @@ def evaluate(
             ],
             dim=1,
         ).sum(dim=1, keepdim=True)
-    dtheta_dtau = None
-    if transient:
-        dtheta_dtau = (
-            torch.autograd.grad(
-                theta,
-                tau,
-                torch.ones_like(theta),
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-            * chain
-        )
     return Field(
         coords=x_tilde,
         uvw=uvw,
@@ -3075,6 +3112,7 @@ def evaluate(
         grad_theta=grad_theta,
         lap_theta=lap_theta,
         dtheta_dtau=dtheta_dtau,
+        div_grad=div_grad,
     )
 
 

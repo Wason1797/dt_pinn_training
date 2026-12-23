@@ -16,12 +16,14 @@ from training.train_rans_temperature import (
     _effective_viscosity,
     continuity,
     continuity_velocity_scale,
+    ds_dt_tilde,
     energy_residual,
     evaluate,
     global_time_s,
     interior_residuals,
     momentum_force_scale,
     momentum_residual,
+    quiescent_gate,
     reference_scales,
     to_features,
 )
@@ -139,3 +141,53 @@ def test_the_effective_viscosities_are_one_call_with_two_outputs():
     assert torch.allclose(
         alpha, _effective_diffusivity(interior, scales, 0.0), atol=1e-12
     )
+
+
+def test_the_four_column_leaf_gives_the_same_jacobian_time_term_and_theta_gradients():
+    _, _, _, scales, model, mask, stage, features = _v10_scene()
+    field = evaluate(
+        model, mask, features, scales, True, need_jacobian=True, need_laplacian=True
+    )
+    assert field.jacobian.shape == (len(features), 3, 3)
+    assert field.du_dtau.shape == (len(features), 3)
+    assert field.grad_theta.shape == (len(features), 3)
+    assert field.dtheta_dtau.shape == (len(features), 1)
+    # reference: separate leaves for x and s, the pre-v10 layout
+    x = features[:, :3].detach().clone().requires_grad_(True)
+    s = features[:, 3:4].detach().clone().requires_grad_(True)
+    linked = torch.cat([x, s, features[:, 4:]], dim=-1)
+    raw_uvw, _, theta = model.forward_fields(linked)
+    centre = torch.as_tensor(scales.centre, dtype=x.dtype)
+    coords_m = x * scales.l_ref + centre
+    ell = torch.tanh(mask.wall_distance(coords_m) / mask.delta_wall)
+    mu = linked[:, 4:10]
+    uvw = ell * (mask.potential_velocity(coords_m, mu) + quiescent_gate(mu) * raw_uvw)
+    jac = torch.stack(
+        [
+            torch.autograd.grad(
+                uvw[:, i].sum(), x, create_graph=True, retain_graph=True
+            )[0]
+            for i in range(3)
+        ],
+        dim=1,
+    )
+    du_ds = torch.stack(
+        [
+            torch.autograd.grad(
+                uvw[:, i].sum(), s, create_graph=True, retain_graph=True
+            )[0][:, 0]
+            for i in range(3)
+        ],
+        dim=1,
+    )
+    theta_grad = torch.autograd.grad(
+        theta, x, torch.ones_like(theta), create_graph=True, retain_graph=True
+    )[0]
+    dtheta_ds = torch.autograd.grad(
+        theta, s, torch.ones_like(theta), create_graph=True, retain_graph=True
+    )[0]
+    assert torch.allclose(field.jacobian, jac, atol=1e-12, rtol=1e-10)
+    chain = ds_dt_tilde(s.detach(), scales)
+    assert torch.allclose(field.du_dtau, du_ds * chain, atol=1e-12, rtol=1e-10)
+    assert torch.allclose(field.grad_theta, theta_grad, atol=1e-12, rtol=1e-10)
+    assert torch.allclose(field.dtheta_dtau, dtheta_ds * chain, atol=1e-12, rtol=1e-10)
