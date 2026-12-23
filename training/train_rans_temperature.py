@@ -1063,7 +1063,10 @@ grid (dy 0.1601) it is j = 4 at y = 0.1690, the lowest plane the eroded fill hol
 # Changing LOG_TIME_T0_S or RAMP_TIME_S changes what the time column means: bump MODEL_ARCH.
 TIME_HORIZON_S = 300.0
 LOG_TIME_T0_S = 5.0
-RAMP_TIME_S = 1.0  # s; g(t) = tanh(t / 1 s): 0 at 0, 0.762 at 1 s, 0.995 at 3 s
+RAMP_TIME_S = 1.0  # THERMAL start-up gate g(t) = tanh(t / 1 s) on the temperature mix
+CORRECTION_RAMP_RATE = (
+    4.0  # per unit s: g_c(s) = 1 - exp(-4 s); 0 at s = 0, 0.9817 at s = 1
+)
 _LOG_TIME_DENOM = math.log(1.0 + TIME_HORIZON_S / LOG_TIME_T0_S)  # ln(61) = 4.1109
 
 # One row per stage: (physical seconds low, high, share of the stage's draws, warp power on the
@@ -1112,6 +1115,16 @@ def physical_time_s(s_value: torch.Tensor) -> torch.Tensor:
 def startup_ramp_from_s(s_value: torch.Tensor) -> torch.Tensor:
     """g(t(s)) = tanh(t(s) / RAMP_TIME_S): 0 at s = 0 (exact rest IC), 1 by s ~ 0.42 (t = 5 s)."""
     return torch.tanh(physical_time_s(s_value) / RAMP_TIME_S)
+
+
+def correction_gate(s_value: torch.Tensor) -> torch.Tensor:
+    """g_c(s) = 1 - exp(-CORRECTION_RAMP_RATE * s): 0 at s = 0, so the correction vanishes at t = 0.
+
+    v9 gates the rotational velocity correction with this instead of the tanh: the total velocity is
+    ell * (u_pot + q_gate * g_c * correction), which is the potential flow at s = 0 and no longer
+    zero. Reaches 0.9817 at s = 1 (t = 300 s); the last 1.8 % is absorbed by the correction head.
+    """
+    return 1.0 - torch.exp(-CORRECTION_RAMP_RATE * s_value)
 
 
 def ds_dt_tilde(s_value: torch.Tensor, scales: Scales) -> torch.Tensor:
@@ -2451,7 +2464,7 @@ class AdaptiveGELU(nn.Module):
         return F.gelu(self.slope * x)
 
 
-MODEL_ARCH = "fourier_mlp_v8_global_time"
+MODEL_ARCH = "fourier_mlp_v9_potential_causal"
 """Which forward pass a state dict belongs to.
 
 Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
@@ -2470,9 +2483,13 @@ structural: ``u = 0``, ``theta = theta_room``, ``p' = 0`` exactly at s = 0. ``g_
 t = 300 s, so a v7 weight set evaluated at s = 1 reproduces v7's output bit-for-bit --
 ``warm_start_from`` accepts ``fourier_mlp_v7_buoyancy_pressure`` for that reason. ``LOG_TIME_T0_S``
 and ``RAMP_TIME_S`` change what the time column means: changing either requires a new arch string.
-Old ``fourier_mlp_v7_buoyancy_pressure``, ``fourier_mlp_v6_thermal_mixing``,
-``fourier_mlp_v5_thermal_branch``, ``fourier_mlp_v4_thermal`` and ``fourier_mlp_v3`` checkpoints are
-accepted by ``warm_start_from`` only; ``load_checkpoint`` / ``--resume`` refuse them by name.
+v9_potential_causal: same widths and heads, but the velocity is the impulsive-start potential flow
+u = ell * (u_pot(x; mu) + q_gate * g_c(s) * (velocity(hidden) + dtheta * buoy')), where u_pot is
+the 6-window linear superposition stored on the mask (FluidMask.potential_basis) and
+g_c(s) = 1 - exp(-CORRECTION_RAMP_RATE * s). theta keeps the v8 gate g(t) = tanh(t / RAMP_TIME_S).
+The interior PDE terms are causally time-weighted (CAUSAL_BINS, CAUSAL_EPSILON_BY_STAGE).
+An earlier airflow weight set is NOT a warm start for v9 (it is a full field, not a correction);
+warm_start_from accepts this architecture only.
 """
 
 AIRFLOW_PARAM_DIMS = 7  # tau + six mu; the airflow trunk never sees theta
@@ -2540,6 +2557,11 @@ class FourierMLP(nn.Module):
             raise TypeError("buoyancy branch must end in a Linear layer")
         nn.init.zeros_(buoyancy_out.weight)
         nn.init.zeros_(buoyancy_out.bias)
+        # Step 0 is then ell * u_pot at every time. Consequence: the velocity head's zero weight also
+        # zeroes the trunk gradient from it on step 0 (d/dh = W^T delta = 0); the temperature and
+        # pressure heads still train the trunk, and the velocity head trains from step 1 on.
+        nn.init.zeros_(self.velocity.weight)
+        nn.init.zeros_(self.velocity.bias)
 
         self.in_features = int(in_features)
         self.out_features = int(out_features)
@@ -2595,18 +2617,18 @@ class FourierMLP(nn.Module):
             [hidden_first, features[:, self.spatial_dims :], mu_gate], dim=-1
         )
         q_gate = quiescent_gate(mu)
-        # g_t makes the t = 0 initial condition exact in the architecture, not in a loss: u = 0,
-        # theta = theta_room and p' = 0 at s = 0; g_t = 1.0 exactly at t = 300 s, so a v7 weight set
-        # evaluated at s = 1 reproduces rans_finetune_5 bit-for-bit.
+        # g_t is the THERMAL start-up gate: theta = theta_room exactly at s = 0. The velocity
+        # correction has its own gate g_c (0 at s = 0) on top of the potential flow.
         mix = q_gate * g_t * torch.sigmoid(self.temperature(thermal_input))
         theta = theta_room + dtheta_in * mix
         buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
         buoy = self.buoyancy_vel(buoyancy_input)
-        uvw = g_t * (self.velocity(hidden) + dtheta_in * buoy[:, :3])
+        g_corr = correction_gate(s_time)
+        uvw = g_corr * (self.velocity(hidden) + dtheta_in * buoy[:, :3])
         # the thermal-pressure perturbation is gated by the same inlet-activity envelope that
         # makes the masked velocity exactly zero when every window is shut (evaluate() applies
         # the envelope to uvw; the base pressure head stays ungated, as in v6)
-        pressure = self.pressure(hidden) + q_gate * g_t * dtheta_in * buoy[:, 3:4]
+        pressure = self.pressure(hidden) + q_gate * g_corr * dtheta_in * buoy[:, 3:4]
         return uvw, pressure, theta
 
     def forward(self, features: torch.Tensor) -> torch.Tensor:
@@ -2753,15 +2775,19 @@ def evaluate(
         raw_uvw, raw_pressure, theta = model.forward_fields(linked)
     else:
         raw = model(linked)
-        raw_uvw, raw_pressure, theta = raw[:, 0:3], raw[:, 3:4], raw[:, 4:5]
+        raw_uvw = correction_gate(linked[:, 3:4]) * raw[:, 0:3]
+        raw_pressure, theta = raw[:, 3:4], raw[:, 4:5]
     centre = torch.as_tensor(scales.centre, dtype=x_tilde.dtype, device=x_tilde.device)
     coords_m = x_tilde * scales.l_ref + centre
     distance = mask_module.wall_distance(coords_m)  # metres, differentiable
     ell = torch.tanh(distance / mask_module.delta_wall)
-    # The gate makes "every window shut" an exact zero instead of a small number the loss can leave
-    # behind. It multiplies the masked velocity, so continuity and momentum see the gated field.
-    # Pressure and temperature are deliberately not gated.
-    uvw = quiescent_gate(linked[:, 4:10]) * ell * raw_uvw
+    # v9: the total velocity is the impulsive-start potential flow plus the gated correction. Both
+    # are linear in mu (u_pot = sum_k mu_k u_pot^(k)), so a shut room is exactly still; the wall
+    # mask multiplies the sum, so continuity and momentum see the masked field. Pressure and
+    # temperature are deliberately not masked.
+    mu = linked[:, 4:10]
+    u_pot = mask_module.potential_velocity(coords_m, mu)
+    uvw = ell * (u_pot + quiescent_gate(mu) * raw_uvw)
     # theta is NOT masked by ell or quiescent_gate
     theta_room = linked[:, 11:12]
     jac = jacobian(uvw, x_tilde) if need_jacobian else None
@@ -3709,7 +3735,8 @@ def slab_flux_residual(
     """(S,B): net -y volume flux through each interior plane, less the inflow it must carry.
 
     ``uvw_planes`` is (S,B,M,3) in x-tilde units, ``areas_tilde`` (S,1) each plane's fluid section in
-    units of ``L_ref^2``, ``imposed`` (B,) that vector's window inflow **including the start-up ramp**,
+    units of ``L_ref^2``, ``imposed`` (B,) that vector's window inflow **including the profile taper** (v9: no
+    start-up ramp -- the potential IC carries the full inflow at t = 0+),
     and ``q_ref`` the plug inflow of a fully open window so the residual is O(1).
 
     The mean of ``-v`` over a plane is the area-weighted net flux *including* recirculation: a
@@ -3954,6 +3981,8 @@ def boundary_residuals(
     # Window 1 starts from rest; later stages replay t < 15 s at the same gate, so the gate is a
     # function of the coordinate alone and needs no stage branch.
     ramp = startup_ramp_from_s(batch.windows[..., 3:4].reshape(-1, 1))
+    # v9: the velocity BC is a step at t = 0+, carried by the potential-flow IC, so it has no ramp;
+    # the aperture temperature still ramps from theta_room with g(t) (window_thermal_residual).
     residuals["windows"] = window_residual(
         window_field,
         window_index,
@@ -3961,7 +3990,7 @@ def boundary_residuals(
         frame,
         batch.inward[window_index],
         scales.u_max / scales.u_ref,
-        ramp,
+        torch.ones_like(ramp),
     )
     theta_in_win = batch.windows[..., 10].reshape(-1, 1)
     theta_room_win = batch.windows[..., 11].reshape(-1, 1)
@@ -4007,7 +4036,8 @@ def boundary_residuals(
 
     # The imposed inflow, once, for every mass statement below. ``ramp_b`` is (B,), not the window
     # rows' (N, 1) ``ramp``: passing that one broadcasts silently into a q_in of the wrong length.
-    ramp_b = startup_ramp_from_s(batch.windows[:, 0, 0, 3].reshape(-1))
+    # v9: ones, the potential IC carries the full inflow at t = 0+ (no start-up ramp).
+    ramp_b = torch.ones(batch.windows.shape[0], dtype=dtype, device=device)
     q_in, q_ref = window_inflow(batch, scales, frame, ramp_b)
 
     # The measured-vs-measured balance, normalised by the plug inflow: O(1) by construction, so the
@@ -4807,80 +4837,6 @@ def load_checkpoint(
     return model, mask_module, config, payload
 
 
-def load_airflow_into_thermal(
-    model: FourierMLP, old_state: Mapping[str, torch.Tensor]
-) -> None:
-    """Copy the airflow tensors; always leave the temperature/buoyancy branches at init.
-
-    Accepts v3 (10-column), v4_thermal or v5_thermal_branch (12-column) state dicts. Only the
-    airflow columns of ``first.weight`` -- the 2*n_f spatial lift plus tau and the 6 mu columns --
-    are copied; any extra theta columns in an older 12-column trunk are dropped, so the airflow
-    trunk never depends on theta_in/theta_room.
-    """
-    own = model.state_dict()
-    old_first = old_state["first.weight"]
-    airflow_width = 2 * int(model.n_f) + AIRFLOW_PARAM_DIMS
-    old_width = int(old_first.shape[1])
-    if old_first.shape[0] != own["first.weight"].shape[0] or old_width not in (
-        airflow_width,
-        airflow_width + 2,
-    ):
-        raise ValueError(
-            f"warm-start first.weight has shape {tuple(old_first.shape)}, expected "
-            f"({own['first.weight'].shape[0]}, {airflow_width}) or "
-            f"({own['first.weight'].shape[0]}, {airflow_width + 2})"
-        )
-    own["first.weight"].zero_()
-    own["first.weight"][:, :airflow_width].copy_(
-        old_first[:, :airflow_width].to(dtype=own["first.weight"].dtype)
-    )
-    copied = 0
-    for key, tensor in old_state.items():
-        if key == "first.weight" or key.startswith(("temperature.", "buoyancy_vel.")):
-            continue
-        if key in own and tuple(own[key].shape) == tuple(tensor.shape):
-            own[key].copy_(tensor.to(dtype=own[key].dtype))
-            copied += 1
-    if copied == 0:
-        raise ValueError("warm-start checkpoint has no shared weight tensors to copy")
-    model.load_state_dict(own)
-
-
-def load_v6_into_v7(model: FourierMLP, old_state: Mapping[str, torch.Tensor]) -> None:
-    """Copy all v6 weights verbatim; zero-init the new 4th (thermal pressure) row.
-
-    A v6 state dict has exactly the model's key set; only ``buoyancy_vel.4.weight`` and
-    ``buoyancy_vel.4.bias`` differ, carrying 3 rows instead of 4. Missing keys, extra keys and
-    any other shape raise instead of silently leaving random initialisation behind.
-    """
-    own = model.state_dict()
-    missing = sorted(set(own) - set(old_state))
-    extra = sorted(set(old_state) - set(own))
-    if missing or extra:
-        raise ValueError(
-            f"v6 state dict does not match the model: missing {missing}, unexpected {extra}"
-        )
-    for key, tensor in old_state.items():
-        target = own[key]
-        if key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
-            expected = (3, *target.shape[1:])
-            if tuple(tensor.shape) != expected:
-                raise ValueError(
-                    f"{key} in a v6 state dict must have shape {expected}, "
-                    f"got {tuple(tensor.shape)}"
-                )
-            target.zero_()
-            target[:3].copy_(tensor.to(dtype=target.dtype))
-        elif tuple(target.shape) != tuple(tensor.shape):
-            raise ValueError(
-                f"unexpected shape mismatch for {key}: "
-                f"checkpoint {tuple(tensor.shape)} vs model {tuple(target.shape)}"
-            )
-        else:
-            target.copy_(tensor.to(dtype=target.dtype))
-    model.load_state_dict(own)
-
-
 def warm_start_from(
     path: Path,
     model: FourierMLP,
@@ -4903,19 +4859,12 @@ def warm_start_from(
     path = Path(path)
     payload = torch.load(path, map_location="cpu", weights_only=False)
     saved_arch = str(payload.get("model_arch", "fourier_all_v1"))
-    if saved_arch not in (
-        MODEL_ARCH,
-        "fourier_mlp_v7_buoyancy_pressure",
-        "fourier_mlp_v6_thermal_mixing",
-        "fourier_mlp_v5_thermal_branch",
-        "fourier_mlp_v4_thermal",
-        "fourier_mlp_v3",
-    ):
+    if saved_arch != MODEL_ARCH:
         raise ValueError(
             f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
-            f"{MODEL_ARCH!r} and can warm-start only from {MODEL_ARCH!r}, "
-            "'fourier_mlp_v7_buoyancy_pressure', 'fourier_mlp_v6_thermal_mixing', "
-            "'fourier_mlp_v5_thermal_branch', 'fourier_mlp_v4_thermal' or 'fourier_mlp_v3'."
+            f"{MODEL_ARCH!r}. v9 adds the potential-flow basis to the velocity, so an earlier "
+            "full-field weight set is not a correction for it: warm-start from a v9 checkpoint "
+            "or start fresh."
         )
     shape = payload["model_shape"]
     for name, loaded, wanted in (
@@ -5019,16 +4968,7 @@ def warm_start_from(
             f"{path} carries a wall-distance mask that differs from this run's grid; a warm "
             "start must use the same grid_dims, grid_pad and grid_smooth_voxels."
         )
-    if saved_arch == MODEL_ARCH:
-        model.load_state_dict(payload["model"])
-    elif saved_arch == "fourier_mlp_v7_buoyancy_pressure":
-        # same 12 inputs / 5 outputs / 486 217 parameters: the v7 weights are a v8 weight set whose
-        # time column is reinterpreted as the global s, exact at s = 1 (t = 300 s).
-        model.load_state_dict(payload["model"])
-    elif saved_arch == "fourier_mlp_v6_thermal_mixing":
-        load_v6_into_v7(model, payload["model"])
-    else:
-        load_airflow_into_thermal(model, payload["model"])
+    model.load_state_dict(payload["model"])
     return model, mask_module
 
 

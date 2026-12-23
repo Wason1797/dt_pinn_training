@@ -35,7 +35,6 @@ from training.train_rans_temperature import (
     fluid_seeds,
     fluid_voxels,
     global_time_s,
-    load_checkpoint,
     load_geometry,
     make_batch,
     parse_args,
@@ -314,62 +313,6 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     assert [stage.iterations for stage in plan_stages(smoke)] == [10, 10, 10, 10]
 
 
-def test_warm_start_from_accepts_a_v3_checkpoint_and_resume_refuses_it(tmp_path):
-    from training.rans_train import FluidMask as OldFluidMask
-    from training.rans_train import FourierMLP as OldFourierMLP
-    from training.rans_train import RunConfig as OldRunConfig
-    from training.rans_train import reference_scales as old_reference_scales
-    from training.rans_train import save_checkpoint as old_save_checkpoint
-
-    geometry, _, grids, _ = _scene()
-    old_scales = old_reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
-    old_model = OldFourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    old_mask = OldFluidMask(
-        grids.mask, 0.12, closed_windows=geometry.closed_windows
-    ).to(torch.float32)
-    checkpoint = old_save_checkpoint(
-        tmp_path / "v3.pth",
-        old_model,
-        old_mask,
-        OldRunConfig(tag="old"),
-        old_scales,
-        0,
-        0,
-        [],
-    )
-    new_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
-    old_state = old_model.state_dict()
-    before_temperature = {
-        key: value.clone()
-        for key, value in new_model.state_dict().items()
-        if key.startswith("temperature")
-    }
-    new_model, _ = warm_start_from(checkpoint, new_model, mask, scales)
-    assert new_model.in_features == 12 and new_model.out_features == 5
-    old_width = 2 * 8 + 7
-    assert torch.allclose(
-        new_model.state_dict()["first.weight"][:, :old_width], old_state["first.weight"]
-    )
-    assert torch.equal(
-        new_model.state_dict()["first.weight"][:, old_width:],
-        torch.zeros_like(new_model.state_dict()["first.weight"][:, old_width:]),
-    )
-    for key, value in before_temperature.items():
-        assert torch.equal(new_model.state_dict()[key], value)
-    features = torch.rand(16, 12, dtype=torch.float32)
-    features[:, 3] = 1.0
-    features[:, 10] = torch.rand(16)
-    features[:, 11] = torch.rand(16)
-    with torch.no_grad():
-        old_out = old_model(features[:, :10])
-        new_out = new_model(features)
-    assert torch.allclose(new_out[:, :4], old_out, atol=1e-6)
-    with pytest.raises(ValueError, match="fourier_mlp_v3"):
-        load_checkpoint(checkpoint)
-
-
 def test_geometry_manifest_includes_thermal_scales(tmp_path):
     geometry, scales, _, _ = _scene()
     path = tmp_path / "geometry_manifest.json"
@@ -467,82 +410,6 @@ def test_balancer_preserves_sub_unit_floors_and_base_weight():
 @pytest.mark.parametrize(
     "arch", ["fourier_mlp_v4_thermal", "fourier_mlp_v5_thermal_branch"]
 )
-def test_warm_start_from_accepts_older_thermal_checkpoints_and_leaves_branches_fresh(
-    tmp_path, arch
-):
-    geometry, scales, grids, _ = _scene()
-    old_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    old_state = {key: value.clone() for key, value in old_model.state_dict().items()}
-    # Old 12-column trunks carry two extra theta columns; the v6 trunk must drop them.
-    old_state["first.weight"] = torch.cat(
-        [
-            old_state["first.weight"],
-            torch.full((old_state["first.weight"].shape[0], 2), 0.25),
-        ],
-        dim=1,
-    )
-    # Sentinel values with the same shapes as the fresh v6 branches catch a missing skip.
-    for key in list(old_state):
-        if key.startswith(("temperature.", "buoyancy_vel.")):
-            old_state[key] = torch.full_like(old_state[key], 0.75)
-    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    checkpoint = tmp_path / f"{arch}.pth"
-    torch.save(
-        {
-            "model_arch": arch,
-            "model_shape": {
-                "n_f": 8,
-                "width": 16,
-                "layers": 2,
-                "in_features": 12,
-                "out_features": 5,
-            },
-            "model": old_state,
-            "mask": {
-                "values": mask.values[0, 0].permute(2, 1, 0).detach().cpu(),
-                "origin": mask.origin.detach().cpu(),
-                "spacing": mask.spacing.detach().cpu(),
-                "delta_wall": float(mask.delta_wall),
-            },
-            "scales": {
-                "centre": np.asarray(scales.centre),
-                "l_ref": scales.l_ref,
-                "u_ref": scales.u_ref,
-                "re_0": scales.re_0,
-                "u_max": scales.u_max,
-                "window_edges": list(scales.window_edges),
-                "d_tau": list(scales.d_tau),
-                "h_room": scales.h_room,
-                "delta_wall": scales.delta_wall,
-                "delta_frame": scales.delta_frame,
-                "t_min": scales.t_min,
-                "t_span": scales.t_span,
-                "ri_0": scales.ri_0,
-                "pr_laminar": scales.pr_laminar,
-                "pr_turbulent": scales.pr_turbulent,
-            },
-        },
-        checkpoint,
-    )
-    new_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    before_branches = {
-        key: value.clone()
-        for key, value in new_model.state_dict().items()
-        if key.startswith(("temperature.", "buoyancy_vel."))
-    }
-    warmed, _ = warm_start_from(checkpoint, new_model, mask, scales)
-    state = warmed.state_dict()
-    airflow_width = 2 * 8 + 7
-    assert tuple(state["first.weight"].shape) == (16, airflow_width)
-    assert torch.allclose(
-        state["first.weight"], old_state["first.weight"][:, :airflow_width]
-    )
-    assert torch.allclose(state["hidden.0.weight"], old_state["hidden.0.weight"])
-    assert torch.allclose(state["velocity.weight"], old_state["velocity.weight"])
-    for key, value in before_branches.items():
-        assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
-
-
 class _StubThermalModel(torch.nn.Module):
     """Zero velocity/pressure; theta is constant, a room echo, or a 50 % inlet blend."""
 
@@ -589,68 +456,6 @@ def test_thermal_response_separates_collapse_room_echo_and_inlet_response():
         _StubThermalModel(blend=0.5), mask, scales, grids.mask, fluid, samples=64
     )
     assert abs(blend["theta_deviation_noniso"] - 0.25) < 1e-6
-
-
-def test_warm_start_from_accepts_a_v6_checkpoint_and_preserves_all_weights(tmp_path):
-    geometry, scales, grids, _ = _scene()
-    old_model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    with torch.no_grad():
-        old_model.buoyancy_vel[-1].weight.normal_(0.0, 1.0)
-        old_model.buoyancy_vel[-1].bias.normal_(0.0, 1.0)
-    state = {key: value.clone() for key, value in old_model.state_dict().items()}
-    # a v6 checkpoint carries a 3-row buoyancy head (velocity only, no thermal pressure)
-    state["buoyancy_vel.4.weight"] = state["buoyancy_vel.4.weight"][:3].clone()
-    state["buoyancy_vel.4.bias"] = state["buoyancy_vel.4.bias"][:3].clone()
-    mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
-    checkpoint = tmp_path / "fourier_mlp_v6_thermal_mixing.pth"
-    torch.save(
-        {
-            "model_arch": "fourier_mlp_v6_thermal_mixing",
-            "model_shape": {
-                "n_f": 8,
-                "width": 16,
-                "layers": 2,
-                "in_features": 12,
-                "out_features": 5,
-            },
-            "model": state,
-            "mask": {
-                "values": mask.values[0, 0].permute(2, 1, 0).detach().cpu(),
-                "origin": mask.origin.detach().cpu(),
-                "spacing": mask.spacing.detach().cpu(),
-                "delta_wall": float(mask.delta_wall),
-            },
-            "scales": {
-                "centre": np.asarray(scales.centre),
-                "l_ref": scales.l_ref,
-                "u_ref": scales.u_ref,
-                "re_0": scales.re_0,
-                "u_max": scales.u_max,
-                "window_edges": list(scales.window_edges),
-                "d_tau": list(scales.d_tau),
-                "h_room": scales.h_room,
-                "delta_wall": scales.delta_wall,
-                "delta_frame": scales.delta_frame,
-                "t_min": scales.t_min,
-                "t_span": scales.t_span,
-                "ri_0": scales.ri_0,
-                "pr_laminar": scales.pr_laminar,
-                "pr_turbulent": scales.pr_turbulent,
-            },
-        },
-        checkpoint,
-    )
-    fresh = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    warmed, _ = warm_start_from(checkpoint, fresh, mask, scales)
-    out = warmed.state_dict()
-    for key, tensor in state.items():
-        if key in ("buoyancy_vel.4.weight", "buoyancy_vel.4.bias"):
-            assert torch.allclose(out[key][:3], tensor), key
-            assert torch.count_nonzero(out[key][3]) == 0, key
-        else:
-            assert torch.allclose(out[key], tensor), key
-    with pytest.raises(ValueError, match="fourier_mlp_v6_thermal_mixing"):
-        load_checkpoint(checkpoint)
 
 
 def test_sample_parameters_includes_a_single_open_window_above_mu_0_15():
@@ -776,64 +581,23 @@ def test_hard_gate_makes_the_t0_initial_condition_exact():
         assert torch.count_nonzero(net.forward_fields(features)[0]) > 0
 
 
-class _V7Reference(FourierMLP):
-    """The pre-v8 forward pass: no start-up gate, column 3 read as a window-local tau."""
-
-    def forward_fields(self, features: torch.Tensor):
-        from training.train_rans_temperature import QUIESCENT_DELTA, quiescent_gate
-
-        encoded = self.encode(features)
-        hidden_first = self.activations[0](self.first(encoded))
-        hidden = hidden_first
-        for index, linear in enumerate(self.hidden):
-            hidden = self.activations[index + 1](linear(hidden))
-        mu = features[:, 4:10]
-        theta_in = features[:, 10:11]
-        theta_room = features[:, 11:12]
-        dtheta_in = theta_in - theta_room
-        mu_gate = torch.tanh(mu / QUIESCENT_DELTA)
-        thermal_input = torch.cat(
-            [hidden_first, features[:, self.spatial_dims :], mu_gate], dim=-1
-        )
-        q_gate = quiescent_gate(mu)
-        mix = q_gate * torch.sigmoid(self.temperature(thermal_input))
-        theta = theta_room + dtheta_in * mix
-        buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
-        buoy = self.buoyancy_vel(buoyancy_input)
-        uvw = self.velocity(hidden) + dtheta_in * buoy[:, :3]
-        pressure = self.pressure(hidden) + q_gate * dtheta_in * buoy[:, 3:4]
-        return uvw, pressure, theta
-
-
-def test_v7_warm_start_is_bit_identical_at_the_steady_instant(tmp_path):
+def test_warm_start_refuses_an_earlier_architecture_by_name(tmp_path):
     from training.train_rans_temperature import save_checkpoint
 
     geometry, scales, grids, _ = _scene()
     torch.manual_seed(0)
-    old = _V7Reference(n_f=8, width=16, layers=2).to(torch.float32)
-    with torch.no_grad():
-        old.buoyancy_vel[-1].weight.normal_(0.0, 1.0)
-        old.buoyancy_vel[-1].bias.normal_(0.0, 1.0)
-        old.temperature[-1].weight.normal_(0.0, 1.0)
+    old = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     path = save_checkpoint(
-        tmp_path / "v7.pth", old, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+        tmp_path / "old.pth", old, mask, RunConfig(tag="f"), scales, 0, 0, []
     )
     payload = torch.load(path, map_location="cpu", weights_only=False)
-    payload["model_arch"] = "fourier_mlp_v7_buoyancy_pressure"
-    v7_path = tmp_path / "v7_arch.pth"
-    torch.save(payload, v7_path)
+    payload["model_arch"] = "fourier_mlp_v8_global_time"
+    old_path = tmp_path / "old_arch.pth"
+    torch.save(payload, old_path)
     new = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
-    warmed, _ = warm_start_from(v7_path, new, mask, scales)
-    features = torch.rand(32, 12, dtype=torch.float32)
-    features[:, 3] = 1.0  # s = 1 is t = 300 s, where g_t = 1 exactly
-    features[:, 4:10] = 0.4
-    features[:, 10] = 0.2
-    features[:, 11] = 0.7
-    with torch.no_grad():
-        assert torch.allclose(warmed(features), old(features), atol=1e-6)
     with pytest.raises(ValueError, match="fourier_mlp_v8_global_time"):
-        load_checkpoint(v7_path)
+        warm_start_from(old_path, new, mask, scales)
 
 
 def test_warm_start_refuses_a_v8_checkpoint_with_a_different_time_coordinate(tmp_path):
@@ -972,6 +736,10 @@ def test_export_snapshot_evaluates_at_the_time_it_labels(tmp_path):
     geometry, scales, grids, fluid = _scene()
     torch.manual_seed(0)
     model = FourierMLP(n_f=8, width=16, layers=2).to(torch.float32)
+    # the velocity head is zero-initialised on v9: give it weights so u(t) is not identically zero
+    with torch.no_grad():
+        model.velocity.weight.normal_(0.0, 1.0)
+        model.velocity.bias.normal_(0.0, 1.0)
     mask = FluidMask(grids.mask, 0.12, closed_windows=geometry.closed_windows)
     path = export_snapshot(
         model,

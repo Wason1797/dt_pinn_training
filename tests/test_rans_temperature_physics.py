@@ -3,7 +3,6 @@
 import math
 
 import numpy as np
-import pytest
 import torch
 
 from training.train_rans_temperature import (
@@ -21,7 +20,6 @@ from training.train_rans_temperature import (
     global_time_s,
     jacobian,
     laplacian_from_jacobian,
-    load_airflow_into_thermal,
     load_geometry,
     momentum_residual,
     rans_parameter_count,
@@ -96,34 +94,6 @@ def test_airflow_encode_ignores_the_theta_columns():
     assert torch.equal(net.encode(features), net.encode(changed))
 
 
-def test_airflow_adapter_copies_v3_weights_and_leaves_thermal_branches_fresh():
-    from training.rans_train import FourierMLP as OldFourierMLP
-
-    torch.manual_seed(2)
-    old = OldFourierMLP(n_f=8, width=16, layers=2)
-    new = FourierMLP(n_f=8, width=16, layers=2)
-    old_state = {key: value.clone() for key, value in old.state_dict().items()}
-    before_temperature = {
-        key: value.clone()
-        for key, value in new.state_dict().items()
-        if key.startswith("temperature")
-    }
-    load_airflow_into_thermal(new, old_state)
-    state = new.state_dict()
-    old_width = 2 * old.n_f + 7
-    assert tuple(state["first.weight"].shape) == tuple(old_state["first.weight"].shape)
-    assert torch.allclose(
-        state["first.weight"][:, :old_width], old_state["first.weight"]
-    )
-    for key, tensor in old_state.items():
-        if key == "first.weight":
-            continue
-        if key in state and state[key].shape == tensor.shape:
-            assert torch.allclose(state[key], tensor), key
-    for key, value in before_temperature.items():
-        assert torch.equal(state[key], value), f"{key} must stay at its fresh init"
-
-
 def test_forward_fields_matches_forward_outputs():
     torch.manual_seed(0)
     net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
@@ -184,6 +154,12 @@ class _FlatMask(torch.nn.Module):
 
     def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
         return torch.ones(coords.shape[0], 1, dtype=coords.dtype, device=coords.device)
+
+    def potential_velocity(
+        self, coords: torch.Tensor, mu: torch.Tensor
+    ) -> torch.Tensor:
+        """No basis on the flat fixture: u_pot is zero, as on a FluidMask without one."""
+        return torch.zeros_like(coords)
 
 
 def test_evaluate_computes_thermal_derivatives_and_theta_is_unmasked():
@@ -599,40 +575,6 @@ def test_v7_thermal_pressure_row_receives_a_gradient_from_the_momentum_residual(
     assert float(grad[3].abs().max()) > 0.0
 
 
-def test_v6_to_v7_warm_start_preserves_the_forward_outputs_exactly():
-    from training.train_rans_temperature import load_v6_into_v7
-
-    torch.manual_seed(8)
-    base = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
-    with torch.no_grad():
-        for name, parameter in base.named_parameters():
-            if name.startswith("buoyancy_vel."):
-                parameter.normal_(0.0, 1.0)
-        # a v6 network is this one with a 3-row head: its thermal-pressure row is identically zero
-        base.buoyancy_vel[-1].weight[3].zero_()
-        base.buoyancy_vel[-1].bias[3].zero_()
-    old_state = {key: value.clone() for key, value in base.state_dict().items()}
-    old_state["buoyancy_vel.4.weight"] = old_state["buoyancy_vel.4.weight"][:3].clone()
-    old_state["buoyancy_vel.4.bias"] = old_state["buoyancy_vel.4.bias"][:3].clone()
-
-    torch.manual_seed(9)
-    new = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
-    features = torch.rand(24, 12, dtype=DTYPE)
-    features[:, 10] = 0.2
-    features[:, 11] = 0.8
-    load_v6_into_v7(new, old_state)
-    state = new.state_dict()
-    assert torch.count_nonzero(state["buoyancy_vel.4.weight"][3]) == 0
-    assert float(state["buoyancy_vel.4.bias"][3]) == 0.0
-    for key, tensor in old_state.items():
-        if key.startswith("buoyancy_vel.4."):
-            assert torch.allclose(state[key][:3], tensor), key
-        else:
-            assert torch.allclose(state[key], tensor), key
-    with torch.no_grad():
-        assert torch.allclose(base(features), new(features), atol=1e-10)
-
-
 def test_v7_thermal_pressure_is_quiescent_when_all_windows_are_shut():
     torch.manual_seed(6)
     net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
@@ -652,43 +594,6 @@ def test_v7_thermal_pressure_is_quiescent_when_all_windows_are_shut():
         p_iso = net(iso)[:, 3:4]
         p_cold = net(cold_in)[:, 3:4]
     assert torch.allclose(p_iso, p_cold, atol=1e-12)
-
-
-def test_v6_to_v7_warm_start_rejects_malformed_state_dicts():
-    from training.train_rans_temperature import load_v6_into_v7
-
-    def v6_state():
-        net = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
-        with torch.no_grad():
-            for name, parameter in net.named_parameters():
-                if name.startswith("buoyancy_vel."):
-                    parameter.normal_(0.0, 1.0)
-        state = {key: value.clone() for key, value in net.state_dict().items()}
-        state["buoyancy_vel.4.weight"] = state["buoyancy_vel.4.weight"][:3].clone()
-        state["buoyancy_vel.4.bias"] = state["buoyancy_vel.4.bias"][:3].clone()
-        return state
-
-    missing = v6_state()
-    del missing["buoyancy_vel.2.weight"]
-    with pytest.raises(ValueError, match="missing"):
-        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), missing)
-
-    extra = v6_state()
-    extra["stray.weight"] = torch.zeros(1)
-    with pytest.raises(ValueError, match="unexpected"):
-        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), extra)
-
-    oversized = v6_state()
-    oversized["buoyancy_vel.4.weight"] = torch.cat(
-        [oversized["buoyancy_vel.4.weight"], torch.zeros(2, 128, dtype=DTYPE)], dim=0
-    )
-    with pytest.raises(ValueError, match="buoyancy_vel.4.weight"):
-        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), oversized)
-
-    narrow = v6_state()
-    narrow["buoyancy_vel.4.bias"] = narrow["buoyancy_vel.4.bias"][:2].clone()
-    with pytest.raises(ValueError, match="buoyancy_vel.4.bias"):
-        load_v6_into_v7(FourierMLP(n_f=8, width=16, layers=2).to(DTYPE), narrow)
 
 
 def test_evaluate_chains_du_dtau_to_the_global_time_derivative():
