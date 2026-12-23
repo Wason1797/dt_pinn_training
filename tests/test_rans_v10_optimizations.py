@@ -14,20 +14,27 @@ from training.train_rans_temperature import (
     _effective_diffusivity,
     _effective_viscosities,
     _effective_viscosity,
+    _fuse_rows,
+    boundary_residuals,
     continuity,
     continuity_velocity_scale,
     ds_dt_tilde,
     energy_residual,
     evaluate,
+    frame_weight_rows,
     global_time_s,
     interior_residuals,
     jacobian,
     laplacian_and_div_grad,
+    make_batch,
     momentum_force_scale,
     momentum_residual,
     quiescent_gate,
     reference_scales,
+    startup_ramp_from_s,
     to_features,
+    wall_surface_pool,
+    window_residual,
 )
 
 DTYPE = torch.float64
@@ -242,3 +249,98 @@ def test_momentum_residual_uses_a_supplied_div_grad_exactly():
         field.uvw, field.pressure, field.coords, nu_eff, keep_divergence=False, **kwargs
     )
     assert not torch.allclose(supplied, dropped)
+
+
+def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals():
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    torch.manual_seed(1)
+    model = FourierMLP(n_f=8, width=16, layers=2)
+    with torch.no_grad():
+        model.temperature[-1].weight.normal_(0.0, 1.0)
+        model.velocity.weight.normal_(0.0, 1.0)
+    basis = (
+        np.random.default_rng(0)
+        .normal(scale=0.2, size=(6, *grids.mask.dims, 3))
+        .astype(np.float32)
+    )
+    mask = FluidMask(
+        grids.mask, 0.12, closed_windows=geometry.closed_windows, potential_basis=basis
+    )
+    stage = Stage(
+        label="w1",
+        window=1,
+        iterations=1,
+        lr=5e-4,
+        parameterised=True,
+        points=SampleConfig(12, 10, 6, n_per_slab=4, n_walls=5),
+    )
+    batch = make_batch(
+        model,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(2),
+        batch_mu=2,
+        wall_pool=wall_surface_pool(grids.mask, fluid, geometry, band=0.04),
+    )
+    residuals = boundary_residuals(model, mask, batch, scales, stage)
+    # walls_t from its own evaluate
+    wall_field = evaluate(
+        model,
+        mask,
+        batch.walls,
+        scales,
+        False,
+        need_jacobian=False,
+        need_laplacian=False,
+    )
+    assert torch.allclose(
+        residuals["walls_t"], wall_field.theta - wall_field.theta_room, atol=1e-6
+    )
+    # windows from its own evaluate and the same residual helpers production uses
+    win_field = evaluate(
+        model,
+        mask,
+        batch.windows.reshape(-1, 12),
+        scales,
+        False,
+        need_jacobian=False,
+        need_laplacian=False,
+    )
+    batch_mu, n_windows, per_window = batch.windows.shape[:3]
+    index = torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu)
+    mu_rows = batch.mu.repeat_interleave(n_windows * per_window, dim=0)
+    centre = torch.as_tensor(scales.centre, dtype=batch.interior.dtype)
+    points_m = batch.windows.reshape(-1, 12)[:, :3] * scales.l_ref + centre
+    frame = frame_weight_rows(
+        points_m,
+        batch.aperture_low[index],
+        batch.aperture_high[index],
+        batch.in_plane[index],
+        scales.delta_frame,
+    )
+    ramp = startup_ramp_from_s(batch.windows[..., 3:4].reshape(-1, 1))
+    expected = window_residual(
+        win_field,
+        index,
+        mu_rows,
+        frame,
+        batch.inward[index],
+        scales.u_max / scales.u_ref,
+        torch.ones_like(ramp),
+    )
+    assert torch.allclose(residuals["windows"], expected, atol=1e-6)
+
+
+def test_the_row_fuser_returns_the_spans_of_each_group():
+    a = torch.arange(12, dtype=torch.float64).reshape(3, 4)
+    b = torch.full((2, 4), -1.0, dtype=torch.float64)
+    fused, spans = _fuse_rows([a, b])
+    assert fused.shape == (5, 4)
+    assert spans == [(0, 3), (3, 5)]
+    assert torch.equal(fused[spans[0][0] : spans[0][1]], a)
+    assert torch.equal(fused[spans[1][0] : spans[1][1]], b)

@@ -4330,6 +4330,18 @@ def window_inflow(
     return q_in, q_ref
 
 
+def _fuse_rows(
+    rows: Sequence[torch.Tensor],
+) -> Tuple[torch.Tensor, List[Tuple[int, int]]]:
+    """Concatenate (N_i, 12) row blocks and return each block's (start, stop) span."""
+    spans: List[Tuple[int, int]] = []
+    cursor = 0
+    for rows_i in rows:
+        spans.append((cursor, cursor + len(rows_i)))
+        cursor += len(rows_i)
+    return torch.cat(list(rows), dim=0), spans
+
+
 def boundary_residuals(
     model: nn.Module, mask_module: FluidMask, batch: Batch, scales: Scales, stage: Stage
 ) -> Residuals:
@@ -4343,17 +4355,52 @@ def boundary_residuals(
     residuals: Residuals = {}
 
     batch_mu, n_windows, per_window = batch.windows.shape[:3]
-    # transient=False on both boundary groups: a window needs uvw alone and a door needs the Jacobian,
-    # so asking for du/dtau spent six backward passes per step on 9 600 points that never use it
-    window_field = evaluate(
+    # transient=False on every boundary group: a window needs uvw alone and a door needs the
+    # Jacobian, so asking for du/dtau spent six backward passes per step on 9 600 points that
+    # never use it. One derivative-free forward covers the windows, the wall thermal nodes, the
+    # slab planes and the sealed panes: none of them needs a Jacobian or the time derivative, so
+    # they share a single MPS launch (21 072 rows at the fine budget). The doors stay separate
+    # below because they need the Jacobian.
+    window_rows = batch.windows.reshape(-1, FEATURE_DIM)
+    groups: List[torch.Tensor] = [window_rows]
+    group_names: List[str] = []
+    if batch.walls is not None and len(batch.walls) > 0:
+        groups.append(batch.walls)
+        group_names.append("walls")
+    if batch.slabs is not None and batch.slab_areas is not None:
+        groups.append(batch.slabs.reshape(-1, FEATURE_DIM))
+        group_names.append("slabs")
+    if batch.closed is not None and len(batch.closed) > 0:
+        groups.append(batch.closed)
+        group_names.append("closed")
+    fused_tensor, fused_spans = _fuse_rows(groups)
+    span_by_name: Dict[str, Tuple[int, int]] = {
+        name: fused_spans[index + 1] for index, name in enumerate(group_names)
+    }
+    fused_field = evaluate(
         model,
         mask_module,
-        batch.windows.reshape(-1, FEATURE_DIM),
+        fused_tensor,
         scales,
         False,
         need_jacobian=False,
         need_laplacian=False,
     )
+
+    def _sliced_field(start: int, stop: int) -> Field:
+        return Field(
+            coords=fused_field.coords[start:stop],
+            uvw=fused_field.uvw[start:stop],
+            pressure=fused_field.pressure[start:stop],
+            theta=fused_field.theta[start:stop],
+            theta_room=fused_field.theta_room[start:stop],
+            jacobian=None,
+            laplacian=None,
+            mask=fused_field.mask[start:stop],
+            wall_distance=fused_field.wall_distance[start:stop],
+        )
+
+    window_field = _sliced_field(*fused_spans[0])
     window_index = (
         torch.arange(n_windows, device=device)
         .repeat_interleave(per_window)
@@ -4414,15 +4461,7 @@ def boundary_residuals(
     residuals["doors"] = door_residual(door_field, batch.outward[door_index])
 
     if batch.walls is not None and len(batch.walls) > 0:
-        wall_field = evaluate(
-            model,
-            mask_module,
-            batch.walls,
-            scales,
-            False,
-            need_jacobian=False,
-            need_laplacian=False,
-        )
+        wall_field = _sliced_field(*span_by_name["walls"])
         residuals["walls_t"] = wall_field.theta - wall_field.theta_room
 
     # The imposed inflow, once, for every mass statement below. ``ramp_b`` is (B,), not the window
@@ -4460,15 +4499,7 @@ def boundary_residuals(
         n_slabs, _, per_slab, _ = batch.slabs.shape
         # transient=False: the slab residual uses uvw alone. Passing the stage's transient flag would
         # spend three autograd.grad(..., tau) passes per step on 4 x 8 x 256 points for nothing.
-        slab_field = evaluate(
-            model,
-            mask_module,
-            batch.slabs.reshape(-1, FEATURE_DIM),
-            scales,
-            False,
-            need_jacobian=False,
-            need_laplacian=False,
-        )
+        slab_field = _sliced_field(*span_by_name["slabs"])
         residuals["slab_flux"] = slab_flux_residual(
             slab_field.uvw.reshape(n_slabs, batch_mu, per_slab, 3),
             batch.slab_areas,
@@ -4479,15 +4510,7 @@ def boundary_residuals(
     if batch.closed is not None and len(batch.closed) > 0:
         # the two sealed end panels: zero velocity, no derivatives. transient=False is deliberate:
         # the target is zero at every instant, so du/dtau on these points would be three wasted passes.
-        sealed_field = evaluate(
-            model,
-            mask_module,
-            batch.closed,
-            scales,
-            False,
-            need_jacobian=False,
-            need_laplacian=False,
-        )
+        sealed_field = _sliced_field(*span_by_name["closed"])
         residuals["sealed"] = sealed_field.uvw
 
     return residuals
