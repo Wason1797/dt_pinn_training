@@ -223,51 +223,58 @@ def test_window_velocity_scale_splits_open_and_shut_rows():
     shut_rows = module.window_velocity_scale(
         features, torch.zeros((5, 1), dtype=torch.float64)
     )
-    # an open pane divides by the row's MEAN opening, not its widest window: the velocity BC and
-    # the interior continuity residual must weigh a row's error the same way
+    # an open pane divides by the row's MEAN opening times sqrt(open fraction): the velocity BC
+    # and the interior continuity residual weigh a row's error 1:1 after the six-pane average,
+    # and the five structurally-zero shut panes do not dilute it (open fraction 1/6, 1/6, 2/6,
+    # 1/6 on rows 0, 1, 3, 4)
+    one_open_floor = (0.10 / 0.5) * (1.0 / 6.0) ** 0.5
     assert (
-        abs(float(open_rows[0]) - 0.10 / 0.5) < 1e-12
+        abs(float(open_rows[0]) - one_open_floor) < 1e-12
     )  # mu_mean 0.05, floored to 0.10
-    assert abs(float(open_rows[1]) - (1.0 / 6) / 0.5) < 1e-12
+    assert abs(float(open_rows[1]) - ((1.0 / 6.0) / 0.5) * (1.0 / 6.0) ** 0.5) < 1e-12
     assert (
-        abs(float(open_rows[3]) - 0.10 / 0.5) < 1e-12
-    )  # mu_mean 0.4/6, floored to 0.10
+        abs(float(open_rows[3]) - (0.10 / 0.5) * (2.0 / 6.0) ** 0.5) < 1e-12
+    )  # two of six open
     assert (
-        abs(float(open_rows[4]) - 0.10 / 0.5) < 1e-12
+        abs(float(open_rows[4]) - one_open_floor) < 1e-12
     )  # mu_mean 0.01, floored to 0.10
+    # a shut row keeps the mean-opening divisor, without the retired boost
+    assert abs(float(shut_rows[0]) - 0.05 / 0.5) < 1e-12
+    assert abs(float(shut_rows[1]) - (1.0 / 6.0) / 0.5) < 1e-12
+    assert abs(float(shut_rows[3]) - (0.4 / 6.0) / 0.5) < 1e-12
     assert (
-        abs(float(shut_rows[0]) - 0.05 / 0.5 / 2.0) < 1e-12
-    )  # floor + SHUT_PANE_BOOST = 2
-    assert abs(float(shut_rows[1]) - (1.0 / 6) / 0.5 / 2.0) < 1e-12
-    assert abs(float(shut_rows[3]) - (0.4 / 6) / 0.5 / 2.0) < 1e-12
-    assert (
-        abs(float(shut_rows[4]) - 0.05 / 0.5 / 2.0) < 1e-12
+        abs(float(shut_rows[4]) - 0.05 / 0.5) < 1e-12
     )  # clamped to LOW_SPEED_SHUT_FLOOR
-    assert module.SHUT_PANE_BOOST == 2.0
+    assert not hasattr(module, "SHUT_PANE_BOOST")  # the structural seal retired it
     assert torch.allclose(shut_rows[2], torch.ones(1, dtype=torch.float64))
     assert not open_rows.requires_grad and not shut_rows.requires_grad
 
 
-def test_open_window_divisor_equals_the_continuity_divisor_on_every_row():
-    """The open-pane velocity BC and the interior continuity term weigh each row 1:1."""
+def test_open_pane_count_parity_keeps_the_row_weight_equal_to_the_continuity_weight():
+    """A shut pane is structurally still; the open panes must not pay for its six-pane share.
+
+    scalar_losses["windows"] averages over all six panes, so with five structural zeros a
+    single-window row would weigh 1/6 of its continuity term unless the open divisor carries
+    sqrt(open fraction). The invariant, for every open count: (N_open / 6) / scale^2 == 1/cont^2.
+    """
     module = train_rans_temperature
-    features = torch.zeros((6, 11), dtype=torch.float64)
-    features[0, 3] = 0.3  # single window, mu_mean 0.05 (floored)
-    features[1, 3:9] = torch.tensor(
-        [0.6, 0.0, 0.6, 0.0, 0.6, 0.0]
-    )  # half-open, mean 0.3
-    features[2, 3:9] = 0.6  # all-open, mean 0.6
-    features[3, 3] = 1.2  # single window, mean 0.2 (above the floor)
-    features[4, 3] = 0.12  # single window, mean 0.02 (floored)
-    features[5, 3:9] = torch.tensor(
-        [0.9, 0.1, 0.8, 0.05, 0.4, 0.2]
-    )  # a Sobol-shaped row
-    drive = torch.tensor(
-        [[0.3], [0.6], [0.6], [1.2], [0.12], [0.9]], dtype=torch.float64
-    )
+    for count in (1, 2, 3, 6):
+        features = torch.zeros((1, 11), dtype=torch.float64)
+        features[0, 3 : 3 + count] = 0.3
+        cont = float(module.interior_continuity_scale(features))
+        scale = float(
+            module.window_velocity_scale(
+                features, torch.tensor([[0.3]], dtype=torch.float64)
+            )
+        )
+        assert abs((count / 6.0) / scale**2 - 1.0 / cont**2) < 1e-9
+    all_open = torch.zeros((1, 11), dtype=torch.float64)
+    all_open[0, 3:9] = 0.6
     assert torch.allclose(
-        module.window_velocity_scale(features, drive),
-        module.interior_continuity_scale(features),
+        module.window_velocity_scale(
+            all_open, torch.tensor([[0.6]], dtype=torch.float64)
+        ),
+        module.interior_continuity_scale(all_open),
         atol=1e-12,
     )
 

@@ -3866,12 +3866,9 @@ CONTINUITY_MU_MEAN_FLOOR = (
     # continuity 39x and its open-pane BC 14x weaker, and the ft2 screen slid 0.979 -> 0.862.
 )
 LOW_SPEED_SHUT_FLOOR = (
-    0.05  # shut-pane divisor floor on mu_mean: max 10x residual / 100x squared
+    0.05  # shut-pane divisor floor on mu_mean, kept for masks built without the inlet caps:
+    # with the structural seal (FluidMask, mu_k = 0) the shut-pane residual is exactly zero
 )
-SHUT_PANE_BOOST = 2.0  # linear factor DIVIDING the shut-pane divisor: 4x squared weight
-# (100 -> 400 at mu_mean 0.05, 2.78 -> 11.1 at 0.30). A larger divisor is a smaller weight, so a
-# "boost" multiplies the weight by dividing the scale -- a reference constant of 0.25 instead of
-# 0.5 would have doubled the divisor: half the linear weight, a quarter of the squared one.
 Q_RATIO_FLOOR = 0.08  # flux/door_flux divisor floor on q_in/q_ref (6.25x, 39x squared)
 Q_RATIO_FLOOR_SLAB = (
     0.15  # slab divisor floor: gentler, its MC floor scales as 1/scale^2
@@ -3891,8 +3888,9 @@ def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
     unchanged; a row whose openings differ (the Sobol rows, the partial rows) moves by
     (mu_max / mu_mean)^2, measured x2.90 median on Sobol and x36 on a single-window row. The floor
     (CONTINUITY_MU_MEAN_FLOOR = 0.10) bounds the low-speed rows; the shut anchor (mu_max == 0) is
-    1.0. The open-pane velocity window BC divides by this same function (window_velocity_scale),
-    so continuity and the velocity BC weigh a row's error 1:1.
+    1.0. The open-pane velocity window BC divides by this same function times sqrt(open fraction)
+    (window_velocity_scale): the factor compensates the six-pane average for the structurally
+    zero shut panes, so continuity and the velocity BC weigh a row's error 1:1 on every row.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
@@ -3903,32 +3901,33 @@ def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
 
 
 def window_velocity_scale(features: torch.Tensor, drive: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached divisor for the velocity window residual, split open / shut.
+    """(N, 1) detached divisor for the velocity window residual.
 
-    An open pane divides by ``interior_continuity_scale`` (mu_mean, floor 0.10): the velocity
-    boundary residual and the interior continuity residual then weigh a row's error 1:1. They did
-    not before -- an open pane divided by ``clamp(mu_max, 0.10)/0.5`` while continuity divided by
-    ``clamp(mu_mean, ...)``, so the BC was 4x weaker than continuity on a half-open row and 14x on
-    a single-window row, and the ft2_calib screen's open-pane delivery slid 0.979 -> 0.862 at
-    single_window2_mu0.3 while the audit A4 fell to 0.5412. A uniform row (mu_mean == mu_max --
-    every sweep case) is unchanged; the sampler's Sobol / partial rows move by
-    (mu_max / mu_mean)^2. A shut row divides the same mu_mean, floored at LOW_SPEED_SHUT_FLOOR:
-    the leak the field sweep reads is sum(|q_shut|)/Q_imp and Q_imp ~ 6 mu_mean. A shut row
-    additionally divides by ``SHUT_PANE_BOOST`` (2.0, 4x squared weight): the closed panes are
-    already 100x weighted at mu_mean 0.05 and the ft2_calib screen still leaked 4.69 % -> 8.77 %
-    at single_window2_mu0.3 while A4 fell, so the price of a leak is raised; the all-open rows have
-    no shut pane and are untouched. The mu = 0 anchor is guarded to 1.0.
+    An open pane divides by ``interior_continuity_scale`` (mu_mean, floor 0.10) times the square
+    root of the row's open fraction. The continuity residual and the velocity BC then weigh a
+    row's error 1:1, and the six-pane average in ``scalar_losses["windows"]`` is compensated for
+    the panes the structural shut-window seal zeroes: with N_open open panes out of six the row's
+    contribution (1/6) * sum_k (r_k / (scale * sqrt(N_open / 6)))^2 equals the mean over the open
+    panes of r^2 / scale^2, the same number an all-open row with those residuals gets. Without
+    the factor a single-window row's BC would be worth 1/6 of its continuity term. A uniform
+    all-open row (sqrt(1) = 1) is unchanged.
+
+    A shut pane is structurally still (FluidMask caps its aperture, mu_k = 0), so its residual is
+    exactly zero and its divisor is only a fallback for masks built without the inlet caps: the
+    same mu_mean, floored at LOW_SPEED_SHUT_FLOOR. The all-shut anchor (mu_max == 0) returns 1.0.
     """
-    mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
-    mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
-    shut = (
-        torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR)
-        / MOMENTUM_FORCE_SCALE_REF_MU
-        / SHUT_PANE_BOOST
+    mu_block = features[:, 3:9]
+    mu_max = mu_block.amax(dim=1, keepdim=True)
+    mu_mean = mu_block.mean(dim=1, keepdim=True)
+    open_fraction = (
+        (mu_block > 0.0)
+        .to(features.dtype)
+        .mean(dim=1, keepdim=True)
+        .clamp(min=1.0 / 6.0)
     )
-    scale = torch.where(
-        drive.reshape(-1, 1) > 0.0, interior_continuity_scale(features), shut
-    )
+    open_scale = interior_continuity_scale(features) * open_fraction.sqrt()
+    shut = torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    scale = torch.where(drive.reshape(-1, 1) > 0.0, open_scale, shut)
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
@@ -4132,9 +4131,10 @@ def boundary_residuals(
         scales.delta_frame,
     )
     drive = mu_rows.gather(1, window_index.reshape(-1, 1))
-    # The velocity window residual is a relative statement: open panes divide by mu_max (the
-    # low-speed boost), shut panes by mu_mean (Q_imp ~ 6 mu_mean), so a leak is weighted by the
-    # inflow it leaks against instead of by the fixed 0.5 reference.
+    # The velocity window residual is a relative statement: an open pane divides by the row's
+    # mean opening times sqrt(open fraction) (window_velocity_scale: continuity parity, with the
+    # six-pane average compensated), and a shut pane is structurally still -- FluidMask caps its
+    # aperture at mu_k = 0, so its residual is zero and nothing is being weighed there.
     residuals["windows"] = window_residual(
         window_field,
         window_index,
