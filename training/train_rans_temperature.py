@@ -247,6 +247,12 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         "--lr", type=float, default=None, help="uniform learning rate for all stages"
     )
     parser.add_argument(
+        "--points-per-slab",
+        type=int,
+        default=None,
+        help="points per slab plane per mu vector (default 256; 1024 cuts the Var/M floor 4x)",
+    )
+    parser.add_argument(
         "--interior-chunks",
         type=int,
         default=1,
@@ -306,6 +312,8 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     )
     if args.lr is not None:
         cfg = replace(cfg, lr=args.lr, lr_stage1=args.lr, lr_stage3=args.lr)
+    if args.points_per_slab is not None:
+        cfg = replace(cfg, points_per_slab=max(4, int(args.points_per_slab)))
     if args.smoke:
         cfg = replace(
             # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
@@ -1228,13 +1236,24 @@ def sample_slab_planes(
     positions_y: Sequence[float],
     per_plane: int,
     rng: np.random.Generator,
+    rows: int = 1,
 ) -> Tuple[np.ndarray, np.ndarray]:
-    """(S,M,3) metres and (S,) section area in m^2: one grid plane per requested position.
+    """(S, rows*M, 3) metres and (S,) section area in m^2: one grid plane per requested position.
 
     **The plane is snapped to a grid index, never selected by a distance band.** Half a spacing is
     0.0397 m at 192x128x64 while the nearest node to y = 7.5 m is 0.0304 m away: a band happens to pick
     one plane here, and at another position picks two -- which doubles the area and halves the velocity
     the residual then enforces.
+
+    ``rows`` independent blocks of ``per_plane`` points are drawn per plane -- one block per
+    parameter vector in ``make_batch``. Each block is drawn WITHOUT replacement when the plane
+    holds at least ``per_plane`` nodes: at 192x128x64 the smallest plane (the near-door plane,
+    8 261 nodes) allows M = 1024 without replacement, and the block mean's variance carries the
+    finite-population factor 1 - (M-1)/(N-1) = 0.876 there (0.893 on the 9 576-node mid-room
+    planes): 12.4 % / 10.7 % below the with-replacement variance at the same M. One draw of
+    ``rows * M`` points would need ``rows * M <= N`` to stay without replacement -- at M = 2048 the
+    eight-row draw is 16 384 > 8 261 and the old code fell back to with-replacement; drawing per
+    row keeps every block without replacement up to M = N.
 
     The area is the domain's node count on that plane times the in-plane cell area.
     """
@@ -1253,12 +1272,17 @@ def sample_slab_planes(
         # throat holds 1 809 nodes against the 2 048 a stage-4 step asks for, because the section
         # there is 40 m2 against 47 mid-room.
         count = int(per_plane)
-        pick = rng.choice(len(ii), size=count, replace=len(ii) < count)
+        pick = np.concatenate(
+            [
+                rng.choice(len(ii), size=count, replace=len(ii) < count)
+                for _ in range(int(rows))
+            ]
+        )
         points.append(
             np.column_stack(
                 [
                     origin[0] + ii[pick] * spacing[0],
-                    np.full(count, ys[index]),
+                    np.full(len(pick), ys[index]),
                     origin[2] + kk[pick] * spacing[2],
                 ]
             )
@@ -4173,7 +4197,12 @@ def make_batch(
         # 4 x 8 x 256 forward-only points cost tens of milliseconds.
         per_slab = max(4, int(config.n_per_slab))
         plane_points, plane_areas_m2 = sample_slab_planes(
-            fluid, grids.domain, config.slab_positions_y, batch_mu * per_slab, rng
+            fluid,
+            grids.domain,
+            config.slab_positions_y,
+            per_slab,
+            rng,
+            rows=batch_mu,
         )
         slab_columns = []
         for points in plane_points:

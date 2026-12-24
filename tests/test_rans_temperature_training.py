@@ -39,6 +39,7 @@ from training.train_rans_temperature import (
     sample_interior,
     sample_parameters,
     scalar_losses,
+    stage_points,
     thermal_response,
     to_features,
     wall_surface_pool,
@@ -553,3 +554,39 @@ def test_max_iters_notice_names_the_silent_three_times_override():
     assert notice is not None
     assert "3 x 8000 = 24000" in notice
     assert "12000/12000/12000" in notice
+
+
+def test_points_per_slab_flag_overrides_only_that_budget():
+    default = parse_args([])
+    assert default.points_per_slab == 256
+    assert parse_args(["--points-per-slab", "1024"]).points_per_slab == 1024
+    assert parse_args(["--points-per-slab", "0"]).points_per_slab == 4
+    coarse, fine = stage_points(parse_args(["--points-per-slab", "1024"]))
+    assert fine.n_per_slab == 1024 and coarse.n_per_slab == 1024
+    # --smoke keeps its own tiny budget whatever the flag says
+    assert parse_args(["--smoke", "--points-per-slab", "1024"]).points_per_slab == 64
+
+
+def test_slab_planes_are_sampled_independently_per_parameter_row():
+    """One block of `per_plane` points per mu row: no duplicates inside a block, blocks overlap."""
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import SLAB_POSITIONS_Y, sample_slab_planes
+
+    _, grids, fluid = smoke_room()
+    rng = np.random.default_rng(0)
+    points, areas = sample_slab_planes(
+        fluid, grids.domain, SLAB_POSITIONS_Y, 64, rng, rows=4
+    )
+    assert points.shape == (6, 4 * 64, 3)
+    assert areas.shape == (6,)
+    plane0 = np.round(points[0], 6)
+    blocks = [plane0[i * 64 : (i + 1) * 64] for i in range(4)]
+    for block in blocks:
+        assert len(np.unique(block, axis=0)) == 64, "a block sampled a node twice"
+    assert len(np.unique(plane0, axis=0)) < 256, (
+        "four independent blocks of 64 from ~2 184 nodes overlap; a partitioned single draw "
+        "would give exactly 256 distinct nodes"
+    )
+    # the default keeps the one-block behaviour the existing sampling test pins
+    one, _ = sample_slab_planes(fluid, grids.domain, SLAB_POSITIONS_Y, 64, rng)
+    assert one.shape == (6, 64, 3)
