@@ -207,21 +207,66 @@ def test_window_thermal_weights_give_open_and_closed_points_equal_50_percent():
     assert abs(float(loss_closed) - 0.5) < 1e-12
 
 
-def test_continuity_velocity_scale_is_normalized_and_guarded():
+def test_low_speed_velocity_scale_is_normalized_and_guarded():
     module = train_rans_temperature
-    features = torch.zeros((6, 12), dtype=torch.float64)
-    features[0, 4:10] = 0.5
-    features[1, 4:10] = 0.0
-    features[2, 4:10] = 1.0
-    features[3, 4:10] = 0.1
-    features[4, 4] = 0.05
-    features[5, 4:10] = 0.25
-    scale = module.continuity_velocity_scale(features)
+    features = torch.zeros((6, 11), dtype=torch.float64)
+    features[0, 3:9] = 0.5
+    features[1, 3:9] = 0.0
+    features[2, 3:9] = 1.0
+    features[3, 3:9] = 0.1
+    features[4, 3] = 0.05
+    features[5, 3:9] = 0.25
+    scale = module.low_speed_velocity_scale(features)
     expected = torch.tensor(
         [1.0, 1.0, 2.0, 0.2, 0.2, 0.5], dtype=torch.float64
     ).reshape(-1, 1)
     assert torch.allclose(scale, expected)
     assert not scale.requires_grad
+
+
+def test_window_velocity_scale_splits_open_and_shut_rows():
+    module = train_rans_temperature
+    features = torch.zeros((5, 11), dtype=torch.float64)
+    features[0, 3] = 0.3  # one window open at 0.3 -> mu_max 0.3, mu_mean 0.05
+    features[1, 3] = 1.0  # one fully open window -> mu_max 1.0, mu_mean 1/6
+    features[2, 3:9] = 0.0  # the all-shut anchor -> guarded to 1.0
+    features[3, 3], features[3, 4] = 0.3, 0.1  # two open -> mu_max 0.3, mu_mean 0.4/6
+    features[4, 3] = (
+        0.06  # below BOTH floors -> mu_max 0.06 -> 0.10, mu_mean 0.01 -> 0.05
+    )
+    open_rows = module.window_velocity_scale(
+        features,
+        torch.tensor([[0.3], [1.0], [0.0], [0.3], [0.06]], dtype=torch.float64),
+    )
+    shut_rows = module.window_velocity_scale(
+        features, torch.zeros((5, 1), dtype=torch.float64)
+    )
+    assert abs(float(open_rows[0]) - 0.3 / 0.5) < 1e-12
+    assert abs(float(open_rows[1]) - 1.0 / 0.5) < 1e-12
+    assert (
+        abs(float(open_rows[4]) - 0.10 / 0.5) < 1e-12
+    )  # clamped to LOW_SPEED_SCALE_FLOOR
+    assert abs(float(shut_rows[0]) - 0.05 / 0.5) < 1e-12
+    assert abs(float(shut_rows[3]) - (0.4 / 6) / 0.5) < 1e-12
+    assert (
+        abs(float(shut_rows[4]) - 0.05 / 0.5) < 1e-12
+    )  # clamped to LOW_SPEED_SHUT_FLOOR
+    assert torch.allclose(shut_rows[2], torch.ones(1, dtype=torch.float64))
+    assert not open_rows.requires_grad and not shut_rows.requires_grad
+
+
+def test_mass_balance_scale_is_the_relative_inflow_with_floors():
+    module = train_rans_temperature
+    q_ratio = torch.tensor([0.5, 0.1, 0.05, 0.0], dtype=torch.float64)
+    active = torch.tensor([True, True, True, False])
+    flux = module.mass_balance_scale(q_ratio, active, module.Q_RATIO_FLOOR)
+    slab = module.mass_balance_scale(q_ratio, active, module.Q_RATIO_FLOOR_SLAB)
+    assert torch.allclose(
+        flux, torch.tensor([1.0, 0.2, 0.16, 1.0], dtype=torch.float64), atol=1e-12
+    )
+    assert torch.allclose(
+        slab, torch.tensor([1.0, 0.3, 0.3, 1.0], dtype=torch.float64), atol=1e-12
+    )
 
 
 def test_v6_removes_soft_thermal_penalties_and_their_config_fields():

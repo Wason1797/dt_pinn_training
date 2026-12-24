@@ -3651,16 +3651,62 @@ MOMENTUM_FORCE_SCALE_REF_MU = 0.5
 MOMENTUM_FORCE_SCALE_FLOOR = (
     0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
 )
-CONTINUITY_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
+LOW_SPEED_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
+LOW_SPEED_SHUT_FLOOR = (
+    0.05  # shut-pane divisor floor on mu_mean: max 10x residual / 100x squared
+)
+Q_RATIO_FLOOR = 0.08  # flux/door_flux divisor floor on q_in/q_ref (6.25x, 39x squared)
+Q_RATIO_FLOOR_SLAB = (
+    0.15  # slab divisor floor: gentler, its MC floor scales as 1/scale^2
+)
 
 
-def continuity_velocity_scale(features: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached per-row speed scale normalized to 1.0 at mu=0.5 and mu=0."""
+def low_speed_velocity_scale(features: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached per-row speed scale normalized to 1.0 at mu=0.5 and mu=0.
+
+    Divides the continuity residual and the open-window rows of the velocity window residual: a
+    residual linear in mu would otherwise cost (mu/0.5)^2 times less at low speed (1/25 at
+    mu = 0.1). Kept as the single mu_max-based scale; the shut-pane rows use mu_mean instead
+    (window_velocity_scale).
+    """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
-    scale = (
-        torch.clamp(mu_max, min=CONTINUITY_SCALE_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    scale = torch.clamp(mu_max, min=LOW_SPEED_SCALE_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
+
+
+def window_velocity_scale(features: torch.Tensor, drive: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached divisor for the velocity window residual, split open / shut.
+
+    An open-window row divides by ``low_speed_velocity_scale`` (mu_max). A shut-window row divides
+    by ``clamp(mu_mean, LOW_SPEED_SHUT_FLOOR) / 0.5``: the leak the field sweep measures is
+    ``sum(|q_shut|) / Q_imp`` and ``Q_imp`` is proportional to ``sum_k mu_k = 6 * mu_mean``, so
+    mu_mean is the scale that makes the residual a relative leak. On a single-window row at
+    mu <= 0.3 that is a 10x residual (100x squared) on the five shut panes; the mu = 0 anchor is
+    guarded to 1.0.
+    """
+    mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
+    mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
+    shut = torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    scale = torch.where(
+        drive.reshape(-1, 1) > 0.0, low_speed_velocity_scale(features), shut
     )
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
+
+
+def mass_balance_scale(
+    q_ratio: torch.Tensor, active: torch.Tensor, floor: float
+) -> torch.Tensor:
+    """(B,) detached per-row divisor for the mass-balance residuals: clamp(q_in/q_ref, floor)/0.5.
+
+    ``q_ratio`` is the row's imposed inflow as a fraction of the six-fully-open plug inflow, so
+    dividing ``flux``, ``door_flux`` and ``slab_flux`` by it turns each into the relative imbalance
+    the audit's A1/A9/A7 report; without it a mu = 0.1 row is worth (0.1/0.5)^2 = 1/25 of a
+    mu = 0.5 one. ``active`` false (every window shut) returns 1.0: there is no inflow to divide by.
+    """
+    ratio = (
+        torch.clamp(q_ratio.detach(), min=float(floor)) / MOMENTUM_FORCE_SCALE_REF_MU
+    )
+    return torch.where(active, ratio, torch.ones_like(ratio))
 
 
 def momentum_force_scale(
@@ -3725,7 +3771,7 @@ def interior_residuals(
     force_scale = momentum_force_scale(features, scales)
     return {
         "momentum": mom / force_scale,
-        "continuity": continuity(interior) / continuity_velocity_scale(features),
+        "continuity": continuity(interior) / low_speed_velocity_scale(features),
         "energy": energy_residual(
             interior.uvw,
             interior.theta,
@@ -3846,6 +3892,10 @@ def boundary_residuals(
         batch.in_plane[window_index],
         scales.delta_frame,
     )
+    drive = mu_rows.gather(1, window_index.reshape(-1, 1))
+    # The velocity window residual is a relative statement: open panes divide by mu_max (the
+    # low-speed boost), shut panes by mu_mean (Q_imp ~ 6 mu_mean), so a leak is weighted by the
+    # inflow it leaks against instead of by the fixed 0.5 reference.
     residuals["windows"] = window_residual(
         window_field,
         window_index,
@@ -3853,10 +3903,9 @@ def boundary_residuals(
         frame,
         batch.inward[window_index],
         scales.u_max / scales.u_ref,
-    )
+    ) / window_velocity_scale(window_rows, drive)
     theta_in_win = batch.windows[..., 9].reshape(-1, 1)
     theta_room_win = batch.windows[..., 10].reshape(-1, 1)
-    drive = mu_rows.gather(1, window_index.reshape(-1, 1))
     win_t_weights = balanced_window_weights(
         drive.reshape(batch_mu, n_windows, per_window, 1)
     ).reshape(-1, 1)
@@ -3890,40 +3939,58 @@ def boundary_residuals(
     # The imposed inflow, once, for every mass statement below.
     q_in, q_ref = window_inflow(batch, scales, frame)
 
+    # Each mass residual is divided by its own row's imposed inflow relative to the plug inflow
+    # (floored): without it a mu = 0.1 row is worth (0.1/0.5)^2 = 1/25 of a mu = 0.5 row, while
+    # the audit's A1/A9/A7 read every row as a relative imbalance. The slab gets the gentler floor
+    # because its Monte Carlo noise floor scales as 1/scale^2.
+    active = batch.mu.amax(dim=1) > 0.0
+    q_ratio = q_in / float(q_ref)
+    flux_scale = mass_balance_scale(q_ratio, active, Q_RATIO_FLOOR).reshape(-1, 1)
+    slab_scale = mass_balance_scale(q_ratio, active, Q_RATIO_FLOOR_SLAB).reshape(1, -1)
+
     # The measured-vs-measured balance, normalised by the plug inflow: O(1) by construction, so the
     # floor on it means something. Unnormalised, its gradient was 1/q_ref^2 = 201x weaker than
     # slab_flux at the same residual and the term was dead (0.1 % of the total).
-    residuals["flux"] = flux_residual(
-        window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
-        door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
-        batch.areas_m2,
-        batch.inward,
-        batch.outward,
-        scales.l_ref,
-        q_ref,
+    residuals["flux"] = (
+        flux_residual(
+            window_field.uvw.reshape(batch_mu, n_windows, per_window, 3),
+            door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
+            batch.areas_m2,
+            batch.inward,
+            batch.outward,
+            scales.l_ref,
+            q_ref,
+        )
+        / flux_scale
     )
 
     # The doors must pass what the windows were TOLD to supply. ``flux`` balances the two MEASURED
     # sides, so a field that under-delivers at both ends could satisfy it; this one cannot be evaded
     # that way, and it is the statement the throat is currently missing.
-    residuals["door_flux"] = door_throughflow(
-        door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
-        batch.outward,
-        batch.areas_m2,
-        scales.l_ref,
-        q_in,
-        q_ref,
+    residuals["door_flux"] = (
+        door_throughflow(
+            door_field.uvw.reshape(batch_mu, n_doors, per_door, 3),
+            batch.outward,
+            batch.areas_m2,
+            scales.l_ref,
+            q_in,
+            q_ref,
+        )
+        / flux_scale
     )
 
     if batch.slabs is not None and batch.slab_areas is not None:
         n_slabs, _, per_slab, _ = batch.slabs.shape
         # the slab residual uses uvw alone, so it rides the same derivative-free forward
         slab_field = _sliced_field(*span_by_name["slabs"])
-        residuals["slab_flux"] = slab_flux_residual(
-            slab_field.uvw.reshape(n_slabs, batch_mu, per_slab, 3),
-            batch.slab_areas,
-            q_in,
-            q_ref,
+        residuals["slab_flux"] = (
+            slab_flux_residual(
+                slab_field.uvw.reshape(n_slabs, batch_mu, per_slab, 3),
+                batch.slab_areas,
+                q_in,
+                q_ref,
+            )
+            / slab_scale
         )
 
     if batch.closed is not None and len(batch.closed) > 0:

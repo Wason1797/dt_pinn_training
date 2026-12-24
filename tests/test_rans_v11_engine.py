@@ -18,13 +18,13 @@ from training.train_rans_temperature import (
     _fuse_rows,
     boundary_residuals,
     continuity,
-    continuity_velocity_scale,
     energy_residual,
     evaluate,
     frame_weight_rows,
     interior_residuals,
     jacobian,
     laplacian_and_div_grad,
+    low_speed_velocity_scale,
     make_batch,
     momentum_force_scale,
     momentum_residual,
@@ -33,6 +33,7 @@ from training.train_rans_temperature import (
     to_features,
     wall_surface_pool,
     window_residual,
+    window_velocity_scale,
 )
 
 DTYPE = torch.float64
@@ -88,7 +89,7 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
     )
     return {
         "momentum": mom / momentum_force_scale(features, scales),
-        "continuity": continuity(interior) / continuity_velocity_scale(features),
+        "continuity": continuity(interior) / low_speed_velocity_scale(features),
         "energy": energy_residual(
             interior.uvw,
             interior.theta,
@@ -274,6 +275,7 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         batch.in_plane[index],
         scales.delta_frame,
     )
+    drive_rows = mu_rows.gather(1, index.reshape(-1, 1))
     expected = window_residual(
         win_field,
         index,
@@ -281,7 +283,7 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         frame,
         batch.inward[index],
         scales.u_max / scales.u_ref,
-    )
+    ) / window_velocity_scale(batch.windows.reshape(-1, FEATURE_DIM), drive_rows)
     assert torch.allclose(residuals["windows"], expected, atol=1e-6)
 
 
