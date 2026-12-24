@@ -760,13 +760,13 @@ def test_rar_scoring_cases_rotate_through_the_inlets_without_favouring_one():
 def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
     """--warm-start <ckpt> --fine-only and no numeric flag is the full warm-start regime."""
     cfg = parse_args(["--fine-only"])
-    assert (cfg.lr, cfg.lr_stage3) == (2e-4, 1e-4)
+    assert (cfg.lr, cfg.lr_stage3) == (2e-4, 5e-5)
     assert (cfg.stage_fine, cfg.stage_polish) == (8000, 8000)
     assert cfg.audit_every == 8000
     assert cfg.points_per_slab == 1024
     stages = plan_stages(cfg)
     assert [stage.iterations for stage in stages] == [8000, 8000]
-    assert [stage.lr for stage in stages] == [2e-4, 1e-4]
+    assert [stage.lr for stage in stages] == [2e-4, 5e-5]
     assert [stage.rar for stage in stages] == [True, True]
     assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
 
@@ -795,7 +795,7 @@ def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
     only_stage3 = parse_args(["--fine-only", "--lr-stage3", "8e-5"])
     assert (only_stage3.lr, only_stage3.lr_stage3) == (2e-4, 8e-5)
     only_stage1 = parse_args(["--fine-only", "--lr-stage1", "5e-4"])
-    assert (only_stage1.lr, only_stage1.lr_stage3) == (2e-4, 1e-4)
+    assert (only_stage1.lr, only_stage1.lr_stage3) == (2e-4, 5e-5)
     # a 4 000-step screen keeps its own audit cadence and lengths
     screen = parse_args(["--fine-only", "--max-iters", "2000", "--audit-every", "2000"])
     assert (screen.max_iters, screen.audit_every) == (2000, 2000)

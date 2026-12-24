@@ -60,13 +60,19 @@ FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
 FINE_ONLY_ETA_FLOORS = (3e-5, 2.5e-5)
-"""Cosine floors for the two --fine-only stages: the defaults 2e-4 -> 3e-5 and 1e-4 -> 2.5e-5
-(the ft1_calib screen ran 3e-4 / 1.2e-4 with the same floors). The default 5 % of the stage rate
-would take the second stage to 6e-6, the dead tail gen 1 ended in."""
+"""Cosine floors for the two --fine-only stages: the defaults 2e-4 -> 3e-5 and 5e-5 -> 2.5e-5
+(the ft1_calib screen ran 3e-4 / 1.2e-4 with the same floors; the floor binds at 5e-5, so the
+polish cosine decays 2x, not 4x). The default 5 % of the stage rate would take the second stage
+to 6e-6, the dead tail gen 1 ended in."""
 FINE_ONLY_LR = (
     2e-4  # first fine stage rate; 3e-4 was the ft1 screen's, see warm_start_defaults
 )
-FINE_ONLY_LR_STAGE3 = 1e-4  # last fine stage rate
+FINE_ONLY_LR_STAGE3 = (
+    5e-5  # last fine stage rate: the polish stage doubled the single-window leak
+)
+# in all three calibration screens (ft1 3.42 -> 4.69 %, ft2 4.98 -> 8.77 %, ft3 4.30 -> 8.04 %)
+# at 1e-4 over 2 000 steps; starting the 8 000-step polish stage at 5e-5 halves the jump from
+# stage 1's 3e-5 floor (3.3x -> 1.7x) so the long run has a gentler second stage
 FINE_ONLY_STAGE_FINE = 8_000  # steps of the first fine stage
 FINE_ONLY_STAGE_POLISH = 8_000  # steps of the second fine stage
 FINE_ONLY_AUDIT_EVERY = 8_000  # one audit per stage boundary
@@ -297,7 +303,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         action="store_true",
         help=(
             "two fine stages with RAR, no coarse spin-up (the warm-start schedule): default "
-            "8000 + 8000 steps at 2e-4 then 1e-4, audit every 8000 steps"
+            "8000 + 8000 steps at 2e-4 then 5e-5, audit every 8000 steps"
         ),
     )
     parser.add_argument(
@@ -4518,7 +4524,7 @@ def warm_start_defaults(cfg: RunConfig, explicit: FrozenSet[str]) -> RunConfig:
     ``explicit`` holds the argparse destinations that were actually passed (``getattr(args, name)
     is not None``), so `--fine-only --lr 3e-4` keeps its rate (`--fine-only --lr-stage3 8e-5`
     keeps 8e-5 while still taking the regime's lr) and a bare `--fine-only` gets the regime the
-    4 000-step screen validated: two 8 000-step stages at 2e-4 then 1e-4 (cosine floors 3e-5 /
+    4 000-step screen validated: two 8 000-step stages at 2e-4 then 5e-5 (cosine floors 3e-5 /
     2.5e-5, FINE_ONLY_ETA_FLOORS) with an audit at each stage boundary, and the slab at 1 024
     points per plane per mu vector. A from-scratch run (``fine_only`` False) is returned unchanged:
     its 3 x 12 000 plan at 8e-4 / 3e-4 / 8e-5 is the schedule the 36 000-step reference run used.
