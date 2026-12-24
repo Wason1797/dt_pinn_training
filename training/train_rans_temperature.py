@@ -949,6 +949,51 @@ def fluid_voxels(
     return room
 
 
+INLET_MASK_DELTA = 1e-3
+"""Gate width of the shut-inlet wall cap in mu (``FluidMask.wall_distance``).
+
+A shut window has to be a wall (u = 0 on its aperture) and an open one must not be, and the gate
+between the two has to be smooth in mu because the sampler draws mu continuously:
+``g_k = tanh(mu_k / INLET_MASK_DELTA)`` is exactly 0 at ``mu_k = 0`` and 1.0 in float32 by
+``mu_k = 0.01`` (``tanh(10) = 0.999999996``), which is the floor of the low-speed sparse rows
+(``LOW_SPEED_MU_RANGE[0] = 0.01``). A 0.01 window is therefore fully open, a 0 window fully
+sealed, and only a Sobol draw below ~0.003 is partially damped.
+"""
+
+
+def _aperture_boxes(patches: Sequence[Patch]) -> Tuple[np.ndarray, np.ndarray]:
+    """(K, 3) aperture low / high corners, each collapsed to ``patch.plane`` along its axis.
+
+    A degenerate box is what ``wall_distance`` caps by: the exact point-to-rectangle distance.
+    The trilinear distance grid cannot hold a pane that falls between two node rows (A2 read
+    0.0449 at 192x128x64), so the closed end panes and the shut inlets are capped analytically.
+    """
+    lows = np.stack([patch.aperture_low for patch in patches])
+    highs = np.stack([patch.aperture_high for patch in patches])
+    for row, patch in enumerate(patches):
+        lows[row, patch.axis] = patch.plane
+        highs[row, patch.axis] = patch.plane
+    return lows, highs
+
+
+def _box_distance(
+    coords: torch.Tensor, low: torch.Tensor, high: torch.Tensor
+) -> torch.Tensor:
+    """(N, K) point-to-box distance in metres, finite gradient on a point that is on the box."""
+    diff = coords.unsqueeze(1) - torch.minimum(
+        torch.maximum(coords.unsqueeze(1), low), high
+    )
+    squared = (diff * diff).sum(dim=-1)  # (N, K)
+    # NOT .norm(dim=-1): on a sealed pane coords == clamped exactly, so squared == 0 and
+    # d/dx ||0|| is 0/0 -> NaN in backward. torch.where keeps 0.0 forward and a finite 0.0
+    # derivative backward.
+    return torch.where(
+        squared > 0.0,
+        squared.clamp_min(1e-24).sqrt(),
+        torch.zeros_like(squared),
+    )
+
+
 class FluidMask(nn.Module):
     """``ell(x) = tanh(d_wall(x) / delta_wall)``, with ``d_wall`` trilinearly interpolated.
 
@@ -969,6 +1014,7 @@ class FluidMask(nn.Module):
         grid: DistanceGrid,
         delta_wall: float,
         closed_windows: Sequence[Patch] = (),
+        active_inlets: Sequence[Patch] = (),
     ) -> None:
         super().__init__()
         volume = torch.as_tensor(grid.values, dtype=torch.float32).permute(
@@ -989,26 +1035,41 @@ class FluidMask(nn.Module):
         # the exact point-to-rectangle distance instead. Doing it here rather than by shrinking
         # delta_wall keeps the open inlets untouched: the window recess wall is 0.143 m away, and
         # any global shift drops the aperture peak under the 0.95 openness floor.
-        if closed_windows:
-            lows = np.stack([patch.aperture_low for patch in closed_windows])
-            highs = np.stack([patch.aperture_high for patch in closed_windows])
-            for row, patch in enumerate(closed_windows):
-                lows[row, patch.axis] = patch.plane
-                highs[row, patch.axis] = patch.plane
-            self.register_buffer(
-                "sealed_low", torch.as_tensor(lows, dtype=torch.float32)
-            )
-            self.register_buffer(
-                "sealed_high", torch.as_tensor(highs, dtype=torch.float32)
-            )
-        else:
-            self.register_buffer("sealed_low", torch.zeros((0, 3), dtype=torch.float32))
-            self.register_buffer(
-                "sealed_high", torch.zeros((0, 3), dtype=torch.float32)
-            )
+        # Both caps are degenerate boxes -- the two permanently closed end panes, and the six
+        # active inlets (gated by mu in wall_distance: shut = wall, open = no cap at all). A soft
+        # tanh mask cannot seal a panel that falls between two node rows (A2 read 0.0449 at
+        # 192x128x64), so the sampled distance is capped by the exact point-to-rectangle distance
+        # instead. Doing it here rather than by shrinking delta_wall keeps the open inlets
+        # untouched: the window recess wall is 0.143 m away, and any global shift drops the
+        # aperture peak under the 0.95 openness floor.
+        for name, patches in (("sealed", closed_windows), ("inlet", active_inlets)):
+            if patches:
+                lows, highs = _aperture_boxes(patches)
+                self.register_buffer(
+                    f"{name}_low", torch.as_tensor(lows, dtype=torch.float32)
+                )
+                self.register_buffer(
+                    f"{name}_high", torch.as_tensor(highs, dtype=torch.float32)
+                )
+            else:
+                self.register_buffer(
+                    f"{name}_low", torch.zeros((0, 3), dtype=torch.float32)
+                )
+                self.register_buffer(
+                    f"{name}_high", torch.zeros((0, 3), dtype=torch.float32)
+                )
 
-    def wall_distance(self, coords: torch.Tensor) -> torch.Tensor:
-        """(N, 3) metres in (x, y, z) -> (N, 1) metres. Same axis order as ``dims``/``spacing``."""
+    def wall_distance(
+        self, coords: torch.Tensor, mu: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        """(N, 3) metres in (x, y, z) -> (N, 1) metres. Same axis order as ``dims``/``spacing``.
+
+        ``mu`` is the row's inlet openings, shape (K,) or (N, K). An inlet with mu_k = 0 is a
+        no-slip wall of its own (the distance is capped by its aperture rectangle, so the mask is
+        exactly 0 on the pane); an inlet at mu_k >= 0.01 is not capped at all. The switch is
+        ``tanh(mu_k / INLET_MASK_DELTA)`` -- see that constant. ``mu=None`` leaves the inlets
+        uncapped, which is what the pre-ft4 callers and ``assert_patch_is_open`` rely on.
+        """
         unit = (coords - self.origin.to(coords.dtype)) / (
             (self.dims.to(coords.dtype) - 1.0) * self.spacing.to(coords.dtype)
         )
@@ -1030,26 +1091,47 @@ class FluidMask(nn.Module):
         distance = values.reshape(-1, 1).clamp_min(0.0)
         sealed_low = _buffer(self, "sealed_low")
         if sealed_low.shape[0] > 0:
-            low = sealed_low.to(distance.dtype).unsqueeze(0)  # (1, K, 3)
-            high = _buffer(self, "sealed_high").to(distance.dtype).unsqueeze(0)
-            diff = coords.unsqueeze(1) - torch.minimum(
-                torch.maximum(coords.unsqueeze(1), low), high
-            )
-            squared = (diff * diff).sum(dim=-1)  # (N, K)
-            # NOT .norm(dim=-1): on a sealed pane coords == clamped exactly, so squared == 0 and
-            # d/dx ||0|| is 0/0 -> NaN in backward. The pane the term exists to silence is the one
-            # point where the naive norm's gradient is undefined, and a NaN there poisons the step.
-            # torch.where keeps 0.0 forward and a finite 0.0 derivative backward.
-            each = torch.where(
-                squared > 0.0,
-                squared.clamp_min(1e-24).sqrt(),
-                torch.zeros_like(squared),
+            each = _box_distance(
+                coords,
+                sealed_low.to(distance.dtype).unsqueeze(0),  # (1, K, 3)
+                _buffer(self, "sealed_high").to(distance.dtype).unsqueeze(0),
             )
             distance = torch.minimum(distance, each.min(dim=1, keepdim=True).values)
+        inlet_low = _buffer(self, "inlet_low")
+        if inlet_low.shape[0] > 0 and mu is not None:
+            n_inlets = int(inlet_low.shape[0])
+            gate_mu = torch.as_tensor(mu, dtype=distance.dtype, device=distance.device)
+            if gate_mu.ndim not in (1, 2) or gate_mu.shape[-1] != n_inlets:
+                raise ValueError(
+                    f"mu must have shape ({n_inlets},) or (N, {n_inlets}), "
+                    f"got {tuple(gate_mu.shape)}"
+                )
+            gate_mu = gate_mu.reshape(-1, n_inlets)
+            if gate_mu.shape[0] not in (1, coords.shape[0]):
+                raise ValueError(
+                    f"mu has {gate_mu.shape[0]} rows for {coords.shape[0]} coordinates"
+                )
+            each = _box_distance(
+                coords,
+                inlet_low.to(distance.dtype).unsqueeze(0),
+                _buffer(self, "inlet_high").to(distance.dtype).unsqueeze(0),
+            )
+            gate = torch.tanh(gate_mu / INLET_MASK_DELTA)
+            # (1 - g) * d_rect + g * d_base: shut (g = 0) is the aperture distance, open (g = 1)
+            # is the base distance. The ridge where the two switch is fixed to the geometric
+            # bisector for every g in [0, 1): effective - base = (1 - g) * (d_rect - base), and
+            # d_rect <= base wherever the pane is the nearer of the two, so the min never moves
+            # off the bisector as g varies.
+            effective = (1.0 - gate) * each + gate * distance
+            distance = torch.minimum(
+                distance, effective.min(dim=1, keepdim=True).values
+            )
         return distance
 
-    def forward(self, coords: torch.Tensor) -> torch.Tensor:
-        return torch.tanh(self.wall_distance(coords) / self.delta_wall)
+    def forward(
+        self, coords: torch.Tensor, mu: torch.Tensor | None = None
+    ) -> torch.Tensor:
+        return torch.tanh(self.wall_distance(coords, mu=mu) / self.delta_wall)
 
 
 # ---------------------------------------------------------------------------
@@ -2757,7 +2839,15 @@ def evaluate(
         raw_uvw, raw_pressure, theta = raw[:, 0:3], raw[:, 3:4], raw[:, 4:5]
     centre = torch.as_tensor(scales.centre, dtype=x_tilde.dtype, device=x_tilde.device)
     coords_m = x_tilde * scales.l_ref + centre
-    distance = mask_module.wall_distance(coords_m)  # metres, differentiable
+    # mu matters: FluidMask caps the aperture of a shut window (mu_k = 0) at 0 m, so a shut window
+    # is a wall. The engine tests' stub masks take coordinates only, and a FluidMask built without
+    # active_inlets ignores mu anyway.
+    if isinstance(mask_module, FluidMask):
+        distance = mask_module.wall_distance(
+            coords_m, mu=linked[:, 3:9]
+        )  # metres, differentiable
+    else:
+        distance = mask_module.wall_distance(coords_m)
     ell = torch.tanh(distance / mask_module.delta_wall)
     # v7 ansatz, unchanged: the gate makes "every window shut" an exact zero instead of a small
     # number the loss can leave behind. Pressure and temperature are deliberately not gated here.
@@ -4857,6 +4947,11 @@ def save_checkpoint(
                 # the grid cannot resolve again, and A2 drifts back to 0.0449
                 "sealed_low": _buffer(mask_module, "sealed_low").detach().cpu(),
                 "sealed_high": _buffer(mask_module, "sealed_high").detach().cpu(),
+                # the shut-inlet caps too: a resume without them rebuilds the mask with an empty
+                # inlet buffer and the shut panes leak again -- the leak this generation exists
+                # to kill
+                "inlet_low": _buffer(mask_module, "inlet_low").detach().cpu(),
+                "inlet_high": _buffer(mask_module, "inlet_high").detach().cpu(),
             },
             "config": {
                 key: (str(value) if isinstance(value, Path) else value)
@@ -4935,15 +5030,14 @@ def load_checkpoint(
     mask_module = FluidMask(grid, delta_wall=float(mask_data["delta_wall"])).to(
         device=device, dtype=run_dtype
     )
-    sealed_low = mask_data.get("sealed_low")
-    if sealed_low is not None and sealed_low.numel():
-        # to the device as well as the dtype: the checkpoint always stores them on the CPU, and a
-        # resume on mps crashed on its first forward inside wall_distance with "Expected all tensors
-        # to be on the same device" -- the mask had been moved, these two had not.
-        mask_module.sealed_low = sealed_low.to(device=device, dtype=run_dtype)
-        mask_module.sealed_high = mask_data["sealed_high"].to(
-            device=device, dtype=run_dtype
-        )
+    # The cap boxes are part of the mask, not of the geometry: a checkpoint from before the
+    # shut-inlet cap has no inlet keys and loads with an empty (0, 3) buffer (the pre-ft4
+    # behaviour). Device as well as dtype, because a resume on mps crashed in wall_distance when
+    # these stayed on the cpu.
+    for name in ("sealed_low", "sealed_high", "inlet_low", "inlet_high"):
+        saved = mask_data.get(name)
+        if saved is not None and saved.numel():
+            setattr(mask_module, name, saved.to(device=device, dtype=run_dtype))
     config_values = dict(payload["config"])
     saved_geometry = Path(config_values["geometry_dir"])
     if not saved_geometry.exists():
@@ -6049,6 +6143,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         grids.mask,
         cfg.delta_wall,
         closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
     ).to(device=device, dtype=dtype)
     if cfg.warm_start:
         model, mask_module = warm_start_from(

@@ -6,6 +6,7 @@ from functools import lru_cache
 from types import SimpleNamespace
 
 import numpy as np
+import pytest
 import torch
 
 from training import rans_train, train_rans_temperature, train_scalars_pinn
@@ -445,3 +446,66 @@ def test_interior_continuity_scale_uses_mu_mean_with_floor():
     assert module.CONTINUITY_MU_MEAN_FLOOR == 0.10
     assert torch.allclose(scale, expected, atol=1e-12)
     assert not scale.requires_grad
+
+
+def test_fluid_mask_seals_shut_inlets_and_leaves_open_ones_untouched():
+    """mu_k = 0 is a wall, not a weighted residual: 0 on the pane, no cap at mu_k >= 0.01."""
+    module = train_rans_temperature
+    geometry, scales, grids, _ = _thermal_scene()
+    mask = module.FluidMask(
+        grids.mask,
+        0.12,
+        closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
+    )
+    assert mask.inlet_low.shape == (6, 3) and mask.inlet_high.shape == (6, 3)
+    rng = np.random.default_rng(7)
+    on_window2 = torch.as_tensor(
+        module.sample_patch(geometry.inlets[1], 24, rng), dtype=torch.float64
+    )
+    on_window1 = torch.as_tensor(
+        module.sample_patch(geometry.inlets[0], 24, rng), dtype=torch.float64
+    )
+    mu = torch.tensor([0.5, 0.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.float64)
+    assert float(mask.wall_distance(on_window2, mu=mu).max()) == 0.0
+    rows = mu.unsqueeze(0).repeat(len(on_window2), 1)
+    assert float(mask.wall_distance(on_window2, mu=rows).max()) == 0.0
+    assert float(mask(on_window2, mu=mu).max()) == 0.0
+    # an open pane keeps the base distance exactly: the gate is 1.0 by mu = 0.01
+    base = mask.wall_distance(on_window1)
+    assert torch.equal(mask.wall_distance(on_window1, mu=mu), base)
+    low = torch.tensor([0.0, 0.01, 0.0, 0.0, 0.0, 0.0], dtype=torch.float64)
+    assert torch.allclose(
+        mask.wall_distance(on_window2, mu=low),
+        mask.wall_distance(on_window2),
+        atol=1e-7,
+    )
+    # presence control: without mu the inlets are not capped (the pre-ft4 behaviour)
+    assert float(mask.wall_distance(on_window2).mean()) > 0.05
+    # a wrong mu width is a caller bug, not a silent broadcast
+    with pytest.raises(ValueError):
+        mask.wall_distance(on_window2, mu=torch.zeros((len(on_window2), 5)))
+
+
+def test_evaluate_zeroes_velocity_on_a_shut_window_with_finite_derivatives():
+    """The whole point of the seal: uvw = 0 on the shut pane, not 'small and weighted'."""
+    module = train_rans_temperature
+    geometry, scales, grids, _ = _thermal_scene()
+    mask = module.FluidMask(
+        grids.mask,
+        0.12,
+        closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
+    )
+    torch.manual_seed(0)
+    model = module.FourierMLP(n_f=8, width=16, layers=2).to(torch.float64)
+    rng = np.random.default_rng(3)
+    points = module.sample_patch(geometry.inlets[1], 12, rng)
+    params = np.tile([0.5, 0.0, 0.5, 0.5, 0.5, 0.5, 0.3, 0.7], (len(points), 1))
+    features = module.to_features(points, params, scales)
+    field = module.evaluate(
+        model, mask, features, scales, need_jacobian=True, need_laplacian=True
+    )
+    assert float(field.uvw.abs().max()) < 1e-8
+    assert torch.isfinite(field.jacobian).all()
+    assert torch.isfinite(field.laplacian).all()

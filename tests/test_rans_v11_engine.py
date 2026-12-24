@@ -295,3 +295,49 @@ def test_the_row_fuser_returns_the_spans_of_each_group():
     assert spans == [(0, 3), (3, 5)]
     assert torch.equal(fused[spans[0][0] : spans[0][1]], a)
     assert torch.equal(fused[spans[1][0] : spans[1][1]], b)
+
+
+def test_the_window_residual_is_structurally_zero_on_shut_panes():
+    """boundary_residuals on a real batch: a pane with mu_k = 0 has residual 0."""
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    torch.manual_seed(1)
+    model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
+    mask = FluidMask(
+        grids.mask,
+        0.12,
+        closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
+    )
+    stage = Stage(
+        label="coarse spin-up",
+        iterations=1,
+        lr=8e-4,
+        parameterised=True,
+        points=SampleConfig(12, 12, 8, n_per_slab=4, n_walls=4),
+    )
+    batch = make_batch(
+        model,
+        mask,
+        geometry,
+        grids,
+        fluid,
+        scales,
+        stage,
+        np.random.default_rng(2),
+        batch_mu=8,
+        wall_pool=wall_surface_pool(grids.mask, fluid, geometry, band=0.04),
+    )
+    residuals = boundary_residuals(model, mask, batch, scales, stage)
+    batch_mu, n_windows, per_window = batch.windows.shape[:3]
+    index = torch.arange(n_windows).repeat_interleave(per_window).repeat(batch_mu)
+    mu_rows = batch.mu.repeat_interleave(n_windows * per_window, dim=0)
+    drive = mu_rows.gather(1, index.reshape(-1, 1)).reshape(-1)
+    shut = drive == 0.0
+    # presence control: shut panes in rows that are NOT all-shut, or the assertion would only
+    # restate the quiescent gate (tanh(0) = 0 already zeroes the all-shut anchor)
+    mixed = shut & mu_rows.amax(dim=1).gt(0.0)
+    assert mixed.any()
+    window = residuals["windows"]
+    assert float(window[shut].abs().max()) < 1e-6
+    assert float(window[mixed].abs().max()) < 1e-6

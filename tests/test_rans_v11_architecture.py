@@ -130,3 +130,60 @@ def test_write_manifest_records_the_network(tmp_path):
     assert saved["network"]["fourier_scales"] == [1.0, 4.0]
     assert saved["network"]["model_arch"] == "fourier_mlp_v11_steady_msrff"
     assert "causal_weight_floor" not in saved
+
+
+def test_a_checkpoint_round_trip_keeps_the_shut_inlet_caps(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import (
+        FluidMask,
+        load_checkpoint,
+        reference_scales,
+        save_checkpoint,
+    )
+
+    geometry, grids, _ = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    mask = FluidMask(
+        grids.mask,
+        0.12,
+        closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
+    )
+    model = FourierMLP(n_f=8, width=16, layers=2)
+    path = save_checkpoint(
+        tmp_path / "v11.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+    )
+    _, loaded, _, _ = load_checkpoint(path, device="cpu")
+    assert loaded.inlet_low.shape == (6, 3)
+    assert torch.allclose(loaded.inlet_low, mask.inlet_low)
+    assert torch.allclose(loaded.inlet_high, mask.inlet_high)
+    # the rebuild seals the same pane: window_2 at mu = 0 is a wall after the round trip
+    point = torch.as_tensor(geometry.inlets[1].centre, dtype=torch.float64).unsqueeze(0)
+    mu = torch.tensor([0.5, 0.0, 0.5, 0.5, 0.5, 0.5], dtype=torch.float64)
+    assert float(loaded.wall_distance(point, mu=mu)) == 0.0
+
+
+def test_a_checkpoint_without_the_inlet_caps_loads_with_an_empty_cap(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import (
+        FluidMask,
+        load_checkpoint,
+        reference_scales,
+        save_checkpoint,
+    )
+
+    geometry, grids, _ = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 15.0, 75.0, 300.0))
+    mask = FluidMask(grids.mask, 0.12)  # a pre-ft4 mask: no inlet buffers at all
+    model = FourierMLP(n_f=8, width=16, layers=2)
+    path = save_checkpoint(
+        tmp_path / "legacy.pth", model, mask, RunConfig(tag="fixture"), scales, 0, 0, []
+    )
+    payload = torch.load(path, map_location="cpu", weights_only=False)
+    payload["mask"].pop("inlet_low", None)
+    payload["mask"].pop("inlet_high", None)
+    legacy = tmp_path / "no_inlet_keys.pth"
+    torch.save(payload, legacy)
+    _, loaded, _, _ = load_checkpoint(legacy, device="cpu")
+    assert loaded.inlet_low.shape == (0, 3)
+    assert loaded.inlet_high.shape == (0, 3)
