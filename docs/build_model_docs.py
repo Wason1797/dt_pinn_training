@@ -1236,10 +1236,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "falls only as 1/M, which the balancer then has to work around."
             ),
             (
-                "The interior continuity residual is divided by the row's mean opening "
-                "(&mu;<sub>mean</sub>, floor 0.08) rather than its widest window, because room "
-                "mean speed follows total inflow: that is what lets a single-window row weigh as "
-                "much as a six-window row in the divergence term."
+                "The interior continuity residual and the open-pane velocity boundary residual "
+                "are both divided by the row's mean opening (&mu;<sub>mean</sub>, floor 0.10) "
+                "rather than by its widest window: room mean speed follows total inflow, and "
+                "dividing the two terms differently left the boundary 4-9&times; weaker than "
+                "continuity on the sparse rows. Closed panes divide the same way and carry a "
+                "further 2&times; linear boost (4&times; squared, "
+                "<code>SHUT_PANE_BOOST</code>): a leak is priced against the inflow it leaks "
+                "away from."
             ),
         ),
     ),
