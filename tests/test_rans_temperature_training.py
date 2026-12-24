@@ -558,7 +558,7 @@ def test_max_iters_notice_names_the_silent_three_times_override():
 
 def test_points_per_slab_flag_overrides_only_that_budget():
     default = parse_args([])
-    assert default.points_per_slab == 256
+    assert default.points_per_slab == 1024
     assert parse_args(["--points-per-slab", "1024"]).points_per_slab == 1024
     assert parse_args(["--points-per-slab", "0"]).points_per_slab == 4
     coarse, fine = stage_points(parse_args(["--points-per-slab", "1024"]))
@@ -645,7 +645,7 @@ def test_plan_stages_fine_only_skips_the_coarse_spin_up():
     assert [stage.rar for stage in stages] == [True, True]
     assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
     assert all(stage.points.n_interior == 8800 for stage in stages)
-    assert all(stage.points.n_per_slab == 256 for stage in stages)
+    assert all(stage.points.n_per_slab == 1024 for stage in stages)
     # a tiny --lr clamps eta_min <= lr so the cosine never ramps the rate upward
     tiny = plan_stages(parse_args(["--fine-only", "--lr", "1e-5"]))
     assert all(stage.eta_min <= stage.lr for stage in tiny)
@@ -755,3 +755,51 @@ def test_rar_scoring_cases_rotate_through_the_inlets_without_favouring_one():
             half_counts[inlet] += int(quartet[2][0, inlet] > 0.0)
     assert single_counts == [1] * 6
     assert half_counts == [3] * 6
+
+
+def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
+    """--warm-start <ckpt> --fine-only and no numeric flag is the full warm-start regime."""
+    cfg = parse_args(["--fine-only"])
+    assert (cfg.lr, cfg.lr_stage3) == (2e-4, 1e-4)
+    assert (cfg.stage_fine, cfg.stage_polish) == (8000, 8000)
+    assert cfg.audit_every == 8000
+    assert cfg.points_per_slab == 1024
+    stages = plan_stages(cfg)
+    assert [stage.iterations for stage in stages] == [8000, 8000]
+    assert [stage.lr for stage in stages] == [2e-4, 1e-4]
+    assert [stage.rar for stage in stages] == [True, True]
+    assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
+
+    # the from-scratch three-stage plan is untouched
+    scratch = parse_args([])
+    assert (scratch.lr, scratch.lr_stage1, scratch.lr_stage3) == (3e-4, 8e-4, 8e-5)
+    assert (scratch.stage_coarse, scratch.stage_fine, scratch.stage_polish) == (
+        12_000,
+        12_000,
+        12_000,
+    )
+    assert scratch.audit_every == 10_000
+    assert [stage.iterations for stage in plan_stages(scratch)] == [
+        12_000,
+        12_000,
+        12_000,
+    ]
+
+    # any explicit flag wins over the regime, per field
+    given = parse_args(["--fine-only", "--lr", "3e-4", "--stage-fine", "4000"])
+    assert (given.lr, given.lr_stage3) == (3e-4, 3e-4)
+    assert (given.stage_fine, given.stage_polish) == (4000, 8000)
+    assert given.audit_every == 8000
+    # a partial LR override keeps the other rate's regime default (the original guard
+    # dropped both: --lr-stage3 8e-5 would have silently reverted lr to 3e-4)
+    only_stage3 = parse_args(["--fine-only", "--lr-stage3", "8e-5"])
+    assert (only_stage3.lr, only_stage3.lr_stage3) == (2e-4, 8e-5)
+    only_stage1 = parse_args(["--fine-only", "--lr-stage1", "5e-4"])
+    assert (only_stage1.lr, only_stage1.lr_stage3) == (2e-4, 1e-4)
+    # a 4 000-step screen keeps its own audit cadence and lengths
+    screen = parse_args(["--fine-only", "--max-iters", "2000", "--audit-every", "2000"])
+    assert (screen.max_iters, screen.audit_every) == (2000, 2000)
+    assert [stage.iterations for stage in plan_stages(screen)] == [2000, 2000]
+    # --smoke still wins over everything
+    smoke = parse_args(["--smoke", "--fine-only"])
+    assert (smoke.audit_every, smoke.points_per_slab, smoke.max_iters) == (40, 64, 10)

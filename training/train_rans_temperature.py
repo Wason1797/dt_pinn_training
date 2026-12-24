@@ -21,6 +21,7 @@ from functools import lru_cache
 from pathlib import Path
 from typing import (
     Dict,
+    FrozenSet,
     Generic,
     List,
     Literal,
@@ -59,8 +60,17 @@ FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
 FINE_ONLY_ETA_FLOORS = (3e-5, 2.5e-5)
-"""Cosine floors for the two --fine-only stages: 3e-4 -> 3e-5 and 1.2e-4 -> 2.5e-5. The default
-5 % of the stage rate would take the second stage to 6e-6, the dead tail gen 1 ended in."""
+"""Cosine floors for the two --fine-only stages: the defaults 2e-4 -> 3e-5 and 1e-4 -> 2.5e-5
+(the ft1_calib screen ran 3e-4 / 1.2e-4 with the same floors). The default 5 % of the stage rate
+would take the second stage to 6e-6, the dead tail gen 1 ended in."""
+FINE_ONLY_LR = (
+    2e-4  # first fine stage rate; 3e-4 was the ft1 screen's, see warm_start_defaults
+)
+FINE_ONLY_LR_STAGE3 = 1e-4  # last fine stage rate
+FINE_ONLY_STAGE_FINE = 8_000  # steps of the first fine stage
+FINE_ONLY_STAGE_POLISH = 8_000  # steps of the second fine stage
+FINE_ONLY_AUDIT_EVERY = 8_000  # one audit per stage boundary
+"""The validated --fine-only regime. They are defaults, not constants: any CLI flag wins."""
 
 
 @dataclass(frozen=True)
@@ -124,7 +134,9 @@ class RunConfig:
     points_interior: int = 8_800
     points_per_window: int = 6400  # split over 6 active windows
     points_per_door: int = 3200  # split over 2 doors
-    points_per_slab: int = 256  # per plane, per mu vector -- see make_batch
+    points_per_slab: int = (
+        1024  # per plane, per mu vector; 256 costs 4x the Var/M floor
+    )
     # 6 150 coarse points (10 250 x 0.6): 6 000 measured at 2.57 s/step and 12.6 GB peak, against
     # 1 875 / 3.9 GB at the old 0.1875 -- memory was the only thing that fraction was sparing
     coarse_factor: float = 0.6
@@ -262,24 +274,40 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         "--lr-stage3", type=float, default=None, help="last stage rate (default 8e-5)"
     )
     parser.add_argument("--stage-coarse", type=int, default=None)
-    parser.add_argument("--stage-fine", type=int, default=None)
-    parser.add_argument("--stage-polish", type=int, default=None)
+    parser.add_argument(
+        "--stage-fine",
+        type=int,
+        default=None,
+        help="stage-2 length (default 12000; 8000 under --fine-only)",
+    )
+    parser.add_argument(
+        "--stage-polish",
+        type=int,
+        default=None,
+        help="last stage length (default 12000; 8000 under --fine-only)",
+    )
     parser.add_argument(
         "--audit-every",
         type=int,
         default=None,
-        help="audit cadence in steps (default 10000; 8000 aligns it with 8k stages)",
+        help="audit cadence in steps (default 10000; 8000 under --fine-only)",
     )
     parser.add_argument(
         "--fine-only",
         action="store_true",
-        help="two fine stages with RAR, no coarse spin-up (the warm-start schedule)",
+        help=(
+            "two fine stages with RAR, no coarse spin-up (the warm-start schedule): default "
+            "8000 + 8000 steps at 2e-4 then 1e-4, audit every 8000 steps"
+        ),
     )
     parser.add_argument(
         "--points-per-slab",
         type=int,
         default=None,
-        help="points per slab plane per mu vector (default 256; 1024 cuts the Var/M floor 4x)",
+        help=(
+            "points per slab plane per mu vector (default 1024, smoke 64; "
+            "1024 is 4x below 256 in Var/M)"
+        ),
     )
     parser.add_argument(
         "--interior-chunks",
@@ -359,6 +387,19 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         cfg = replace(cfg, points_per_slab=max(4, int(args.points_per_slab)))
     if args.fine_only:
         cfg = replace(cfg, fine_only=True)
+    explicit = frozenset(
+        name
+        for name in (
+            "lr",
+            "lr_stage1",
+            "lr_stage3",
+            "stage_fine",
+            "stage_polish",
+            "audit_every",
+        )
+        if getattr(args, name) is not None
+    )
+    cfg = warm_start_defaults(cfg, explicit)
     if args.smoke:
         cfg = replace(
             # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
@@ -4376,6 +4417,36 @@ def validate_resume_schedule(
             + ", ".join(mismatches)
             + "; pass the checkpoint's flags when resuming."
         )
+
+
+def warm_start_defaults(cfg: RunConfig, explicit: FrozenSet[str]) -> RunConfig:
+    """Give a --fine-only run the validated warm-start numbers for every field the CLI left alone.
+
+    ``explicit`` holds the argparse destinations that were actually passed (``getattr(args, name)
+    is not None``), so `--fine-only --lr 3e-4` keeps its rate (`--fine-only --lr-stage3 8e-5`
+    keeps 8e-5 while still taking the regime's lr) and a bare `--fine-only` gets the regime the
+    4 000-step screen validated: two 8 000-step stages at 2e-4 then 1e-4 (cosine floors 3e-5 /
+    2.5e-5, FINE_ONLY_ETA_FLOORS) with an audit at each stage boundary, and the slab at 1 024
+    points per plane per mu vector. A from-scratch run (``fine_only`` False) is returned unchanged:
+    its 3 x 12 000 plan at 8e-4 / 3e-4 / 8e-5 is the schedule the 36 000-step reference run used.
+    `--max-iters` still overrides both lengths; `--smoke` still overrides everything.
+    """
+    if not cfg.fine_only:
+        return cfg
+    # Split by the flag that actually sets each field: --lr sets all three rates in parse_args,
+    # and --lr-stage3 / --lr-stage1 override one of them afterwards. So a given "lr" means the
+    # caller already chose the rates, and a given "lr_stage3" alone must keep the regime's lr.
+    if "lr" not in explicit:
+        cfg = replace(cfg, lr=FINE_ONLY_LR)
+    if not explicit & {"lr", "lr_stage3"}:
+        cfg = replace(cfg, lr_stage3=FINE_ONLY_LR_STAGE3)
+    if "stage_fine" not in explicit:
+        cfg = replace(cfg, stage_fine=FINE_ONLY_STAGE_FINE)
+    if "stage_polish" not in explicit:
+        cfg = replace(cfg, stage_polish=FINE_ONLY_STAGE_POLISH)
+    if "audit_every" not in explicit:
+        cfg = replace(cfg, audit_every=FINE_ONLY_AUDIT_EVERY)
+    return cfg
 
 
 def resolve_device(requested: str) -> str:
