@@ -58,6 +58,9 @@ FLOOR_MOMENTUM_Z = 1.5
 FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
+FINE_ONLY_ETA_FLOORS = (3e-5, 2.5e-5)
+"""Cosine floors for the two --fine-only stages: 3e-4 -> 3e-5 and 1.2e-4 -> 2.5e-5. The default
+5 % of the stage rate would take the second stage to 6e-6, the dead tail gen 1 ended in."""
 
 
 @dataclass(frozen=True)
@@ -159,12 +162,15 @@ class RunConfig:
     stage_coarse: int = 12_000
     stage_fine: int = 12_000
     stage_polish: int = 12_000
+    # --fine-only: two fine stages with RAR and no coarse spin-up (the warm-start schedule).
+    # Lengths come from stage_fine and stage_polish, rates from lr and lr_stage3.
+    fine_only: bool = False
     # Viscosity floor. Zero: the target equation is the one with 1/Re_0. Raise it only on a
     # measurement, and expect it to show up in run_config.json.
     nu_floor: float = 0.0
-    # RAR: wired into stages 2 and 3 (see `score_points` in `main`), guarded on `index >= 1`.
-    # 1 000 on the stage-local step gives 12 + 12 = 24 refreshes across the two fine stages: each
-    # `range(0, 12_000)` runs 0..11 999, so the multiples inside it are 0..11 000 (12 per stage).
+    # RAR: on every stage whose Stage.rar is True (stages 2 and 3 by default, both fine stages of a
+    # --fine-only run; never the coarse spin-up). 1 000 on the stage-local step gives 12 refreshes
+    # per 12k fine stage (8 per 8k stage).
     rar_every: int = 1_000
     # 16 000, not 100 000: the interior residual engine holds fifteen backward passes, measured at
     # ~2.8 GB per 1 000 points in float32, so a 100 000-point pool in one graph is 280 GB. Scored in
@@ -244,7 +250,30 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         help="outputs/<run-date>/<tag>; a resume inherits the checkpoint's date unless given",
     )
     parser.add_argument(
-        "--lr", type=float, default=None, help="uniform learning rate for all stages"
+        "--lr",
+        type=float,
+        default=None,
+        help="uniform learning rate for all stages (--lr-stage1/--lr-stage3 override it)",
+    )
+    parser.add_argument(
+        "--lr-stage1", type=float, default=None, help="first stage rate (default 8e-4)"
+    )
+    parser.add_argument(
+        "--lr-stage3", type=float, default=None, help="last stage rate (default 8e-5)"
+    )
+    parser.add_argument("--stage-coarse", type=int, default=None)
+    parser.add_argument("--stage-fine", type=int, default=None)
+    parser.add_argument("--stage-polish", type=int, default=None)
+    parser.add_argument(
+        "--audit-every",
+        type=int,
+        default=None,
+        help="audit cadence in steps (default 10000; 8000 aligns it with 8k stages)",
+    )
+    parser.add_argument(
+        "--fine-only",
+        action="store_true",
+        help="two fine stages with RAR, no coarse spin-up (the warm-start schedule)",
     )
     parser.add_argument(
         "--points-per-slab",
@@ -312,8 +341,24 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
     )
     if args.lr is not None:
         cfg = replace(cfg, lr=args.lr, lr_stage1=args.lr, lr_stage3=args.lr)
+    # The specific overrides are applied after --lr, so CLI order does not matter.
+    if args.lr_stage1 is not None:
+        cfg = replace(cfg, lr_stage1=float(args.lr_stage1))
+    if args.lr_stage3 is not None:
+        cfg = replace(cfg, lr_stage3=float(args.lr_stage3))
+    if args.audit_every is not None:
+        cfg = replace(cfg, audit_every=max(0, int(args.audit_every)))
+    for key, value in (
+        ("stage_coarse", args.stage_coarse),
+        ("stage_fine", args.stage_fine),
+        ("stage_polish", args.stage_polish),
+    ):
+        if value is not None:
+            cfg = replace(cfg, **{key: max(1, int(value))})
     if args.points_per_slab is not None:
         cfg = replace(cfg, points_per_slab=max(4, int(args.points_per_slab)))
+    if args.fine_only:
+        cfg = replace(cfg, fine_only=True)
     if args.smoke:
         cfg = replace(
             # 96x64x32, not 48x32x16: a 0.39 m voxel cannot resolve the 0.12 m wall layer, and the
@@ -3164,6 +3209,10 @@ class Stage:
     nu_floor: float = (
         0.0  # dimensionless floor on the laminar part; 0.0 is the unmodified PDE
     )
+    rar: bool = True  # residual-based refinement refresh inside this stage
+    eta_min: float | None = (
+        None  # cosine floor; None -> 5 % of lr (the default schedule)
+    )
 
 
 LossKey = Literal[
@@ -4138,11 +4187,18 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig]:
 
 
 def plan_stages(cfg: RunConfig) -> List[Stage]:
-    """The three steady stages: coarse spin-up, fine resolution, fine polish.
+    """The steady stages: coarse spin-up, fine resolution, fine polish -- or two fine stages.
 
-    stage 1  ``stage_coarse`` steps at ``lr_stage1``  COARSE  no RAR
-    stage 2  ``stage_fine``   steps at ``lr``         FINE    RAR every ``rar_every``
-    stage 3  ``stage_polish`` steps at ``lr_stage3``  FINE    RAR every ``rar_every``
+    Default (``fine_only=False``):
+      stage 1  ``stage_coarse`` steps at ``lr_stage1``  COARSE  no RAR
+      stage 2  ``stage_fine``   steps at ``lr``         FINE    RAR every ``rar_every``
+      stage 3  ``stage_polish`` steps at ``lr_stage3``  FINE    RAR every ``rar_every``
+      every stage's cosine ends at 5 % of its rate (``eta_min=None``).
+    Warm start (``fine_only=True``, ``--fine-only``): no coarse spin-up; two fine stages with RAR,
+    ``stage_fine`` at ``lr`` (cosine floor 3e-5) and ``stage_polish`` at ``lr_stage3`` (floor
+    2.5e-5), each clamped to ``<= stage.lr`` so a tiny ``--lr`` cannot make the cosine ramp up. A
+    warm start starts from a developed field: the coarse budget has nothing to spin up and the
+    8e-4 opening rate is 8x the rate the field converged at.
 
     All three train the same steady PDE on the same parameter distribution: there is no time
     window, no replay and no stage branch anywhere in the forward pass. Every stage is
@@ -4152,12 +4208,25 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
     an OpenFOAM comparison.
     """
     coarse, fine = stage_points(cfg)
-    lengths = [cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish]
+    if cfg.fine_only:
+        labels = ["fine warm-start", "fine polish"]
+        lengths = [cfg.stage_fine, cfg.stage_polish]
+        lrs = [cfg.lr, cfg.lr_stage3]
+        points = [fine, fine]
+        uses_rar = [True, True]
+        eta_mins: List[float | None] = [
+            min(cfg.lr, max(cfg.lr * 0.05, FINE_ONLY_ETA_FLOORS[0])),
+            min(cfg.lr_stage3, max(cfg.lr_stage3 * 0.05, FINE_ONLY_ETA_FLOORS[1])),
+        ]
+    else:
+        labels = ["coarse spin-up", "fine resolution", "fine polish"]
+        lengths = [cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish]
+        lrs = [cfg.lr_stage1, cfg.lr, cfg.lr_stage3]
+        points = [coarse, fine, fine]
+        uses_rar = [False, True, True]
+        eta_mins = [None, None, None]
     if cfg.max_iters > 0:
-        lengths = [cfg.max_iters] * 3
-    lrs = [cfg.lr_stage1, cfg.lr, cfg.lr_stage3]
-    points = [coarse, fine, fine]
-    labels = ["coarse spin-up", "fine resolution", "fine polish"]
+        lengths = [cfg.max_iters] * len(labels)
     return [
         Stage(
             label=label,
@@ -4165,27 +4234,55 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
             lr=float(lr),
             parameterised=True,
             points=budget,
+            rar=use_rar,
+            eta_min=eta_min,
             nu_floor=float(cfg.nu_floor),
         )
-        for label, length, lr, budget in zip(labels, lengths, lrs, points)
+        for label, length, lr, budget, use_rar, eta_min in zip(
+            labels, lengths, lrs, points, uses_rar, eta_mins
+        )
     ]
 
 
 def max_iters_notice(cfg: RunConfig) -> str | None:
     """Warning text when ``max_iters`` overrides every stage length, else None.
 
-    ``plan_stages`` sets ``lengths = [cfg.max_iters] * 3``: passing ``--max-iters 8000`` turns
-    the configured 12 000 x 3 = 36 000 steps into 3 x 8 000 = 24 000 with nothing on the log line
-    saying so.
+    ``plan_stages`` sets every stage to ``cfg.max_iters``: passing ``--max-iters 8000`` turns the
+    configured 12 000 x 3 = 36 000 steps into 3 x 8 000 = 24 000 (2 x 8 000 = 16 000 with
+    ``--fine-only``) with nothing else on the log line saying so.
     """
     if cfg.max_iters <= 0:
         return None
-    planned = (cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish)
+    planned = (
+        (cfg.stage_fine, cfg.stage_polish)
+        if cfg.fine_only
+        else (cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish)
+    )
     return (
         f"--max-iters {cfg.max_iters} overrides every stage length: this run is "
-        f"3 x {cfg.max_iters} = {3 * cfg.max_iters} steps, not the configured "
-        f"{'/'.join(str(value) for value in planned)} = {sum(planned)} schedule"
+        f"{len(planned)} x {cfg.max_iters} = {len(planned) * cfg.max_iters} steps, not the "
+        f"configured {'/'.join(str(value) for value in planned)} = {sum(planned)} schedule"
     )
+
+
+def validate_resume_schedule(
+    cfg: RunConfig, saved_config: Mapping[str, object]
+) -> None:
+    """Refuse --resume when fine_only disagrees between the checkpoint and the CLI.
+
+    main() builds plan_stages(cfg) from the CLI and only then loads the checkpoint, so the stage
+    list the resume is indexed into comes from this command, not from the run: resuming a finished
+    2-stage --fine-only run (stage_index = 2) without --fine-only plans 3 stages and runs an
+    unplanned 12 000-step Stage 3, and resuming a 3-stage Stage-2 checkpoint with --fine-only plans
+    2 stages, skips both and exits after zero steps.
+    """
+    saved_fine_only = bool(saved_config.get("fine_only", False))
+    if saved_fine_only != bool(cfg.fine_only):
+        flag_hint = "pass --fine-only" if saved_fine_only else "omit --fine-only"
+        raise ValueError(
+            f"checkpoint has fine_only={saved_fine_only} while this command has "
+            f"fine_only={cfg.fine_only}; {flag_hint} when resuming this run."
+        )
 
 
 def resolve_device(requested: str) -> str:
@@ -5616,11 +5713,11 @@ def main(argv: Sequence[str] | None = None) -> int:
         # Only the config block is needed here, and the weights are loaded again a few lines below;
         # the alternative is resolving the date after run_dir has already been created. A missing
         # checkpoint is left for load_checkpoint to report, with its own message.
-        saved_date = str(
-            torch.load(Path(cfg.resume), map_location="cpu", weights_only=False)
-            .get("config", {})
-            .get("run_date", "")
-        )
+        saved_cfg = torch.load(
+            Path(cfg.resume), map_location="cpu", weights_only=False
+        ).get("config", {})
+        validate_resume_schedule(cfg, saved_cfg)
+        saved_date = str(saved_cfg.get("run_date", ""))
     cfg = replace(cfg, run_date=resolve_run_date(cfg.run_date, saved_date))
     device = resolve_device(cfg.device)
     dtype = dtype_for(device)
@@ -5968,12 +6065,13 @@ def main(argv: Sequence[str] | None = None) -> int:
 
         for group in optimiser.param_groups:
             group["lr"] = stage.lr
-        # cosine to 5 % of the stage's rate. lr_decay = 0.999947 was calibrated for 80 000-step
-        # stages: over 8 000 it only reaches 0.65 of the starting rate, so the schedule this run
-        # actually uses would have decayed almost not at all, and a different --max-iters would
-        # silently mean a different decay.
+        # cosine to 5 % of the stage's rate unless the stage sets its own floor. lr_decay = 0.999947
+        # was calibrated for 80 000-step stages: over 8 000 it only reaches 0.65 of the starting
+        # rate, so the schedule this run actually uses would have decayed almost not at all, and a
+        # different --max-iters would silently mean a different decay.
+        eta_min = stage.lr * 0.05 if stage.eta_min is None else float(stage.eta_min)
         scheduler = torch.optim.lr_scheduler.CosineAnnealingLR(
-            optimiser, T_max=max(1, stage.iterations), eta_min=stage.lr * 0.05
+            optimiser, T_max=max(1, stage.iterations), eta_min=eta_min
         )
         # Annotated on purpose: a bare dict literal is inferred as dict[str, float], which unifies
         # BalancerKey to str and degrades the balancer to LossBalancer[str] for every caller below it.
@@ -6039,7 +6137,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             if state["stop"]:
                 break
 
-            if index >= 1 and cfg.rar_every > 0 and step % cfg.rar_every == 0:
+            if stage.rar and cfg.rar_every > 0 and step % cfg.rar_every == 0:
                 # No `step > 0` guard: --smoke runs step = 0..9 with rar_every = 10, so excluding 0
                 # removes the only multiple in the stage and the verification line never prints.
                 n_keep = max(1, int(round(cfg.rar_fraction * stage.points.n_interior)))

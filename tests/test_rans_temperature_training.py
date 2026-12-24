@@ -611,3 +611,74 @@ def test_sample_parameters_covers_all_open_low_speed_and_partial_open_rows():
         # any(...) -- the buoyant row draws 1-2 windows at 0.03-0.15, so it also lands in
         # `partial` with min mu < 0.15 and can shuffle ahead of the partial row
         assert any(row[row > 0].min() >= 0.15 for row in mu[partial]), seed
+
+
+def test_the_default_plan_keeps_rar_off_the_coarse_stage():
+    stages = plan_stages(RunConfig())
+    assert [stage.label for stage in stages] == [
+        "coarse spin-up",
+        "fine resolution",
+        "fine polish",
+    ]
+    assert [stage.rar for stage in stages] == [False, True, True]
+    assert all(stage.eta_min is None for stage in stages)
+
+
+def test_plan_stages_fine_only_skips_the_coarse_spin_up():
+    cfg = parse_args(
+        [
+            "--fine-only",
+            "--lr",
+            "3e-4",
+            "--lr-stage3",
+            "1.2e-4",
+            "--stage-fine",
+            "8000",
+            "--stage-polish",
+            "8000",
+        ]
+    )
+    stages = plan_stages(cfg)
+    assert [stage.label for stage in stages] == ["fine warm-start", "fine polish"]
+    assert [stage.iterations for stage in stages] == [8000, 8000]
+    assert [stage.lr for stage in stages] == [3e-4, 1.2e-4]
+    assert [stage.rar for stage in stages] == [True, True]
+    assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
+    assert all(stage.points.n_interior == 8800 for stage in stages)
+    assert all(stage.points.n_per_slab == 256 for stage in stages)
+    # a tiny --lr clamps eta_min <= lr so the cosine never ramps the rate upward
+    tiny = plan_stages(parse_args(["--fine-only", "--lr", "1e-5"]))
+    assert all(stage.eta_min <= stage.lr for stage in tiny)
+    assert [
+        stage.iterations
+        for stage in plan_stages(parse_args(["--fine-only", "--smoke"]))
+    ] == [
+        10,
+        10,
+    ]
+
+
+def test_max_iters_notice_counts_two_stages_when_fine_only():
+    from training.train_rans_temperature import max_iters_notice
+
+    notice = max_iters_notice(RunConfig(max_iters=2000, fine_only=True))
+    assert notice is not None
+    assert "2 x 2000 = 4000" in notice
+    assert "12000/12000" in notice
+
+
+def test_audit_every_flag_overrides_the_cadence():
+    assert parse_args([]).audit_every == 10_000
+    assert parse_args(["--audit-every", "8000"]).audit_every == 8_000
+    assert parse_args(["--smoke", "--audit-every", "8000"]).audit_every == 40
+
+
+def test_validate_resume_schedule_rejects_fine_only_mismatch():
+    from training.train_rans_temperature import validate_resume_schedule
+
+    validate_resume_schedule(RunConfig(fine_only=True), {"fine_only": True})
+    validate_resume_schedule(RunConfig(fine_only=False), {})  # gen-1 checkpoint: no key
+    with pytest.raises(ValueError, match="--fine-only"):
+        validate_resume_schedule(RunConfig(fine_only=False), {"fine_only": True})
+    with pytest.raises(ValueError, match="--fine-only"):
+        validate_resume_schedule(RunConfig(fine_only=True), {"fine_only": False})
