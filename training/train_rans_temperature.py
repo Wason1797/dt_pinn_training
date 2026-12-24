@@ -3778,6 +3778,10 @@ CONTINUITY_MU_MEAN_FLOOR = (
 LOW_SPEED_SHUT_FLOOR = (
     0.05  # shut-pane divisor floor on mu_mean: max 10x residual / 100x squared
 )
+SHUT_PANE_BOOST = 2.0  # linear factor DIVIDING the shut-pane divisor: 4x squared weight
+# (100 -> 400 at mu_mean 0.05, 2.78 -> 11.1 at 0.30). A larger divisor is a smaller weight, so a
+# "boost" multiplies the weight by dividing the scale -- a reference constant of 0.25 instead of
+# 0.5 would have doubled the divisor: half the linear weight, a quarter of the squared one.
 Q_RATIO_FLOOR = 0.08  # flux/door_flux divisor floor on q_in/q_ref (6.25x, 39x squared)
 Q_RATIO_FLOOR_SLAB = (
     0.15  # slab divisor floor: gentler, its MC floor scales as 1/scale^2
@@ -3819,12 +3823,19 @@ def window_velocity_scale(features: torch.Tensor, drive: torch.Tensor) -> torch.
     single_window2_mu0.3 while the audit A4 fell to 0.5412. A uniform row (mu_mean == mu_max --
     every sweep case) is unchanged; the sampler's Sobol / partial rows move by
     (mu_max / mu_mean)^2. A shut row divides the same mu_mean, floored at LOW_SPEED_SHUT_FLOOR:
-    the leak the field sweep reads is sum(|q_shut|)/Q_imp and Q_imp ~ 6 mu_mean. The mu = 0 anchor
-    is guarded to 1.0.
+    the leak the field sweep reads is sum(|q_shut|)/Q_imp and Q_imp ~ 6 mu_mean. A shut row
+    additionally divides by ``SHUT_PANE_BOOST`` (2.0, 4x squared weight): the closed panes are
+    already 100x weighted at mu_mean 0.05 and the ft2_calib screen still leaked 4.69 % -> 8.77 %
+    at single_window2_mu0.3 while A4 fell, so the price of a leak is raised; the all-open rows have
+    no shut pane and are untouched. The mu = 0 anchor is guarded to 1.0.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
-    shut = torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    shut = (
+        torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR)
+        / MOMENTUM_FORCE_SCALE_REF_MU
+        / SHUT_PANE_BOOST
+    )
     scale = torch.where(
         drive.reshape(-1, 1) > 0.0, interior_continuity_scale(features), shut
     )

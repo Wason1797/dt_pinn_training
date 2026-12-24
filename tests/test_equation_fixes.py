@@ -234,11 +234,15 @@ def test_window_velocity_scale_splits_open_and_shut_rows():
     assert (
         abs(float(open_rows[4]) - 0.10 / 0.5) < 1e-12
     )  # mu_mean 0.01, floored to 0.10
-    assert abs(float(shut_rows[0]) - 0.05 / 0.5) < 1e-12
-    assert abs(float(shut_rows[3]) - (0.4 / 6) / 0.5) < 1e-12
     assert (
-        abs(float(shut_rows[4]) - 0.05 / 0.5) < 1e-12
+        abs(float(shut_rows[0]) - 0.05 / 0.5 / 2.0) < 1e-12
+    )  # floor + SHUT_PANE_BOOST = 2
+    assert abs(float(shut_rows[1]) - (1.0 / 6) / 0.5 / 2.0) < 1e-12
+    assert abs(float(shut_rows[3]) - (0.4 / 6) / 0.5 / 2.0) < 1e-12
+    assert (
+        abs(float(shut_rows[4]) - 0.05 / 0.5 / 2.0) < 1e-12
     )  # clamped to LOW_SPEED_SHUT_FLOOR
+    assert module.SHUT_PANE_BOOST == 2.0
     assert torch.allclose(shut_rows[2], torch.ones(1, dtype=torch.float64))
     assert not open_rows.requires_grad and not shut_rows.requires_grad
 
