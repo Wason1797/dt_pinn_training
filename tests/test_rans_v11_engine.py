@@ -21,10 +21,10 @@ from training.train_rans_temperature import (
     energy_residual,
     evaluate,
     frame_weight_rows,
+    interior_continuity_scale,
     interior_residuals,
     jacobian,
     laplacian_and_div_grad,
-    low_speed_velocity_scale,
     make_batch,
     momentum_force_scale,
     momentum_residual,
@@ -89,7 +89,7 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
     )
     return {
         "momentum": mom / momentum_force_scale(features, scales),
-        "continuity": continuity(interior) / low_speed_velocity_scale(features),
+        "continuity": continuity(interior) / interior_continuity_scale(features),
         "energy": energy_residual(
             interior.uvw,
             interior.theta,

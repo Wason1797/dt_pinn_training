@@ -3701,6 +3701,9 @@ MOMENTUM_FORCE_SCALE_FLOOR = (
     0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
 )
 LOW_SPEED_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
+CONTINUITY_MU_MEAN_FLOOR = (
+    0.08  # interior continuity floor on mu_mean: max 6.25x residual, 39x squared
+)
 LOW_SPEED_SHUT_FLOOR = (
     0.05  # shut-pane divisor floor on mu_mean: max 10x residual / 100x squared
 )
@@ -3713,13 +3716,37 @@ Q_RATIO_FLOOR_SLAB = (
 def low_speed_velocity_scale(features: torch.Tensor) -> torch.Tensor:
     """(N, 1) detached per-row speed scale normalized to 1.0 at mu=0.5 and mu=0.
 
-    Divides the continuity residual and the open-window rows of the velocity window residual: a
-    residual linear in mu would otherwise cost (mu/0.5)^2 times less at low speed (1/25 at
-    mu = 0.1). Kept as the single mu_max-based scale; the shut-pane rows use mu_mean instead
-    (window_velocity_scale).
+    Divides the open-pane rows of the velocity window residual (window_velocity_scale): a pane's
+    speed is set by its own mu, and per pane it is the strongest open inlet that sets the row's
+    velocity scale, so this is the mu_max scale. The interior continuity term does NOT use it
+    (interior_continuity_scale, mu_mean): room mean speed follows total inflow, not the fastest
+    window.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     scale = torch.clamp(mu_max, min=LOW_SPEED_SCALE_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
+
+
+def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached per-row continuity divisor on mu_mean, normalized to 1.0 at mu = 0.5.
+
+    Room mean speed scales with total inflow, not with the fastest window: on the ft1_calib
+    sweep, speed_mean_ms / mu_mean is 1.032 / 1.060 / 1.060 / 1.057 / 1.012 for the all-open rows
+    at mu 0.1..1.0, 1.023 half-open and 1.100 single-window, while a mu_rms normaliser would be
+    0.45-0.72 on the sparse rows. Divided by mu_max, a single-window mu = 0.3 row (mean speed
+    0.055 m/s against 0.634 at all_open mu 0.6) carried 14x less A4^2 weight than the six-open
+    row it shares a batch with, and A4 at that corner (1.923) did not move while all-open fell to
+    0.61. A uniform row (all six openings equal -- every sweep case) has mu_mean == mu_max and is
+    unchanged; a row whose openings differ (the Sobol rows, the partial rows) moves by
+    (mu_max / mu_mean)^2, measured x2.90 median on Sobol and x36 on a single-window row. The floor
+    (CONTINUITY_MU_MEAN_FLOOR, the Q_RATIO_FLOOR value) bounds the low-speed rows; the shut
+    anchor (mu_max == 0) is 1.0.
+    """
+    mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
+    mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
+    scale = (
+        torch.clamp(mu_mean, min=CONTINUITY_MU_MEAN_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+    )
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
@@ -3820,7 +3847,7 @@ def interior_residuals(
     force_scale = momentum_force_scale(features, scales)
     return {
         "momentum": mom / force_scale,
-        "continuity": continuity(interior) / low_speed_velocity_scale(features),
+        "continuity": continuity(interior) / interior_continuity_scale(features),
         "energy": energy_residual(
             interior.uvw,
             interior.theta,
