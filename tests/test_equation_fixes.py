@@ -410,17 +410,22 @@ def test_global_conservation_normalization_balances_open_and_closed():
 
 def test_interior_continuity_scale_uses_mu_mean_with_floor():
     module = train_rans_temperature
-    features = torch.zeros((5, 11), dtype=torch.float64)
+    features = torch.zeros((7, 11), dtype=torch.float64)
     features[0, 3:9] = 0.5  # all-open mu = 0.5 -> mu_mean 0.5 -> 1.0 (unchanged)
     features[1, 3:9] = 0.0  # shut anchor -> guarded to 1.0
     features[2, 3:9] = torch.tensor(
         [0.6, 0.0, 0.6, 0.0, 0.6, 0.0]
     )  # half-open -> 0.3 -> 0.6
-    features[3, 3] = 0.3  # single-window mu = 0.3 -> mean 0.05 -> clamped 0.08 -> 0.16
-    features[4, 3] = 0.6  # single-window mu = 0.6 -> mean 0.10 -> 0.20
-    scale = module.interior_continuity_scale(features)
-    expected = torch.tensor([1.0, 1.0, 0.6, 0.16, 0.20], dtype=torch.float64).reshape(
-        -1, 1
+    features[3, 3] = 0.3  # single-window mu = 0.3 -> mean 0.05 -> floored 0.10 -> 0.2
+    features[4, 3] = 0.6  # single-window mu = 0.6 -> mean 0.10 -> at the floor -> 0.2
+    features[5, 3] = (
+        1.2  # single-window mu = 1.2 -> mean 0.20 -> above the floor -> 0.4
     )
+    features[6, 3] = 0.12  # single-window mu = 0.12 -> mean 0.02 -> floored 0.10 -> 0.2
+    scale = module.interior_continuity_scale(features)
+    expected = torch.tensor(
+        [1.0, 1.0, 0.6, 0.2, 0.2, 0.4, 0.2], dtype=torch.float64
+    ).reshape(-1, 1)
+    assert module.CONTINUITY_MU_MEAN_FLOOR == 0.10
     assert torch.allclose(scale, expected, atol=1e-12)
     assert not scale.requires_grad

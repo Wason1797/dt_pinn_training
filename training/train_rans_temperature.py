@@ -3772,7 +3772,9 @@ MOMENTUM_FORCE_SCALE_FLOOR = (
 )
 LOW_SPEED_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
 CONTINUITY_MU_MEAN_FLOOR = (
-    0.08  # interior continuity floor on mu_mean: max 6.25x residual, 39x squared
+    0.10  # floor on mu_mean for the continuity residual and the open-pane velocity BC (they
+    # share one divisor): max 5x residual, 25x squared. 0.08 made a single-window row's
+    # continuity 39x and its open-pane BC 14x weaker, and the ft2 screen slid 0.979 -> 0.862.
 )
 LOW_SPEED_SHUT_FLOOR = (
     0.05  # shut-pane divisor floor on mu_mean: max 10x residual / 100x squared
@@ -3809,8 +3811,9 @@ def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
     0.61. A uniform row (all six openings equal -- every sweep case) has mu_mean == mu_max and is
     unchanged; a row whose openings differ (the Sobol rows, the partial rows) moves by
     (mu_max / mu_mean)^2, measured x2.90 median on Sobol and x36 on a single-window row. The floor
-    (CONTINUITY_MU_MEAN_FLOOR, the Q_RATIO_FLOOR value) bounds the low-speed rows; the shut
-    anchor (mu_max == 0) is 1.0.
+    (CONTINUITY_MU_MEAN_FLOOR = 0.10) bounds the low-speed rows; the shut anchor (mu_max == 0) is
+    1.0. The open-pane velocity window BC divides by this same function (window_velocity_scale),
+    so continuity and the velocity BC weigh a row's error 1:1.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
