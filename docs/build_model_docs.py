@@ -708,7 +708,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "<code>fourier_scales</code> = [1.0, 4.0], "
             "<code>in_features</code> = 11, "
             "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
-            "spacing, dims, delta_wall, sealed_low, sealed_high), "
+            "spacing, dims, delta_wall, sealed_low, sealed_high, inlet_low, inlet_high), "
             "<code>config</code> (the "
             "whole RunConfig: u_max, nu, t_min, t_max, t_ref_kelvin, gravity, pr_laminar, "
             "pr_turbulent, window_edges, grid_dims, network sizes, stage lengths, floors, "
@@ -921,8 +921,9 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "d<sub>wall</sub>",
                 (
-                    "Metres from the point to the nearest wall or sealed pane, interpolated from the "
-                    "distance grid."
+                    "Metres from the point to the nearest wall, sealed pane or shut inlet "
+                    "aperture, interpolated from the distance grid and capped analytically by "
+                    "the two closed end panes and the apertures of the six inlets that are shut."
                 ),
             ),
             (
@@ -930,10 +931,21 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "0.12 m, thickness of the hard no-slip layer.",
             ),
             (
+                "&delta;<sub>inlet</sub>",
+                (
+                    "10<sup>&minus;3</sup>, width of the shut-inlet gate "
+                    "(<code>INLET_MASK_DELTA</code>): the wall distance of inlet k is the "
+                    "aperture distance when &mu;<sub>k</sub> = 0 (a wall: &ell; = 0, "
+                    "&#363; = 0 on the pane) and the uncapped distance by "
+                    "&mu;<sub>k</sub> = 0.01 (<code>tanh(10) = 1</code> in float32), so the "
+                    "low-speed sparse rows are not attenuated."
+                ),
+            ),
+            (
                 "&#8467;(x)",
                 (
                     "Wall mask <code>tanh(d<sub>wall</sub> / &delta;<sub>wall</sub>)</code>: 0 on "
-                    "the wall, &rarr; 1 in the core."
+                    "the wall and on a shut inlet aperture, &rarr; 1 in the core."
                 ),
             ),
             (
@@ -1081,7 +1093,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "<code>--stage-fine</code> steps at <code>--lr</code>, then "
                     "<code>--stage-polish</code> steps at <code>--lr-stage3</code>. Its defaults "
                     "are the validated warm-start regime &mdash; 8 000 + 8 000 steps at "
-                    "2 &times; 10<sup>&minus;4</sup> then 1 &times; 10<sup>&minus;4</sup>, "
+                    "2 &times; 10<sup>&minus;4</sup> then 5 &times; 10<sup>&minus;5</sup>, "
                     "cosine floors 3 &times; 10<sup>&minus;5</sup> and "
                     "2.5 &times; 10<sup>&minus;5</sup> (<code>FINE_ONLY_ETA_FLOORS</code>), an "
                     "audit every 8 000 steps &mdash; so "
@@ -1166,8 +1178,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "floor. <code>--fine-only</code> drops the coarse stage and runs two fine "
                     "stages with refinement, by default 8 000 steps at "
                     "2 &times; 10<sup>&minus;4</sup> (cosine floor 3 &times; 10<sup>&minus;5</sup>) "
-                    "then 8 000 steps at 1 &times; 10<sup>&minus;4</sup> (floor "
-                    "2.5 &times; 10<sup>&minus;5</sup>), an audit at each stage boundary; that is "
+                    "then 8 000 steps at 5 &times; 10<sup>&minus;5</sup> (floor "
+                    "2.5 &times; 10<sup>&minus;5</sup>, halved from 10<sup>&minus;4</sup> after "
+                    "the third screen showed a 2 000-step polish stage doubling the single-window "
+                    "shut inflow), an audit at each stage boundary; that is "
                     "the schedule a warm start uses and the defaults <code>--fine-only</code> "
                     "carries. All "
                     "stages train the same steady PDE on the same parameter distribution and "
@@ -1240,10 +1254,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "are both divided by the row's mean opening (&mu;<sub>mean</sub>, floor 0.10) "
                 "rather than by its widest window: room mean speed follows total inflow, and "
                 "dividing the two terms differently left the boundary 4-9&times; weaker than "
-                "continuity on the sparse rows. Closed panes divide the same way and carry a "
-                "further 2&times; linear boost (4&times; squared, "
-                "<code>SHUT_PANE_BOOST</code>): a leak is priced against the inflow it leaks "
-                "away from."
+                "continuity on the sparse rows. An open pane's divisor carries a further "
+                "1/&radic;(N<sub>open</sub>/6) so the six-pane average does not dilute a "
+                "single-window row; a shut pane is sealed structurally by the wall mask "
+                "(&mu;<sub>k</sub> = 0 &rarr; &#8467; = 0), so its velocity residual is "
+                "identically zero and carries no weight."
             ),
         ),
     ),
