@@ -732,3 +732,26 @@ def test_validate_resume_schedule_pins_the_schedule_the_checkpoint_was_launched_
         validate_resume_schedule(replace_cfg(cfg3, lr_stage1=3e-4), saved3)
     # a checkpoint that predates the keys is not checked on them
     validate_resume_schedule(replace_cfg(cfg, tag="anything"), {"fine_only": True})
+
+
+def test_rar_scoring_cases_rotate_through_the_inlets_without_favouring_one():
+    """Over six refreshes every inlet is the single open window once and in the open triplet 3x."""
+    from training.train_rans_temperature import rar_scoring_cases
+
+    cases = [rar_scoring_cases(index) for index in range(6)]
+    for quartet in cases:
+        assert len(quartet) == 4
+        for row in quartet:
+            assert row.shape == (1, 8)
+            assert float(row.min()) >= 0.0 and float(row.max()) <= 1.0
+        # the two carried all-open rows are unchanged
+        assert float(quartet[0][0, :6].min()) == 0.15
+        assert float(quartet[1][0, :6].min()) == 0.90
+    single_counts = [0] * 6
+    half_counts = [0] * 6
+    for quartet in cases:
+        for inlet in range(6):
+            single_counts[inlet] += int(quartet[3][0, inlet] > 0.0)
+            half_counts[inlet] += int(quartet[2][0, inlet] > 0.0)
+    assert single_counts == [1] * 6
+    assert half_counts == [3] * 6

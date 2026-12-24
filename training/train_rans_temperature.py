@@ -1626,6 +1626,35 @@ def structured_batch(mu: np.ndarray, n_patches: int, per_patch: int) -> np.ndarr
     )
 
 
+def rar_scoring_cases(refresh_index: int) -> Tuple[np.ndarray, ...]:
+    """The (1, 8) parameter rows one RAR refresh scores the candidate pool with.
+
+    Two all-open rows came before this (0.15 and 0.90), so the 15 % interior anchors were only
+    ever placed where a six-open field has large residuals -- neither of the two corners the
+    sweep fails (single window, half open) ever ranked a candidate. The half-open row alternates
+    its open triplet with the refresh parity and the single-window row rotates through the six
+    inlets, so no inlet is favoured: over the six-refresh cycle every inlet is the single open
+    window once and sits in the open triplet three times. An 8 000-step stage refreshes 8 times
+    (8 mod 6 = 2), so per stage inlets 0 and 1 are single-scored 3 times and 2-5 twice.
+    """
+    half = np.zeros((1, PARAM_DIM), dtype=np.float64)
+    half[0, (refresh_index % 2) : 6 : 2] = 0.60
+    half[0, 6:8] = (0.20, 0.50)
+
+    single = np.zeros((1, PARAM_DIM), dtype=np.float64)
+    single[0, refresh_index % 6] = 0.40
+    single[0, 6:8] = (0.20, 0.50)
+
+    return (
+        # Low speed + cold jet (buoyancy-dominated plume edge)
+        np.array([[0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.05, 0.50]], dtype=np.float64),
+        # High speed + warm jet (shear-dominated jet edge)
+        np.array([[0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.95, 0.50]], dtype=np.float64),
+        half,
+        single,
+    )
+
+
 def refine_by_residual(
     score, pool: np.ndarray, keep: np.ndarray, fraction: float, rng: np.random.Generator
 ) -> np.ndarray:
@@ -6056,6 +6085,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     # The RAR anchors persist across steps and across the two stages that use them; a fresh draw
     # every step would refine nothing, which is why the sampler alone could never provide this.
     rar_anchors: np.ndarray | None = None
+    rar_refresh_count = 0
 
     for index, stage in enumerate(stages):
         if index < stage_index:
@@ -6064,13 +6094,15 @@ def main(argv: Sequence[str] | None = None) -> int:
         keys: List[LossKey] = list(BALANCED_KEYS)
 
         def score_points(points: np.ndarray) -> np.ndarray:
-            """Mean (|R_cont| + sum_i |R_mom,i| + |R_en|) over the two parameter cases.
+            """Mean (|R_cont| + sum_i |R_mom,i| + |R_en|) over the four parameter cases.
 
             The field is steady, so there is one instant and no time term. Chunked at the training
             step's own graph size: `interior_residuals` holds fifteen backward passes, so a
             16 000-point pool in one call is 45-90 GB. Two parameter vectors because a pool
             carrying one mu bakes one inlet into the refinement, and the mesh then becomes a
-            one-inlet mesh -- the failure A10 exists to catch.
+            one-inlet mesh -- the failure A10 exists to catch. The cases come from
+            ``rar_scoring_cases`` (two all-open, one alternating half-open, one rotating
+            single-window).
             """
             # Capped at 1 600 rows whatever the training chunk is: the scorer has no backward pass
             # to free its graph, and with interior_chunks = 1 the training size would put a
@@ -6079,18 +6111,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 200, min(1_600, stage.points.n_interior // max(1, cfg.interior_chunks))
             )
             scores = np.zeros(len(points), dtype=np.float64)
-            rar_cases = (
-                # Low speed + cold jet (buoyancy-dominated plume edge)
-                np.array(
-                    [[0.15, 0.15, 0.15, 0.15, 0.15, 0.15, 0.05, 0.50]],
-                    dtype=np.float64,
-                ),
-                # High speed + warm jet (shear-dominated jet edge)
-                np.array(
-                    [[0.90, 0.90, 0.90, 0.90, 0.90, 0.90, 0.95, 0.50]],
-                    dtype=np.float64,
-                ),
-            )
+            rar_cases = rar_scoring_cases(rar_refresh_count)
             for params_row in rar_cases:
                 # one weight per parameter case so the score stays a mean residual; the ranking
                 # tolerates any scale but the log line should not drift
@@ -6218,6 +6239,7 @@ def main(argv: Sequence[str] | None = None) -> int:
                 rar_anchors = refine_by_residual(
                     score_points, candidates, rar_anchors, cfg.rar_fraction, rng
                 )
+                rar_refresh_count += 1
                 log.info("RAR refresh at %d: %d anchors", iteration, len(rar_anchors))
             batch = make_batch(
                 model,
