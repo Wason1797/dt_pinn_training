@@ -1079,25 +1079,31 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 (
                     "Two fine stages with refinement and no coarse spin-up: "
                     "<code>--stage-fine</code> steps at <code>--lr</code>, then "
-                    "<code>--stage-polish</code> steps at <code>--lr-stage3</code>, cosine floors "
-                    "3 &times; 10<sup>&minus;5</sup> and 2.5 &times; 10<sup>&minus;5</sup> "
-                    "(<code>FINE_ONLY_ETA_FLOORS</code>). It is the schedule a warm start uses, and "
-                    "<code>--resume</code> must repeat it to match the checkpoint."
+                    "<code>--stage-polish</code> steps at <code>--lr-stage3</code>. Its defaults "
+                    "are the validated warm-start regime &mdash; 8 000 + 8 000 steps at "
+                    "2 &times; 10<sup>&minus;4</sup> then 1 &times; 10<sup>&minus;4</sup>, "
+                    "cosine floors 3 &times; 10<sup>&minus;5</sup> and "
+                    "2.5 &times; 10<sup>&minus;5</sup> (<code>FINE_ONLY_ETA_FLOORS</code>), an "
+                    "audit every 8 000 steps &mdash; so "
+                    "<code>--warm-start &lt;checkpoint&gt; --fine-only</code> needs no numeric "
+                    "flag. It is the schedule a warm start uses, and <code>--resume</code> must "
+                    "repeat it to match the checkpoint."
                 ),
             ),
             (
                 "`--points-per-slab`",
                 (
-                    "Points per slab plane per parameter vector (default 256, smoke 64): each "
-                    "plane's flux is a sampled mean, so the term carries a 1/M variance floor "
-                    "that 1 024 points cut about 4&times;."
+                    "Points per slab plane per parameter vector (default 1 024, smoke 64): each "
+                    "plane's flux is a sampled mean, so the term carries a 1/M variance floor; "
+                    "1 024 points sit 4&times; below the 256-point floor, which was mostly what "
+                    "the term measured at 256."
                 ),
             ),
             (
                 "`--audit-every`",
                 (
-                    "Steps between audits (default 10 000): set it to the stage length so every "
-                    "stage boundary writes one."
+                    "Steps between audits (default 10 000, 8 000 under <code>--fine-only</code>): "
+                    "set it to the stage length so every stage boundary writes one."
                 ),
             ),
         ),
@@ -1158,10 +1164,12 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "8 &times; 10<sup>&minus;5</sup>, full budget with the same refresh. Each "
                     "cosine ends at 5 % of its stage rate unless <code>Stage.eta_min</code> sets a "
                     "floor. <code>--fine-only</code> drops the coarse stage and runs two fine "
-                    "stages with refinement (<code>--stage-fine</code> and "
-                    "<code>--stage-polish</code> steps at <code>--lr</code> and "
-                    "<code>--lr-stage3</code>, cosine floors 3 &times; 10<sup>&minus;5</sup> and "
-                    "2.5 &times; 10<sup>&minus;5</sup>), the schedule a warm start uses. All "
+                    "stages with refinement, by default 8 000 steps at "
+                    "2 &times; 10<sup>&minus;4</sup> (cosine floor 3 &times; 10<sup>&minus;5</sup>) "
+                    "then 8 000 steps at 1 &times; 10<sup>&minus;4</sup> (floor "
+                    "2.5 &times; 10<sup>&minus;5</sup>), an audit at each stage boundary; that is "
+                    "the schedule a warm start uses and the defaults <code>--fine-only</code> "
+                    "carries. All "
                     "stages train the same steady PDE on the same parameter distribution and "
                     "share one Adam; only the learning rate, the point budget and the balancer "
                     "are reset at a stage boundary."
@@ -1226,6 +1234,12 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "The slab-flux planes are sampled, not integrated: <code>--points-per-slab</code> "
                 "points per plane per parameter vector give the term a Monte Carlo floor that "
                 "falls only as 1/M, which the balancer then has to work around."
+            ),
+            (
+                "The interior continuity residual is divided by the row's mean opening "
+                "(&mu;<sub>mean</sub>, floor 0.08) rather than its widest window, because room "
+                "mean speed follows total inflow: that is what lets a single-window row weigh as "
+                "much as a six-window row in the divergence term."
             ),
         ),
     ),

@@ -110,7 +110,7 @@ class RunConfig:
     # network
     n_f: int = 128
     width: int = (
-        320  # 5 x 64-aligned for Metal GEMM tiles; 636 745 trainable parameters
+        320  # 5 x 64-aligned for Metal GEMM tiles; 636 169 trainable parameters
     )
     layers: int = 5
     # Fixed two-band Gaussian random Fourier features: sigma 1.0 carries the bulk circulation,
@@ -6268,10 +6268,11 @@ def main(argv: Sequence[str] | None = None) -> int:
             weights = balancer.initial_weights()
             log.info("restored balancer weights from %s", cfg.resume)
         log.info(
-            "stage %d %s: warm Adam, fresh scheduler/balancer, lr %.1e, %d keys",
+            "stage %d %s: warm Adam, fresh scheduler/balancer, lr %.1e -> %.1e, %d keys",
             index + 1,
             stage.label,
             stage.lr,
+            eta_min,
             len(keys),
         )
         stage_started = time.time()
