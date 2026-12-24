@@ -4268,13 +4268,19 @@ def max_iters_notice(cfg: RunConfig) -> str | None:
 def validate_resume_schedule(
     cfg: RunConfig, saved_config: Mapping[str, object]
 ) -> None:
-    """Refuse --resume when fine_only disagrees between the checkpoint and the CLI.
+    """Refuse --resume when the CLI schedule disagrees with the checkpoint's config.
 
-    main() builds plan_stages(cfg) from the CLI and only then loads the checkpoint, so the stage
-    list the resume is indexed into comes from this command, not from the run: resuming a finished
-    2-stage --fine-only run (stage_index = 2) without --fine-only plans 3 stages and runs an
-    unplanned 12 000-step Stage 3, and resuming a 3-stage Stage-2 checkpoint with --fine-only plans
-    2 stages, skips both and exits after zero steps.
+    main() builds plan_stages(cfg) from the CLI and only then loads the checkpoint, so every
+    schedule field the resumed stages are built from comes from this command, not from the run.
+    Resuming a finished 2-stage --fine-only run (stage_index = 2) without --fine-only plans 3
+    stages and runs an unplanned 12 000-step Stage 3; resuming a 3-stage Stage-2 checkpoint with
+    --fine-only plans 2 stages, skips both and exits after zero steps; and resuming any run without
+    repeating its flags rebuilds the stage lengths (a new T_max under a stage already under way),
+    the rates and the slab budget at their defaults and puts --tag back to "rans_temperature",
+    which writes the rest of the run into a different directory. A field the checkpoint does not
+    carry (a run from before that field existed) is not checked, and the fields a resume may
+    legitimately change -- device, audit_every, seed, the plot/inference cadences -- are not in
+    the list.
     """
     saved_fine_only = bool(saved_config.get("fine_only", False))
     if saved_fine_only != bool(cfg.fine_only):
@@ -4282,6 +4288,37 @@ def validate_resume_schedule(
         raise ValueError(
             f"checkpoint has fine_only={saved_fine_only} while this command has "
             f"fine_only={cfg.fine_only}; {flag_hint} when resuming this run."
+        )
+    checked: List[Tuple[str, type]] = [
+        ("tag", str),
+        ("stage_fine", int),
+        ("stage_polish", int),
+        ("max_iters", int),
+        ("lr", float),
+        ("lr_stage3", float),
+        ("points_per_slab", int),
+    ]
+    if not saved_fine_only:
+        # the coarse stage and its rate exist only in the three-stage plan
+        checked += [("stage_coarse", int), ("lr_stage1", float)]
+    mismatches: List[str] = []
+    for key, convert in checked:
+        if key not in saved_config:
+            continue
+        saved_value = convert(saved_config[key])
+        now_value = convert(getattr(cfg, key))
+        same = (
+            math.isclose(saved_value, now_value, rel_tol=1e-6, abs_tol=1e-12)
+            if convert is float
+            else saved_value == now_value
+        )
+        if not same:
+            mismatches.append(f"{key} (checkpoint={saved_value!r}, cli={now_value!r})")
+    if mismatches:
+        raise ValueError(
+            "resume CLI config differs from the checkpoint on: "
+            + ", ".join(mismatches)
+            + "; pass the checkpoint's flags when resuming."
         )
 
 

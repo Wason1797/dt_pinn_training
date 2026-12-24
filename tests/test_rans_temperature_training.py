@@ -682,3 +682,53 @@ def test_validate_resume_schedule_rejects_fine_only_mismatch():
         validate_resume_schedule(RunConfig(fine_only=False), {"fine_only": True})
     with pytest.raises(ValueError, match="--fine-only"):
         validate_resume_schedule(RunConfig(fine_only=True), {"fine_only": False})
+
+
+def test_validate_resume_schedule_pins_the_schedule_the_checkpoint_was_launched_with():
+    """main() rebuilds every stage from the CLI before loading the checkpoint, so a resume that
+    drops a flag silently changes T_max, the rates, the slab budget or the output directory."""
+    from dataclasses import replace as replace_cfg
+
+    from training.train_rans_temperature import validate_resume_schedule
+
+    saved = {
+        "fine_only": True,
+        "tag": "rans_v11_ft1",
+        "stage_fine": 8000,
+        "stage_polish": 8000,
+        "max_iters": 0,
+        "lr": 3e-4,
+        "lr_stage3": 1.2e-4,
+        "points_per_slab": 1024,
+    }
+    cfg = RunConfig(
+        fine_only=True,
+        tag="rans_v11_ft1",
+        stage_fine=8000,
+        stage_polish=8000,
+        lr=3e-4,
+        lr_stage3=1.2e-4,
+        points_per_slab=1024,
+    )
+    validate_resume_schedule(cfg, saved)  # repeating the flags passes
+    for field, value in (
+        ("tag", "rans_temperature"),
+        ("stage_fine", 12_000),
+        ("stage_polish", 12_000),
+        ("max_iters", 2000),
+        ("lr", 8e-5),
+        ("lr_stage3", 8e-5),
+        ("points_per_slab", 256),
+    ):
+        with pytest.raises(ValueError, match=field):
+            validate_resume_schedule(replace_cfg(cfg, **{field: value}), saved)
+    # the coarse stage and its rate exist only in the three-stage plan
+    saved3 = dict(saved, fine_only=False, stage_coarse=12_000, lr_stage1=8e-4)
+    cfg3 = replace_cfg(cfg, fine_only=False)
+    validate_resume_schedule(cfg3, saved3)
+    with pytest.raises(ValueError, match="stage_coarse"):
+        validate_resume_schedule(replace_cfg(cfg3, stage_coarse=6_000), saved3)
+    with pytest.raises(ValueError, match="lr_stage1"):
+        validate_resume_schedule(replace_cfg(cfg3, lr_stage1=3e-4), saved3)
+    # a checkpoint that predates the keys is not checked on them
+    validate_resume_schedule(replace_cfg(cfg, tag="anything"), {"fine_only": True})
