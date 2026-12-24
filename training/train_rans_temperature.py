@@ -3770,7 +3770,6 @@ MOMENTUM_FORCE_SCALE_REF_MU = 0.5
 MOMENTUM_FORCE_SCALE_FLOOR = (
     0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
 )
-LOW_SPEED_SCALE_FLOOR = 0.10  # max 5x residual (25x squared) boost at low mu
 CONTINUITY_MU_MEAN_FLOOR = (
     0.10  # floor on mu_mean for the continuity residual and the open-pane velocity BC (they
     # share one divisor): max 5x residual, 25x squared. 0.08 made a single-window row's
@@ -3783,20 +3782,6 @@ Q_RATIO_FLOOR = 0.08  # flux/door_flux divisor floor on q_in/q_ref (6.25x, 39x s
 Q_RATIO_FLOOR_SLAB = (
     0.15  # slab divisor floor: gentler, its MC floor scales as 1/scale^2
 )
-
-
-def low_speed_velocity_scale(features: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached per-row speed scale normalized to 1.0 at mu=0.5 and mu=0.
-
-    Divides the open-pane rows of the velocity window residual (window_velocity_scale): a pane's
-    speed is set by its own mu, and per pane it is the strongest open inlet that sets the row's
-    velocity scale, so this is the mu_max scale. The interior continuity term does NOT use it
-    (interior_continuity_scale, mu_mean): room mean speed follows total inflow, not the fastest
-    window.
-    """
-    mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
-    scale = torch.clamp(mu_max, min=LOW_SPEED_SCALE_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
-    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
 def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
@@ -3826,18 +3811,22 @@ def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
 def window_velocity_scale(features: torch.Tensor, drive: torch.Tensor) -> torch.Tensor:
     """(N, 1) detached divisor for the velocity window residual, split open / shut.
 
-    An open-window row divides by ``low_speed_velocity_scale`` (mu_max). A shut-window row divides
-    by ``clamp(mu_mean, LOW_SPEED_SHUT_FLOOR) / 0.5``: the leak the field sweep measures is
-    ``sum(|q_shut|) / Q_imp`` and ``Q_imp`` is proportional to ``sum_k mu_k = 6 * mu_mean``, so
-    mu_mean is the scale that makes the residual a relative leak. On a single-window row at
-    mu <= 0.3 that is a 10x residual (100x squared) on the five shut panes; the mu = 0 anchor is
-    guarded to 1.0.
+    An open pane divides by ``interior_continuity_scale`` (mu_mean, floor 0.10): the velocity
+    boundary residual and the interior continuity residual then weigh a row's error 1:1. They did
+    not before -- an open pane divided by ``clamp(mu_max, 0.10)/0.5`` while continuity divided by
+    ``clamp(mu_mean, ...)``, so the BC was 4x weaker than continuity on a half-open row and 14x on
+    a single-window row, and the ft2_calib screen's open-pane delivery slid 0.979 -> 0.862 at
+    single_window2_mu0.3 while the audit A4 fell to 0.5412. A uniform row (mu_mean == mu_max --
+    every sweep case) is unchanged; the sampler's Sobol / partial rows move by
+    (mu_max / mu_mean)^2. A shut row divides the same mu_mean, floored at LOW_SPEED_SHUT_FLOOR:
+    the leak the field sweep reads is sum(|q_shut|)/Q_imp and Q_imp ~ 6 mu_mean. The mu = 0 anchor
+    is guarded to 1.0.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
     shut = torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
     scale = torch.where(
-        drive.reshape(-1, 1) > 0.0, low_speed_velocity_scale(features), shut
+        drive.reshape(-1, 1) > 0.0, interior_continuity_scale(features), shut
     )
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
