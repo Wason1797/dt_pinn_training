@@ -1074,6 +1074,32 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "cheap contract check, not a probe of the field."
                 ),
             ),
+            (
+                "`--fine-only`",
+                (
+                    "Two fine stages with refinement and no coarse spin-up: "
+                    "<code>--stage-fine</code> steps at <code>--lr</code>, then "
+                    "<code>--stage-polish</code> steps at <code>--lr-stage3</code>, cosine floors "
+                    "3 &times; 10<sup>&minus;5</sup> and 2.5 &times; 10<sup>&minus;5</sup> "
+                    "(<code>FINE_ONLY_ETA_FLOORS</code>). It is the schedule a warm start uses, and "
+                    "<code>--resume</code> must repeat it to match the checkpoint."
+                ),
+            ),
+            (
+                "`--points-per-slab`",
+                (
+                    "Points per slab plane per parameter vector (default 256, smoke 64): each "
+                    "plane's flux is a sampled mean, so the term carries a 1/M variance floor "
+                    "that 1 024 points cut about 4&times;."
+                ),
+            ),
+            (
+                "`--audit-every`",
+                (
+                    "Steps between audits (default 10 000): set it to the stage length so every "
+                    "stage boundary writes one."
+                ),
+            ),
         ),
         conditions=(
             (
@@ -1129,19 +1155,29 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "(5 280 interior points, no refinement); stage 2: 12 000 steps at "
                     "3 &times; 10<sup>&minus;4</sup>, full budget (8 800 interior points) with a "
                     "residual-based refinement refresh every 1 000 steps; stage 3: 12 000 steps at "
-                    "8 &times; 10<sup>&minus;5</sup>, full budget with the same refresh. All "
-                    "three stages train the same steady PDE on the same parameter distribution "
-                    "and share one Adam; only the learning rate, the point budget and the "
-                    "balancer are reset at a stage boundary."
+                    "8 &times; 10<sup>&minus;5</sup>, full budget with the same refresh. Each "
+                    "cosine ends at 5 % of its stage rate unless <code>Stage.eta_min</code> sets a "
+                    "floor. <code>--fine-only</code> drops the coarse stage and runs two fine "
+                    "stages with refinement (<code>--stage-fine</code> and "
+                    "<code>--stage-polish</code> steps at <code>--lr</code> and "
+                    "<code>--lr-stage3</code>, cosine floors 3 &times; 10<sup>&minus;5</sup> and "
+                    "2.5 &times; 10<sup>&minus;5</sup>), the schedule a warm start uses. All "
+                    "stages train the same steady PDE on the same parameter distribution and "
+                    "share one Adam; only the learning rate, the point budget and the balancer "
+                    "are reset at a stage boundary."
                 ),
             ),
             (
                 "parameter sampling",
                 (
-                    "every step draws eight parameter vectors: most from a scrambled Sobol set, "
-                    "some sparse (one to three open windows), one all-shut isothermal row and "
-                    "one high-speed corner, so the closed-room limit and the single-window "
-                    "response are always supervised."
+                    "every step draws eight parameter vectors: two from a scrambled Sobol set "
+                    "(non-isothermal), a single-window row at 0.2-1.0, a low-speed buoyant row "
+                    "(one or two windows at 0.03-0.15), one all-shut isothermal row, one "
+                    "all-open high-speed corner (0.80-1.00), one all-open low-speed row (a shared "
+                    "base in 0.04-0.30 times a per-window factor in 0.75-1.25, clipped to "
+                    "0.03-0.35) and one partial-open row (two to five windows, 0.15-1.0), so the "
+                    "closed-room limit, the single-window response, the low-speed all-open corner "
+                    "and the partially open room are always supervised."
                 ),
             ),
         ),
@@ -1185,6 +1221,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "Checkpoints whose model_arch is not fourier_mlp_v11_steady_msrff are refused by "
                 "--resume and by --warm-start: v11 is steady with an 11-column input, so an "
                 "earlier weight set (the v8/v9/v10 transient families) does not fit."
+            ),
+            (
+                "The slab-flux planes are sampled, not integrated: <code>--points-per-slab</code> "
+                "points per plane per parameter vector give the term a Monte Carlo floor that "
+                "falls only as 1/M, which the balancer then has to work around."
             ),
         ),
     ),
