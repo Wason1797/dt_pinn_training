@@ -1398,24 +1398,44 @@ LOW_SPEED_BUOYANT_ROOM_RANGE = (0.2, 0.8)
 LOW_SPEED_BUOYANT_DELTA_RANGE = (0.3, 0.6)
 # np.random.Generator.integers uses an exclusive upper bound: 1..2 windows.
 LOW_SPEED_BUOYANT_WINDOW_COUNT_BOUNDS = (1, 3)
-OPEN_ISOTHERMAL_MIN_SOBOL_ROWS = 2
+LOW_SPEED_OPEN_BASE_RANGE = (0.04, 0.30)
+LOW_SPEED_OPEN_SPREAD = (0.75, 1.25)  # per-window factor around the row's base speed
+LOW_SPEED_OPEN_MU_BOUNDS = (
+    0.03,
+    0.35,
+)  # clip after spreading, keeps the six windows in family
+PARTIAL_OPEN_WINDOW_COUNT_BOUNDS = (2, 6)  # rng.integers -> 2, 3, 4 or 5 open windows
+PARTIAL_OPEN_MU_RANGE = (0.15, 1.0)
+# the isothermal Sobol anchor is only worth giving up a row for when there are rows to spare:
+# at the eight-vector budget n_sobol = 2, and both Sobol rows must cover the box
+OPEN_ISOTHERMAL_MIN_SOBOL_ROWS = 4
 
 
 def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     """(n, 8) in [0, 1]^8: [mu_1..mu_6, theta_in, theta_room].
 
-    Sobol covers the eight-dimensional box, sparse rows cover low-speed buoyancy-dominated
-    windows, the anchor is the all-closed isothermal room (theta_in == theta_room), and one row
-    sits near the all-open high-speed corner.
+    At eight vectors a step: two Sobol rows over the box (non-isothermal since
+    OPEN_ISOTHERMAL_MIN_SOBOL_ROWS = 4); a sparse row (one window at 0.2-1.0) and a low-speed
+    buoyant row (one or two windows -- integers(1, 3) -- at 0.03-0.15); the all-closed isothermal
+    anchor; the all-open high-speed corner (0.80-1.00); one all-open low-speed row (a shared base
+    in 0.04-0.30 times a per-window factor in 0.75-1.25, clipped to 0.03-0.35: P(max mu <= 0.10)
+    = 17.4 %); one partial-open row (2-5 windows, 0.15-1.0).
     """
     n_sobol = int(round(0.70 * n))
     n_sparse = int(round(0.20 * n))
     n_anchor = n - n_sobol - n_sparse
+    # dedicated rows at the eight-vector budget: the high-speed corner, the all-open low-speed
+    # row and the partial-open row. Measured on the 36 000-step run (sample_parameters(8) x 36 000
+    # draws): 0 all-open vectors with max mu <= 0.1, 7 at <= 0.2, 120 at <= 0.3, and 0 vectors
+    # with 3, 4 or 5 open windows -- a shut window is a measure-zero event for Sobol, so those
+    # corners only ever came from the sparse rows and the anchor.
     n_high = 1 if n >= 4 else 0
+    n_low_open = 1 if n >= 6 else 0
+    n_partial = 1 if n >= 6 else 0
     if n >= 3:
         n_anchor = max(1, n_anchor)
         n_sparse = max(1, n_sparse)
-        n_sobol = max(0, n - n_sparse - n_anchor - n_high)
+        n_sobol = max(0, n - n_sparse - n_anchor - n_high - n_low_open - n_partial)
 
     engine = torch.quasirandom.SobolEngine(
         dimension=8, scramble=True, seed=int(rng.integers(0, 2**31 - 1))
@@ -1467,7 +1487,24 @@ def sample_parameters(n: int, rng: np.random.Generator) -> np.ndarray:
     if n_high > 0:
         high[:, :6] = rng.uniform(0.80, 1.00, size=(n_high, 6))
         high[:, 6:8] = rng.random((n_high, 2))
-    out = np.concatenate([sobol, sparse, anchor, high])[:n]
+
+    low_open = np.zeros((n_low_open, 8), dtype=np.float64)
+    if n_low_open:
+        base = rng.uniform(*LOW_SPEED_OPEN_BASE_RANGE, size=(n_low_open, 1))
+        spread = rng.uniform(*LOW_SPEED_OPEN_SPREAD, size=(n_low_open, 6))
+        low_open[:, :6] = np.clip(
+            base * spread, LOW_SPEED_OPEN_MU_BOUNDS[0], LOW_SPEED_OPEN_MU_BOUNDS[1]
+        )
+        low_open[:, 6:8] = rng.random((n_low_open, 2))
+
+    partial = np.zeros((n_partial, 8), dtype=np.float64)
+    for row in range(n_partial):
+        count = int(rng.integers(*PARTIAL_OPEN_WINDOW_COUNT_BOUNDS))
+        chosen = rng.choice(6, size=count, replace=False)
+        partial[row, chosen] = rng.uniform(*PARTIAL_OPEN_MU_RANGE, size=count)
+        partial[row, 6:8] = rng.random(2)
+
+    out = np.concatenate([sobol, sparse, anchor, low_open, partial, high])[:n]
     rng.shuffle(out, axis=0)
     return out
 

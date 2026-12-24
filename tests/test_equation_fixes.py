@@ -264,7 +264,10 @@ def test_sample_parameters_includes_a_low_speed_buoyant_row():
         delta = np.abs(params[:, 6] - params[:, 7])
         buoyant = delta >= module.LOW_SPEED_BUOYANT_DELTA_RANGE[0]
         assert (low_count & in_range & buoyant).any()
-    params = module.sample_parameters(8, np.random.default_rng(0))
+    # at the eight-vector budget the two Sobol rows must both be non-isothermal (n_sobol = 2 <
+    # OPEN_ISOTHERMAL_MIN_SOBOL_ROWS = 4), so the open isothermal anchor is asserted at the large
+    # budget where it exists -- A12 is structural, the anchor is coverage, not a gate
+    params = module.sample_parameters(2_000, np.random.default_rng(0))
     open_rows = params[:, :6].sum(axis=1) > 0.0
     isothermal = params[:, 6] == params[:, 7]
     assert (open_rows & isothermal).any()

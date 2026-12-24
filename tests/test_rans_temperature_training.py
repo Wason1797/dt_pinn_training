@@ -590,3 +590,24 @@ def test_slab_planes_are_sampled_independently_per_parameter_row():
     # the default keeps the one-block behaviour the existing sampling test pins
     one, _ = sample_slab_planes(fluid, grids.domain, SLAB_POSITIONS_Y, 64, rng)
     assert one.shape == (6, 64, 3)
+
+
+def test_sample_parameters_covers_all_open_low_speed_and_partial_open_rows():
+    """36 000 steps x 8: the run drew 0 all-open vectors with max mu <= 0.1 and 0 with 3-5 open."""
+    for seed in range(50):
+        params = sample_parameters(8, np.random.default_rng(seed))
+        mu = params[:, :6]
+        all_open = (mu > 0.0).all(axis=1)
+        low_candidates = mu[all_open & (mu.max(axis=1) <= 0.35)]
+        assert len(low_candidates) >= 1, seed
+        # the low-speed row is correlated: all six windows sit within the 0.75-1.25 spread band.
+        # any(...) -- a Sobol row can also sit under max mu 0.35 and need not be correlated
+        assert any(
+            row.max() / row.min() <= 1.25 / 0.75 + 1e-9 for row in low_candidates
+        ), seed
+        counts = (mu > 0.0).sum(axis=1)
+        partial = (counts >= 2) & (counts <= 5)
+        assert partial.any(), seed
+        # any(...) -- the buoyant row draws 1-2 windows at 0.03-0.15, so it also lands in
+        # `partial` with min mu < 0.15 and can shuffle ahead of the partial row
+        assert any(row[row > 0].min() >= 0.15 for row in mu[partial]), seed
