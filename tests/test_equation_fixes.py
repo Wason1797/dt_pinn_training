@@ -594,3 +594,116 @@ def test_evaluate_holds_a_shut_window_pane_at_room_temperature_with_finite_deriv
         need_laplacian=False,
     )
     assert float((open_field.theta - open_field.theta_room).abs().max()) > 1e-6
+
+
+def _energy_residual_fixture(perturbed: bool):
+    """(module, model, mask, features, scales, stage) for the energy-residual tests.
+
+    Two rows: the room centre and a point on the shut window 0 pane, with mu = (0, 0.5, 0, 0, 0, 0).
+    ``perturbed=False`` zeroes both velocity heads so the stagnant branch is the only one left;
+    ``perturbed=True`` wakes the temperature and buoyancy heads so the derivatives are non-zero.
+    """
+    module = train_rans_temperature
+    geometry, scales, grids, _ = _thermal_scene()
+    mask = module.FluidMask(
+        grids.mask,
+        0.12,
+        closed_windows=geometry.closed_windows,
+        active_inlets=geometry.inlets,
+    )
+    rng = np.random.default_rng(3)
+    points = np.concatenate(
+        [
+            np.asarray(scales.centre, dtype=np.float64).reshape(1, 3),
+            module.sample_patch(geometry.inlets[0], 1, rng),
+        ],
+        axis=0,
+    )
+    params = np.tile([0.0, 0.5, 0.0, 0.0, 0.0, 0.0, 0.2, 0.7], (2, 1))
+    features = module.to_features(points, params, scales)
+    stage = module.Stage(
+        label="test",
+        iterations=1,
+        lr=1e-4,
+        parameterised=True,
+        points=module.SampleConfig(2, 4, 4),
+        rar=False,
+    )
+    torch.manual_seed(0)
+    model = module.FourierMLP(n_f=8, width=16, layers=2).to(torch.float64)
+    with torch.no_grad():
+        if perturbed:
+            torch.nn.init.normal_(model.temperature[-1].weight, std=0.2)
+            torch.nn.init.normal_(model.buoyancy_vel[-1].weight, std=0.1)
+        else:
+            model.velocity.weight.zero_()
+            model.velocity.bias.zero_()
+            model.buoyancy_vel[-1].weight.zero_()
+            model.buoyancy_vel[-1].bias.zero_()
+    return module, model, mask, features, scales, stage
+
+
+def test_the_energy_diffusivity_takes_its_own_background_speed_floor():
+    """_effective_diffusivity forwards eps_u to the Chen & Xu closure; the momentum default stays
+    on EDDY_EPS_U = 1e-3, and a stagnant core point gets alpha 8.85e-5 against 2.2e-7 at the pane."""
+    module, model, mask, features, scales, _ = _energy_residual_fixture(perturbed=False)
+    assert module.EDDY_EPS_U == 1e-3
+    assert module.ENERGY_EPS_U == 0.05
+    field = module.evaluate(model, mask, features, scales)
+    alpha = module._effective_diffusivity(field, scales, 0.0, eps_u=module.ENERGY_EPS_U)
+    nu_t = module.eddy_viscosity(
+        field.uvw,
+        field.wall_distance,
+        scales.h_room,
+        scales.l_ref,
+        eps_u=module.ENERGY_EPS_U,
+    )
+    expected = (1.0 / scales.re_0) / scales.pr_laminar + nu_t / scales.pr_turbulent
+    assert torch.allclose(alpha, expected, rtol=1e-12, atol=1e-15)
+    assert float(alpha[0].detach()) > 7.5e-5
+    assert (
+        abs(float(alpha[1].detach()) - 1.0 / (scales.re_0 * scales.pr_laminar)) < 1e-12
+    )
+    # the default (momentum) closure is unchanged: eps_u 1e-3
+    default = module._effective_diffusivity(field, scales, 0.0)
+    base = module.eddy_viscosity(
+        field.uvw, field.wall_distance, scales.h_room, scales.l_ref
+    )
+    assert torch.allclose(
+        default,
+        (1.0 / scales.re_0) / scales.pr_laminar + base / scales.pr_turbulent,
+        rtol=1e-12,
+        atol=1e-15,
+    )
+
+
+def test_the_interior_energy_residual_uses_the_wall_damped_diffusivity():
+    """interior_residuals()["energy"] is energy_residual with the eps_u = ENERGY_EPS_U alpha and
+    its detached gradient -- and not the eps = 1e-3 closure it used before."""
+    module, model, mask, features, scales, stage = _energy_residual_fixture(
+        perturbed=True
+    )
+    res = module.interior_residuals(model, mask, features, scales, stage)
+    field = module.evaluate(model, mask, features, scales)
+
+    def energy_with(eps_u: float) -> torch.Tensor:
+        alpha = module._effective_diffusivity(field, scales, 0.0, eps_u=eps_u)
+        alpha_grad = torch.autograd.grad(
+            alpha.sum(), field.coords, create_graph=False, retain_graph=True
+        )[0].detach()
+        return module.energy_residual(
+            field.uvw.detach(),
+            field.theta,
+            field.theta_room,
+            field.coords,
+            alpha.detach(),
+            jac=field.jacobian.detach(),
+            grad_theta=field.grad_theta,
+            lap_theta=field.lap_theta,
+            alpha_grad=alpha_grad,
+        )
+
+    damped = energy_with(module.ENERGY_EPS_U)
+    assert torch.allclose(res["energy"], damped, atol=1e-12)
+    # control: the pre-change closure is a different residual on this fixture
+    assert not torch.allclose(damped, energy_with(module.EDDY_EPS_U), atol=1e-12)

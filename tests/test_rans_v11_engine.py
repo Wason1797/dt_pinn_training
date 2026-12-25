@@ -12,6 +12,7 @@ from training.train_rans_temperature import (
     FourierMLP,
     SampleConfig,
     Stage,
+    ENERGY_EPS_U,
     _effective_diffusivity,
     _effective_viscosities,
     _effective_viscosity,
@@ -87,6 +88,12 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
         theta_room=interior.theta_room,
         ri_0=scales.ri_0,
     )
+    alpha_eff = _effective_diffusivity(
+        interior, scales, stage.nu_floor, eps_u=ENERGY_EPS_U
+    )
+    alpha_grad = torch.autograd.grad(
+        alpha_eff.sum(), interior.coords, create_graph=False, retain_graph=True
+    )[0].detach()
     return {
         "momentum": mom / momentum_force_scale(features, scales),
         "continuity": continuity(interior) / interior_continuity_scale(features),
@@ -95,10 +102,11 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
             interior.theta,
             interior.theta_room,
             interior.coords,
-            _effective_diffusivity(interior, scales, stage.nu_floor),
+            alpha_eff,
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
+            alpha_grad=alpha_grad,
         ),
     }
 

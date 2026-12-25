@@ -2962,12 +2962,20 @@ def evaluate(
 # ---------------------------------------------------------------------------
 
 
+EDDY_EPS_U = 1e-3
+"""Floor in ``|u~|_eps = sqrt(|u~|^2 + eps^2)`` of the momentum closure (Chen & Xu).
+
+The energy equation carries its own, much larger floor -- ``ENERGY_EPS_U`` -- inside
+``_effective_diffusivity``; this one is unchanged from the v11 baseline.
+"""
+
+
 def eddy_viscosity(
     uvw: torch.Tensor,
     wall_distance: torch.Tensor,
     h_room: float,
     l_ref: float,
-    eps_u: float = 1e-3,
+    eps_u: float = EDDY_EPS_U,
 ) -> torch.Tensor:
     """(N,1): ``nu_t = 0.03874 * sqrt(|u|^2 + eps^2) * l_m / L_ref``, ``l_m = (H/10) tanh(kappa d/(H/10))``.
 
@@ -3840,7 +3848,7 @@ def frame_weight_rows(
 
 
 def _effective_viscosities(
-    field: Field, scales: Scales, nu_floor: float = 0.0
+    field: Field, scales: Scales, nu_floor: float = 0.0, eps_u: float = EDDY_EPS_U
 ) -> Tuple[torch.Tensor, torch.Tensor]:
     """(nu_eff, alpha_eff) in ONE ``eddy_viscosity`` call.
 
@@ -3848,6 +3856,8 @@ def _effective_viscosities(
     ``alpha_eff = max(1/Re_0, nu_floor)/Pr_laminar + nu_t/Pr_turbulent``. The two diffusivities
     share ``nu_t`` (and therefore its gradient: ``d alpha_eff/dx = (d nu_eff/dx)/Pr_turbulent``
     because the laminar part is a constant), which is why the residual engine computes both once.
+    The momentum equation calls this with the default ``eps_u = EDDY_EPS_U``; the energy equation
+    calls it with ``eps_u = ENERGY_EPS_U``, its own background speed floor.
 
     ``nu_floor`` raises the laminar part for a stage that asks for it -- a continuation device for a
     stiff start, never a default. It is a change of PDE, not a numerical trick: the first review's
@@ -3856,7 +3866,11 @@ def _effective_viscosities(
     run_config.json with the rest of the config.
     """
     turbulence = eddy_viscosity(
-        field.uvw, field.wall_distance, scales.h_room, scales.l_ref
+        field.uvw,
+        field.wall_distance,
+        scales.h_room,
+        scales.l_ref,
+        eps_u=eps_u,
     )
     laminar = torch.clamp(
         torch.as_tensor(
@@ -3879,10 +3893,10 @@ def _effective_viscosity(
 
 
 def _effective_diffusivity(
-    field: Field, scales: Scales, nu_floor: float = 0.0
+    field: Field, scales: Scales, nu_floor: float = 0.0, eps_u: float = EDDY_EPS_U
 ) -> torch.Tensor:
-    """(N, 1) alpha_eff = max(1/Re_0, nu_floor)/Pr_laminar + nu_t / Pr_turbulent."""
-    return _effective_viscosities(field, scales, nu_floor)[1]
+    """(N, 1) alpha_eff = max(1/Re_0, nu_floor)/Pr_laminar + nu_t(eps_u) / Pr_turbulent."""
+    return _effective_viscosities(field, scales, nu_floor, eps_u=eps_u)[1]
 
 
 def _weighted_loss(terms: TermTensors, weights: Weights) -> torch.Tensor:
@@ -4029,6 +4043,17 @@ def momentum_force_scale(
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
+ENERGY_EPS_U = 0.05
+"""Background speed floor of the energy equation's diffusivity: 0.05 * U_ref = 0.625 m/s.
+
+A stagnant pocket (|u~| = 0) then has l_m/L_ref = 0.0405 and alpha ~ 9.26e-5 dimensionless
+(0.00896 m^2/s, the scalar model's indoor background mixing D_OCC_MAX = 0.008 m^2/s), which gives
+the energy residual authority to relax a ghost lobe in front of a shut window to theta_room. Wall
+damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there) and an open jet sees +8 % only
+(|u| = 0.12 dimensionless). Momentum keeps EDDY_EPS_U.
+"""
+
+
 def interior_residuals(
     model: nn.Module,
     mask_module: FluidMask,
@@ -4043,9 +4068,12 @@ def interior_residuals(
     4 800-point one at 21 GB, because fifteen backward passes each keep their intermediates. Split
     into chunks and accumulated, the peak belongs to one chunk while the gradient is still the
     full-batch gradient.
+
+    The energy equation carries its own diffusivity closure (``eps_u = ENERGY_EPS_U``, see that
+    constant) instead of the momentum equation's ``nu_t``: stagnant air gets real diffusivity.
     """
     interior = evaluate(model, mask_module, features, scales)
-    nu_eff, alpha_eff = _effective_viscosities(interior, scales, stage.nu_floor)
+    nu_eff = _effective_viscosity(interior, scales, stage.nu_floor)
     if nu_eff.requires_grad:
         nu_grad = torch.autograd.grad(
             nu_eff.sum(),
@@ -4069,6 +4097,21 @@ def interior_residuals(
         ri_0=scales.ri_0,
     )
     force_scale = momentum_force_scale(features, scales)
+    # The energy equation's own closure: eps_u = ENERGY_EPS_U, so stagnant air carries real
+    # diffusivity. Its gradient is differentiated once with create_graph=False and detached: the
+    # thermal residual never needs a second derivative of alpha.
+    alpha_eff = _effective_diffusivity(
+        interior, scales, stage.nu_floor, eps_u=ENERGY_EPS_U
+    )
+    if alpha_eff.requires_grad:
+        alpha_grad = torch.autograd.grad(
+            alpha_eff.sum(),
+            interior.coords,
+            create_graph=False,
+            retain_graph=True,
+        )[0].detach()
+    else:
+        alpha_grad = torch.zeros_like(interior.coords)
     return {
         "momentum": mom / force_scale,
         "continuity": continuity(interior) / interior_continuity_scale(features),
@@ -4081,7 +4124,7 @@ def interior_residuals(
             jac=interior.jacobian,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
-            alpha_grad=nu_grad / float(scales.pr_turbulent),
+            alpha_grad=alpha_grad,
         ),
     }
 
