@@ -154,7 +154,7 @@ class _FlatMask(torch.nn.Module):
         return torch.ones(coords.shape[0], 1, dtype=coords.dtype, device=coords.device)
 
 
-def test_evaluate_computes_thermal_derivatives_and_theta_is_unmasked():
+def test_evaluate_computes_thermal_derivatives_and_a_stub_mask_leaves_theta_alone():
     torch.manual_seed(5)
     model = FourierMLP(n_f=8, width=16, layers=2).to(DTYPE)
     scales = _scales_simple()
