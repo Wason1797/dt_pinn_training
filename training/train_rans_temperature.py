@@ -4053,6 +4053,31 @@ damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there) and an open j
 (|u| = 0.12 dimensionless). Momentum keeps EDDY_EPS_U.
 """
 
+ENERGY_TRANSPORT_REF_U = 0.25
+"""Reference speed (0.25 * U_ref = 3.1 m/s) of the energy residual's transport divisor.
+
+See ``energy_transport_scale``: a point slower than this is divided by speed/REF_U, so a dead zone
+carries at most 5x the residual weight (25x squared) of a jet, and the all-shut row stays at 1.0.
+"""
+
+
+def energy_transport_scale(features: torch.Tensor, uvw: torch.Tensor) -> torch.Tensor:
+    """(N, 1) divisor on R_energy: 1.0 in a jet, ENERGY_EPS_U/REF_U = 0.2 at a standstill.
+
+    ``sqrt(|u~|^2 + ENERGY_EPS_U^2) / ENERGY_TRANSPORT_REF_U`` detached and clamped at 1: a point
+    faster than the reference speed keeps unit weight, a stagnant pocket is divided by at least
+    0.2 (5x the residual, 25x squared) so a ghost lobe behind a shut window carries real weight
+    against the jets. Read ``features`` for the opening, not ``uvw``: the all-shut row has
+    ``max_k mu_k = 0`` and is left at 1.0 (its residual is exactly zero anyway).
+    """
+    speed = torch.sqrt((uvw.detach() ** 2).sum(dim=1, keepdim=True) + ENERGY_EPS_U**2)
+    mu_active = features[:, 3:9].amax(dim=1, keepdim=True) > 0.0
+    return torch.where(
+        mu_active,
+        torch.clamp(speed / ENERGY_TRANSPORT_REF_U, max=1.0),
+        torch.ones_like(speed),
+    ).detach()
+
 
 def interior_residuals(
     model: nn.Module,
@@ -4070,7 +4095,9 @@ def interior_residuals(
     full-batch gradient.
 
     The energy equation carries its own diffusivity closure (``eps_u = ENERGY_EPS_U``, see that
-    constant) instead of the momentum equation's ``nu_t``: stagnant air gets real diffusivity.
+    constant) instead of the momentum equation's ``nu_t``: stagnant air gets real diffusivity. Its
+    residual is read on a detached velocity field and divided by ``energy_transport_scale`` (1.0 in
+    a jet, 0.2 at a standstill), so a stagnant pocket carries real weight without training the flow.
     """
     interior = evaluate(model, mask_module, features, scales)
     nu_eff = _effective_viscosity(interior, scales, stage.nu_floor)
@@ -4132,7 +4159,8 @@ def interior_residuals(
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,
-        ),
+        )
+        / energy_transport_scale(features, uvw_detached),
     }
 
 

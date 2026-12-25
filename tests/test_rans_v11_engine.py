@@ -20,6 +20,7 @@ from training.train_rans_temperature import (
     boundary_residuals,
     continuity,
     energy_residual,
+    energy_transport_scale,
     evaluate,
     frame_weight_rows,
     interior_continuity_scale,
@@ -109,7 +110,8 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,
-        ),
+        )
+        / energy_transport_scale(features, uvw_detached),
     }
 
 

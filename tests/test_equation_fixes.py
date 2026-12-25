@@ -704,9 +704,43 @@ def test_the_interior_energy_residual_uses_the_wall_damped_diffusivity():
         )
 
     damped = energy_with(module.ENERGY_EPS_U)
-    assert torch.allclose(res["energy"], damped, atol=1e-12)
+    scale = module.energy_transport_scale(features, field.uvw.detach())
+    assert torch.allclose(res["energy"], damped / scale, atol=1e-12)
+    # the shut pane is sealed (|u| = 0, so scale is exactly ENERGY_EPS_U/REF_U = 0.2);
+    # the room-centre row carries velocity and is not on the stagnant floor
+    assert abs(float(scale[1]) - 0.2) < 1e-9
+    assert float(scale[0]) > 0.2
     # control: the pre-change closure is a different residual on this fixture
     assert not torch.allclose(damped, energy_with(module.EDDY_EPS_U), atol=1e-12)
+
+
+def test_energy_transport_scale_boosts_stagnant_points_and_leaves_jets_and_the_shut_row():
+    """energy_transport_scale: 0.2 at zero speed, the formula in the ramp, 1.0 in a jet and on the
+    all-shut row (every mu_k = 0)."""
+    module = train_rans_temperature
+    features = torch.zeros((4, module.FEATURE_DIM), dtype=torch.float64)
+    features[0, 3] = 0.5  # window 1 open at 0.5
+    features[1, 3] = 0.5
+    features[2, 3:9] = 0.3  # all six open
+    # row 3 is the all-shut row: every mu = 0
+    uvw = torch.tensor(
+        [
+            [0.0, 0.0, 0.0],
+            [0.1, 0.0, 0.0],
+            [0.0, 3.0, 0.0],
+            [0.0, 0.0, 0.0],
+        ],
+        dtype=torch.float64,
+    )
+    scale = module.energy_transport_scale(features, uvw)
+    stagnant = module.ENERGY_EPS_U / module.ENERGY_TRANSPORT_REF_U
+    assert abs(float(scale[0]) - stagnant) < 1e-12
+    ramp = (
+        float(np.sqrt(0.1**2 + module.ENERGY_EPS_U**2)) / module.ENERGY_TRANSPORT_REF_U
+    )
+    assert abs(float(scale[1]) - ramp) < 1e-12
+    assert float(scale[2]) == 1.0
+    assert float(scale[3]) == 1.0
 
 
 def test_the_energy_residual_does_not_backpropagate_into_the_velocity_heads():
