@@ -4044,21 +4044,25 @@ def momentum_force_scale(
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
-ENERGY_EPS_U = 0.05
-"""Background speed floor of the energy equation's diffusivity: 0.05 * U_ref = 0.625 m/s.
+ENERGY_EPS_U = 0.02
+"""Background speed floor of the energy equation's diffusivity: 0.02 * U_ref = 0.25 m/s.
 
-A stagnant pocket (|u~| = 0) then has l_m/L_ref = 0.0405 and alpha ~ 9.26e-5 dimensionless
-(0.00896 m^2/s, the scalar model's indoor background mixing D_OCC_MAX = 0.008 m^2/s), which gives
-the energy residual authority to relax a ghost lobe in front of a shut window to theta_room. Wall
-damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there) and an open jet sees +8 % only
-(|u| = 0.12 dimensionless). Momentum keeps EDDY_EPS_U.
+A stagnant pocket (|u~| = 0) then has l_m/L_ref = 0.0405 and alpha ~ 3.7e-5 dimensionless
+(0.0036 m^2/s), which gives the energy residual authority to relax a ghost lobe in front of a
+shut window to theta_room without diffusing the open jets. Measured on the ft6_calib field
+(1 200-point sample_interior draw, seed 0, mean alpha against the eps 1e-3 closure on the same
+field): all_open mu 0.5 1.19x against 1.60x at 0.05, the open window-2 jet line 1.01x against
+1.05x. Wall damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there). Momentum keeps
+EDDY_EPS_U.
 """
 
-ENERGY_TRANSPORT_REF_U = 0.25
-"""Reference speed (0.25 * U_ref = 3.1 m/s) of the energy residual's transport divisor.
+ENERGY_TRANSPORT_REF_U = 0.10
+"""Reference speed (0.10 * U_ref = 1.25 m/s) of the energy residual's transport divisor.
 
 See ``energy_transport_scale``: a point slower than this is divided by speed/REF_U, so a dead zone
 carries at most 5x the residual weight (25x squared) of a jet, and the all-shut row stays at 1.0.
+Paired with ENERGY_EPS_U so the standstill divisor stays ENERGY_EPS_U / REF_U = 0.2: a smaller
+floor with the old 0.25 reference would have made it 0.08 (12.5x residual, 156x squared).
 """
 
 

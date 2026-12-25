@@ -645,10 +645,11 @@ def _energy_residual_fixture(perturbed: bool):
 
 def test_the_energy_diffusivity_takes_its_own_background_speed_floor():
     """_effective_diffusivity forwards eps_u to the Chen & Xu closure; the momentum default stays
-    on EDDY_EPS_U = 1e-3, and a stagnant core point gets alpha 8.85e-5 against 2.2e-7 at the pane."""
+    on EDDY_EPS_U = 1e-3, and a stagnant core point gets alpha 3.55e-5 against 2.2e-7 at the pane."""
     module, model, mask, features, scales, _ = _energy_residual_fixture(perturbed=False)
     assert module.EDDY_EPS_U == 1e-3
-    assert module.ENERGY_EPS_U == 0.05
+    assert module.ENERGY_EPS_U == 0.02
+    assert module.ENERGY_TRANSPORT_REF_U == 0.10
     field = module.evaluate(model, mask, features, scales)
     alpha = module._effective_diffusivity(field, scales, 0.0, eps_u=module.ENERGY_EPS_U)
     nu_t = module.eddy_viscosity(
@@ -660,7 +661,7 @@ def test_the_energy_diffusivity_takes_its_own_background_speed_floor():
     )
     expected = (1.0 / scales.re_0) / scales.pr_laminar + nu_t / scales.pr_turbulent
     assert torch.allclose(alpha, expected, rtol=1e-12, atol=1e-15)
-    assert float(alpha[0].detach()) > 7.5e-5
+    assert float(alpha[0].detach()) > 3.0e-5
     assert (
         abs(float(alpha[1].detach()) - 1.0 / (scales.re_0 * scales.pr_laminar)) < 1e-12
     )
@@ -726,7 +727,7 @@ def test_energy_transport_scale_boosts_stagnant_points_and_leaves_jets_and_the_s
     uvw = torch.tensor(
         [
             [0.0, 0.0, 0.0],
-            [0.1, 0.0, 0.0],
+            [0.05, 0.0, 0.0],
             [0.0, 3.0, 0.0],
             [0.0, 0.0, 0.0],
         ],
@@ -736,7 +737,7 @@ def test_energy_transport_scale_boosts_stagnant_points_and_leaves_jets_and_the_s
     stagnant = module.ENERGY_EPS_U / module.ENERGY_TRANSPORT_REF_U
     assert abs(float(scale[0]) - stagnant) < 1e-12
     ramp = (
-        float(np.sqrt(0.1**2 + module.ENERGY_EPS_U**2)) / module.ENERGY_TRANSPORT_REF_U
+        float(np.sqrt(0.05**2 + module.ENERGY_EPS_U**2)) / module.ENERGY_TRANSPORT_REF_U
     )
     assert abs(float(scale[1]) - ramp) < 1e-12
     assert float(scale[2]) == 1.0
