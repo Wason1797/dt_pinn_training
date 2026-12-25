@@ -770,7 +770,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Equation(
                 "6 &middot; thermal diffusivity",
                 r"\tilde{\alpha}_{\mathrm{eff}} = \tilde{\alpha}_{\mathrm{lam}} + "
-                r"\frac{\tilde{\nu}_t}{\mathrm{Pr}_{\mathrm{turb}}}, \quad "
+                r"\frac{\tilde{\nu}_{t,\mathrm{en}}}{\mathrm{Pr}_{\mathrm{turb}}}, \quad "
+                r"\tilde{\nu}_{t,\mathrm{en}} = 0.03874 \, "
+                r"|\tilde{u}|_{\epsilon_{\mathrm{en}}} \frac{l_m}{L_{\mathrm{ref}}}, \quad "
+                r"\epsilon_{\mathrm{en}} = 0.05, \quad "
                 r"\tilde{\alpha}_{\mathrm{lam}} = "
                 r"\frac{\tilde{\nu}_{\mathrm{lam}}}{\mathrm{Pr}_{\mathrm{lam}}}, \quad "
                 r"\mathrm{Pr}_{\mathrm{lam}} = 0.71, \quad "
@@ -1004,7 +1007,19 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "&epsilon;",
                 (
                     "1e-3, floor in <code>|u&#771;|<sub>&epsilon;</sub> = sqrt(|u&#771;|&sup2; + "
-                    "&epsilon;&sup2;)</code> so the closure is differentiable at zero speed."
+                    "&epsilon;&sup2;)</code> of the momentum closure, so it is differentiable at "
+                    "zero speed. The energy equation uses &epsilon;<sub>en</sub>."
+                ),
+            ),
+            (
+                "&epsilon;<sub>en</sub>",
+                (
+                    "0.05, the energy equation's own background speed floor "
+                    "(<code>ENERGY_EPS_U</code>): a stagnant pocket carries "
+                    "&alpha;&#771;<sub>eff</sub> &asymp; 9.3&times;10<sup>&minus;5</sup> "
+                    "(0.009 m&sup2;/s) and relaxes to &theta;<sub>room</sub>; "
+                    "<code>l<sub>m</sub></code> keeps the wall damping, so at a wall "
+                    "&alpha;&#771;<sub>eff</sub> falls back to its laminar value."
                 ),
             ),
             (
@@ -1050,8 +1065,13 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "&alpha;&#771;<sub>eff</sub>",
                 (
-                    "<code>&alpha;&#771;<sub>lam</sub> + &nu;&#771;<sub>t</sub>/Pr<sub>turb</sub>"
-                    "</code>, the total dimensionless thermal diffusivity in the energy equation."
+                    "<code>&alpha;&#771;<sub>lam</sub> + "
+                    "&nu;&#771;<sub>t,en</sub>/Pr<sub>turb</sub></code>, the total dimensionless "
+                    "thermal diffusivity in the energy equation. Its gradient is evaluated once "
+                    "and detached, and the velocity it advects is detached too, so the thermal "
+                    "term cannot pull the velocity field. The residual is divided by "
+                    "<code>clamp(sqrt(|u&#771;|&sup2; + &epsilon;<sub>en</sub>&sup2;) / 0.25, "
+                    "max 1)</code> (<code>ENERGY_TRANSPORT_REF_U</code>), 1.0 on the all-shut row."
                 ),
             ),
             (
@@ -1286,6 +1306,15 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "residual therefore exactly zero, the window temperature residual is divided "
                 "by &radic;(N<sub>open</sub>/6) alone, the same row parity as the velocity "
                 "BC."
+            ),
+            (
+                "The energy equation's eddy diffusivity uses its own background speed floor "
+                "&epsilon;<sub>en</sub> = 0.05 (not the momentum closure's 1e-3), so stagnant air "
+                "has the diffusivity needed to relax to &theta;<sub>room</sub>; the momentum "
+                "viscosity is unchanged. The residual is normalised on local transport, at most "
+                "5&times; (25&times; squared) in a dead zone. Because the flow is steady and "
+                "low-speed, a shut window's ghost lobe 0.6-2 m into the room is a training "
+                "artefact of that closure, not a resolved transient."
             ),
         ),
     ),
