@@ -275,7 +275,6 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         batch.in_plane[index],
         scales.delta_frame,
     )
-    drive_rows = mu_rows.gather(1, index.reshape(-1, 1))
     expected = window_residual(
         win_field,
         index,
@@ -283,7 +282,7 @@ def test_a_fused_boundary_pass_reproduces_the_separate_window_and_wall_residuals
         frame,
         batch.inward[index],
         scales.u_max / scales.u_ref,
-    ) / window_velocity_scale(batch.windows.reshape(-1, FEATURE_DIM), drive_rows)
+    ) / window_velocity_scale(batch.windows.reshape(-1, FEATURE_DIM))
     assert torch.allclose(residuals["windows"], expected, atol=1e-6)
 
 

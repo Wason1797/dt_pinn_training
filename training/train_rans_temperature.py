@@ -3867,13 +3867,18 @@ MOMENTUM_FORCE_SCALE_FLOOR = (
     0.012  # raw force units (~0.30 * ref_scale; max ~11x squared weight)
 )
 CONTINUITY_MU_MEAN_FLOOR = (
-    0.10  # floor on mu_mean for the continuity residual and the open-pane velocity BC (they
-    # share one divisor): max 5x residual, 25x squared. 0.08 made a single-window row's
-    # continuity 39x and its open-pane BC 14x weaker, and the ft2 screen slid 0.979 -> 0.862.
+    0.25  # floor on mu_mean for the interior continuity divisor: at most 4x squared weight.
+    # With 0.10 the fourth warm-start screen spent 58.8 % of L_continuity on the two sparse
+    # rows (single-window 25x) while every all-open row above mu 0.5 got 0.25-0.69x, and those
+    # are the rows where the gap to rans_finetune_5 (A4 0.3617) is widest (all_open_mu1.0 A4
+    # 0.634, the mu 0.7 audit probe 0.5466). The upper clamp is MOMENTUM_FORCE_SCALE_REF_MU:
+    # 1.0 at and above mu_mean 0.5.
 )
-LOW_SPEED_SHUT_FLOOR = (
-    0.05  # shut-pane divisor floor on mu_mean, kept for masks built without the inlet caps:
-    # with the structural seal (FluidMask, mu_k = 0) the shut-pane residual is exactly zero
+WINDOW_SPEED_FLOOR = (
+    0.10  # floor on mu_max for the open-pane velocity BC divisor: 25x squared at mu 0.1.
+    # The pane's target speed is proportional to its own mu_k, so the floor belongs at the low
+    # end where the imposed inflow is 25x the 0.5 reference: the fourth screen delivered 0.991
+    # at all_open_mu0.1 and 0.983 on single_window2_mu0.3 with this floor in place.
 )
 Q_RATIO_FLOOR = 0.08  # flux/door_flux divisor floor on q_in/q_ref (6.25x, 39x squared)
 Q_RATIO_FLOOR_SLAB = (
@@ -3882,73 +3887,68 @@ Q_RATIO_FLOOR_SLAB = (
 
 
 def interior_continuity_scale(features: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached per-row continuity divisor on mu_mean, normalized to 1.0 at mu = 0.5.
+    """(N, 1) detached continuity divisor on mu_mean clamped to [0.25, 0.50], over 0.50.
 
-    Room mean speed scales with total inflow, not with the fastest window: on the ft1_calib
-    sweep, speed_mean_ms / mu_mean is 1.032 / 1.060 / 1.060 / 1.057 / 1.012 for the all-open rows
-    at mu 0.1..1.0, 1.023 half-open and 1.100 single-window, while a mu_rms normaliser would be
-    0.45-0.72 on the sparse rows. Divided by mu_max, a single-window mu = 0.3 row (mean speed
-    0.055 m/s against 0.634 at all_open mu 0.6) carried 14x less A4^2 weight than the six-open
-    row it shares a batch with, and A4 at that corner (1.923) did not move while all-open fell to
-    0.61. A uniform row (all six openings equal -- every sweep case) has mu_mean == mu_max and is
-    unchanged; a row whose openings differ (the Sobol rows, the partial rows) moves by
-    (mu_max / mu_mean)^2, measured x2.90 median on Sobol and x36 on a single-window row. The floor
-    (CONTINUITY_MU_MEAN_FLOOR = 0.10) bounds the low-speed rows; the shut anchor (mu_max == 0) is
-    1.0. The open-pane velocity window BC divides by this same function times sqrt(open fraction)
-    (window_velocity_scale): the factor compensates the six-pane average for the structurally
-    zero shut panes, so continuity and the velocity BC weigh a row's error 1:1 on every row.
+    Room mean speed follows total inflow, so the divisor is the row's mean opening; the upper
+    clamp at 0.50 gives every row at or above mu_mean 0.5 unit weight (ft4 divided a mu = 1.0
+    row by 2.0, 0.25x, and the audit probe at 0.7 by 1.4, 0.51x), and the floor at 0.25 caps a
+    sparse row's boost at 4x instead of 25x. The shut anchor (mu_max == 0) returns 1.0.
     """
     mu_max = features[:, 3:9].amax(dim=1, keepdim=True)
     mu_mean = features[:, 3:9].mean(dim=1, keepdim=True)
     scale = (
-        torch.clamp(mu_mean, min=CONTINUITY_MU_MEAN_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
+        torch.clamp(
+            mu_mean, min=CONTINUITY_MU_MEAN_FLOOR, max=MOMENTUM_FORCE_SCALE_REF_MU
+        )
+        / MOMENTUM_FORCE_SCALE_REF_MU
     )
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
-def window_velocity_scale(features: torch.Tensor, drive: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached divisor for the velocity window residual.
+def window_velocity_scale(features: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached divisor for the velocity window residual, on the row's widest opening.
 
-    An open pane divides by ``interior_continuity_scale`` (mu_mean, floor 0.10) times the square
-    root of the row's open fraction. The continuity residual and the velocity BC then weigh a
-    row's error 1:1, and the six-pane average in ``scalar_losses["windows"]`` is compensated for
-    the panes the structural shut-window seal zeroes: with N_open open panes out of six the row's
-    contribution (1/6) * sum_k (r_k / (scale * sqrt(N_open / 6)))^2 equals the mean over the open
-    panes of r^2 / scale^2, the same number an all-open row with those residuals gets. Without
-    the factor a single-window row's BC would be worth 1/6 of its continuity term. A uniform
-    all-open row (sqrt(1) = 1) is unchanged.
+    An open pane's target speed is proportional to its own mu_k, so the divisor follows
+    mu_max clamped to [0.10, 0.50] over 0.50, times sqrt(open fraction). A fixed relative error
+    then carries the same boundary loss, 1/4 of the unit reference weight, on every open count
+    and every opening up to 0.50: (N_open/6) * mu^2 / scale^2 == 1/4. Above 0.50 the divisor is
+    1.0 (rans_finetune_5 had no divisor here at all; ft4 divided a mu = 1.0 row by 2.0 and the
+    window_2 pane slipped to 0.924 delivery there).
 
-    A shut pane is structurally still (FluidMask caps its aperture, mu_k = 0), so its residual is
-    exactly zero and its divisor is only a fallback for masks built without the inlet caps: the
-    same mu_mean, floored at LOW_SPEED_SHUT_FLOOR. The all-shut anchor (mu_max == 0) returns 1.0.
+    A shut pane is structurally still (FluidMask caps its aperture, mu_k = 0), so its residual
+    is exactly zero and there is no shut divisor to fall back on; the all-shut anchor returns
+    1.0.
     """
     mu_block = features[:, 3:9]
     mu_max = mu_block.amax(dim=1, keepdim=True)
-    mu_mean = mu_block.mean(dim=1, keepdim=True)
     open_fraction = (
         (mu_block > 0.0)
         .to(features.dtype)
         .mean(dim=1, keepdim=True)
         .clamp(min=1.0 / 6.0)
     )
-    open_scale = interior_continuity_scale(features) * open_fraction.sqrt()
-    shut = torch.clamp(mu_mean, min=LOW_SPEED_SHUT_FLOOR) / MOMENTUM_FORCE_SCALE_REF_MU
-    scale = torch.where(drive.reshape(-1, 1) > 0.0, open_scale, shut)
+    scale = (
+        torch.clamp(mu_max, min=WINDOW_SPEED_FLOOR, max=MOMENTUM_FORCE_SCALE_REF_MU)
+        / MOMENTUM_FORCE_SCALE_REF_MU
+    ) * open_fraction.sqrt()
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
 def mass_balance_scale(
     q_ratio: torch.Tensor, active: torch.Tensor, floor: float
 ) -> torch.Tensor:
-    """(B,) detached per-row divisor for the mass-balance residuals: clamp(q_in/q_ref, floor)/0.5.
+    """(B,) detached per-row mass divisor: clamp(q_in/q_ref, floor, 0.50) / 0.50.
 
     ``q_ratio`` is the row's imposed inflow as a fraction of the six-fully-open plug inflow, so
-    dividing ``flux``, ``door_flux`` and ``slab_flux`` by it turns each into the relative imbalance
-    the audit's A1/A9/A7 report; without it a mu = 0.1 row is worth (0.1/0.5)^2 = 1/25 of a
-    mu = 0.5 one. ``active`` false (every window shut) returns 1.0: there is no inflow to divide by.
+    dividing ``flux``, ``door_flux`` and ``slab_flux`` by it turns each into the relative
+    imbalance the audit's A1/A9/A7 report; at mu = 0.1 the term would otherwise be worth 1/25
+    of a mu = 0.5 one. The upper clamp gives a high-speed row (q_ratio ~ 0.87 at mu = 1.0, so
+    scale 1.74 in ft4, 3x weaker) the unit weight rans_finetune_5 gave it. ``active`` false
+    (every window shut) returns 1.0: there is no inflow to divide by.
     """
     ratio = (
-        torch.clamp(q_ratio.detach(), min=float(floor)) / MOMENTUM_FORCE_SCALE_REF_MU
+        torch.clamp(q_ratio.detach(), min=float(floor), max=MOMENTUM_FORCE_SCALE_REF_MU)
+        / MOMENTUM_FORCE_SCALE_REF_MU
     )
     return torch.where(active, ratio, torch.ones_like(ratio))
 
@@ -4138,9 +4138,9 @@ def boundary_residuals(
     )
     drive = mu_rows.gather(1, window_index.reshape(-1, 1))
     # The velocity window residual is a relative statement: an open pane divides by the row's
-    # mean opening times sqrt(open fraction) (window_velocity_scale: continuity parity, with the
-    # six-pane average compensated), and a shut pane is structurally still -- FluidMask caps its
-    # aperture at mu_k = 0, so its residual is zero and nothing is being weighed there.
+    # widest opening clamped to [0.10, 0.50] times sqrt(open fraction) (window_velocity_scale),
+    # and a shut pane is structurally still -- FluidMask caps its aperture at mu_k = 0, so its
+    # residual is zero and nothing is being weighed there.
     residuals["windows"] = window_residual(
         window_field,
         window_index,
@@ -4148,7 +4148,7 @@ def boundary_residuals(
         frame,
         batch.inward[window_index],
         scales.u_max / scales.u_ref,
-    ) / window_velocity_scale(window_rows, drive)
+    ) / window_velocity_scale(window_rows)
     theta_in_win = batch.windows[..., 9].reshape(-1, 1)
     theta_room_win = batch.windows[..., 10].reshape(-1, 1)
     win_t_weights = balanced_window_weights(
