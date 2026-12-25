@@ -624,47 +624,32 @@ def test_the_default_plan_keeps_rar_off_the_coarse_stage():
     assert all(stage.eta_min is None for stage in stages)
 
 
-def test_plan_stages_fine_only_skips_the_coarse_spin_up():
-    cfg = parse_args(
-        [
-            "--fine-only",
-            "--lr",
-            "3e-4",
-            "--lr-stage3",
-            "1.2e-4",
-            "--stage-fine",
-            "8000",
-            "--stage-polish",
-            "8000",
-        ]
-    )
+def test_plan_stages_fine_only_runs_one_rar_free_stage():
+    cfg = parse_args(["--fine-only", "--lr", "3e-4", "--stage-fine", "8000"])
     stages = plan_stages(cfg)
-    assert [stage.label for stage in stages] == ["fine warm-start", "fine polish"]
-    assert [stage.iterations for stage in stages] == [8000, 8000]
-    assert [stage.lr for stage in stages] == [3e-4, 1.2e-4]
-    assert [stage.rar for stage in stages] == [True, True]
-    assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
-    assert all(stage.points.n_interior == 8800 for stage in stages)
-    assert all(stage.points.n_per_slab == 1024 for stage in stages)
+    assert [stage.label for stage in stages] == ["fine warm-start"]
+    assert [stage.iterations for stage in stages] == [8000]
+    assert [stage.lr for stage in stages] == [3e-4]
+    assert [stage.rar for stage in stages] == [False]
+    assert [round(stage.eta_min, 12) for stage in stages] == [1.5e-5]
+    assert stages[0].points.n_interior == 8800
+    assert stages[0].points.n_per_slab == 1024
     # a tiny --lr clamps eta_min <= lr so the cosine never ramps the rate upward
     tiny = plan_stages(parse_args(["--fine-only", "--lr", "1e-5"]))
     assert all(stage.eta_min <= stage.lr for stage in tiny)
     assert [
         stage.iterations
         for stage in plan_stages(parse_args(["--fine-only", "--smoke"]))
-    ] == [
-        10,
-        10,
-    ]
+    ] == [10]
 
 
-def test_max_iters_notice_counts_two_stages_when_fine_only():
+def test_max_iters_notice_counts_one_stage_when_fine_only():
     from training.train_rans_temperature import max_iters_notice
 
-    notice = max_iters_notice(RunConfig(max_iters=2000, fine_only=True))
+    notice = max_iters_notice(RunConfig(max_iters=4000, fine_only=True))
     assert notice is not None
-    assert "2 x 2000 = 4000" in notice
-    assert "12000/12000" in notice
+    assert "1 x 4000 = 4000" in notice
+    assert "12000 = 12000" in notice
 
 
 def test_audit_every_flag_overrides_the_cadence():
@@ -693,43 +678,52 @@ def test_validate_resume_schedule_pins_the_schedule_the_checkpoint_was_launched_
 
     saved = {
         "fine_only": True,
-        "tag": "rans_v11_ft1",
-        "stage_fine": 8000,
-        "stage_polish": 8000,
+        "tag": "rans_v11_ft5",
+        "stage_fine": 16_000,
         "max_iters": 0,
-        "lr": 3e-4,
-        "lr_stage3": 1.2e-4,
+        "lr": 1e-4,
         "points_per_slab": 1024,
     }
     cfg = RunConfig(
         fine_only=True,
-        tag="rans_v11_ft1",
-        stage_fine=8000,
-        stage_polish=8000,
-        lr=3e-4,
-        lr_stage3=1.2e-4,
+        tag="rans_v11_ft5",
+        stage_fine=16_000,
+        lr=1e-4,
         points_per_slab=1024,
     )
     validate_resume_schedule(cfg, saved)  # repeating the flags passes
     for field, value in (
         ("tag", "rans_temperature"),
         ("stage_fine", 12_000),
-        ("stage_polish", 12_000),
         ("max_iters", 2000),
         ("lr", 8e-5),
-        ("lr_stage3", 8e-5),
         ("points_per_slab", 256),
     ):
         with pytest.raises(ValueError, match=field):
             validate_resume_schedule(replace_cfg(cfg, **{field: value}), saved)
-    # the coarse stage and its rate exist only in the three-stage plan
-    saved3 = dict(saved, fine_only=False, stage_coarse=12_000, lr_stage1=8e-4)
+    # stage_polish and lr_stage3 exist only in the three-stage plan: a checkpoint from an
+    # older two-stage --fine-only run still carries them and must not trip a one-stage resume
+    old = dict(saved, stage_polish=8000, lr_stage3=1.2e-4)
+    validate_resume_schedule(replace_cfg(cfg, stage_polish=12_000, lr_stage3=8e-5), old)
+    # the coarse stage, the polish stage and their rates exist only in the three-stage plan
+    saved3 = dict(
+        saved,
+        fine_only=False,
+        stage_coarse=12_000,
+        lr_stage1=8e-4,
+        stage_polish=12_000,
+        lr_stage3=8e-5,
+    )
     cfg3 = replace_cfg(cfg, fine_only=False)
     validate_resume_schedule(cfg3, saved3)
-    with pytest.raises(ValueError, match="stage_coarse"):
-        validate_resume_schedule(replace_cfg(cfg3, stage_coarse=6_000), saved3)
-    with pytest.raises(ValueError, match="lr_stage1"):
-        validate_resume_schedule(replace_cfg(cfg3, lr_stage1=3e-4), saved3)
+    for field, value in (
+        ("stage_coarse", 6_000),
+        ("lr_stage1", 3e-4),
+        ("stage_polish", 6_000),
+        ("lr_stage3", 1e-4),
+    ):
+        with pytest.raises(ValueError, match=field):
+            validate_resume_schedule(replace_cfg(cfg3, **{field: value}), saved3)
     # a checkpoint that predates the keys is not checked on them
     validate_resume_schedule(replace_cfg(cfg, tag="anything"), {"fine_only": True})
 
@@ -760,15 +754,16 @@ def test_rar_scoring_cases_rotate_through_the_inlets_without_favouring_one():
 def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
     """--warm-start <ckpt> --fine-only and no numeric flag is the full warm-start regime."""
     cfg = parse_args(["--fine-only"])
-    assert (cfg.lr, cfg.lr_stage3) == (2e-4, 5e-5)
-    assert (cfg.stage_fine, cfg.stage_polish) == (8000, 8000)
-    assert cfg.audit_every == 8000
+    assert cfg.lr == 1e-4
+    assert cfg.stage_fine == 16_000
+    assert cfg.audit_every == 4_000
+    assert cfg.progress_every == 4_000
     assert cfg.points_per_slab == 1024
     stages = plan_stages(cfg)
-    assert [stage.iterations for stage in stages] == [8000, 8000]
-    assert [stage.lr for stage in stages] == [2e-4, 5e-5]
-    assert [stage.rar for stage in stages] == [True, True]
-    assert [round(stage.eta_min, 12) for stage in stages] == [3e-5, 2.5e-5]
+    assert [stage.iterations for stage in stages] == [16_000]
+    assert [stage.lr for stage in stages] == [1e-4]
+    assert [stage.rar for stage in stages] == [False]
+    assert [round(stage.eta_min, 12) for stage in stages] == [1.5e-5]
 
     # the from-scratch three-stage plan is untouched
     scratch = parse_args([])
@@ -779,6 +774,7 @@ def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
         12_000,
     )
     assert scratch.audit_every == 10_000
+    assert scratch.progress_every == 5_000
     assert [stage.iterations for stage in plan_stages(scratch)] == [
         12_000,
         12_000,
@@ -787,19 +783,35 @@ def test_the_bare_fine_only_run_gets_the_validated_warm_start_defaults():
 
     # any explicit flag wins over the regime, per field
     given = parse_args(["--fine-only", "--lr", "3e-4", "--stage-fine", "4000"])
-    assert (given.lr, given.lr_stage3) == (3e-4, 3e-4)
-    assert (given.stage_fine, given.stage_polish) == (4000, 8000)
-    assert given.audit_every == 8000
-    # a partial LR override keeps the other rate's regime default (the original guard
-    # dropped both: --lr-stage3 8e-5 would have silently reverted lr to 3e-4)
-    only_stage3 = parse_args(["--fine-only", "--lr-stage3", "8e-5"])
-    assert (only_stage3.lr, only_stage3.lr_stage3) == (2e-4, 8e-5)
-    only_stage1 = parse_args(["--fine-only", "--lr-stage1", "5e-4"])
-    assert (only_stage1.lr, only_stage1.lr_stage3) == (2e-4, 5e-5)
-    # a 4 000-step screen keeps its own audit cadence and lengths
-    screen = parse_args(["--fine-only", "--max-iters", "2000", "--audit-every", "2000"])
-    assert (screen.max_iters, screen.audit_every) == (2000, 2000)
-    assert [stage.iterations for stage in plan_stages(screen)] == [2000, 2000]
+    assert given.lr == 3e-4
+    assert given.stage_fine == 4000
+    assert given.audit_every == 4_000
+    # a rate flag the one fine stage does not use leaves the regime rate alone
+    assert parse_args(["--fine-only", "--lr-stage1", "5e-4"]).lr == 1e-4
+    # --stage-polish and --lr-stage3 belong to the three-stage plan and are parsed for it;
+    # under --fine-only they change nothing
+    ignored = parse_args(
+        ["--fine-only", "--lr-stage3", "8e-5", "--stage-polish", "8000"]
+    )
+    assert (ignored.lr, ignored.stage_fine, ignored.stage_polish) == (
+        1e-4,
+        16_000,
+        8000,
+    )
+    assert [stage.iterations for stage in plan_stages(ignored)] == [16_000]
+    # a 4 000-step screen keeps its own audit cadence and the fine-only progress cadence
+    screen = parse_args(["--fine-only", "--max-iters", "4000", "--audit-every", "2000"])
+    assert (screen.max_iters, screen.audit_every, screen.progress_every) == (
+        4000,
+        2000,
+        4000,
+    )
+    assert [stage.iterations for stage in plan_stages(screen)] == [4000]
     # --smoke still wins over everything
     smoke = parse_args(["--smoke", "--fine-only"])
-    assert (smoke.audit_every, smoke.points_per_slab, smoke.max_iters) == (40, 64, 10)
+    assert (
+        smoke.audit_every,
+        smoke.progress_every,
+        smoke.points_per_slab,
+        smoke.max_iters,
+    ) == (40, 20, 64, 10)

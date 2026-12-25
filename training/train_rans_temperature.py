@@ -59,23 +59,19 @@ FLOOR_MOMENTUM_Z = 1.5
 FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
 FLOOR_SLAB_FLUX = 0.75
-FINE_ONLY_ETA_FLOORS = (3e-5, 2.5e-5)
-"""Cosine floors for the two --fine-only stages: the defaults 2e-4 -> 3e-5 and 5e-5 -> 2.5e-5
-(the ft1_calib screen ran 3e-4 / 1.2e-4 with the same floors; the floor binds at 5e-5, so the
-polish cosine decays 2x, not 4x). The default 5 % of the stage rate would take the second stage
-to 6e-6, the dead tail gen 1 ended in."""
 FINE_ONLY_LR = (
-    2e-4  # first fine stage rate; 3e-4 was the ft1 screen's, see warm_start_defaults
+    1e-4  # the one --fine-only stage rate. ft4 ran 2e-4 -> 3e-5 then a 1e-4 reheat at the
+    # 8 000-step boundary, which cost a +44 % loss spike; one smooth cosine from the ft4 field
+    # needs no reheat and no balancer reset
 )
-FINE_ONLY_LR_STAGE3 = (
-    5e-5  # last fine stage rate: the polish stage doubled the single-window leak
+FINE_ONLY_ETA_MIN = 1.5e-5  # the plain 5 % floor would end the cosine at 5e-6, the dead tail gen 1 ended in
+FINE_ONLY_STEPS = 16_000  # the one fine stage's length
+FINE_ONLY_AUDIT_EVERY = 4_000  # audits at 4 000, 8 000, 12 000 and the end
+FINE_ONLY_PROGRESS_EVERY = (
+    4_000  # progress figures on the audit cadence: they are drawn only
 )
-# in all three calibration screens (ft1 3.42 -> 4.69 %, ft2 4.98 -> 8.77 %, ft3 4.30 -> 8.04 %)
-# at 1e-4 over 2 000 steps; starting the 8 000-step polish stage at 5e-5 halves the jump from
-# stage 1's 3e-5 floor (3.3x -> 1.7x) so the long run has a gentler second stage
-FINE_ONLY_STAGE_FINE = 8_000  # steps of the first fine stage
-FINE_ONLY_STAGE_POLISH = 8_000  # steps of the second fine stage
-FINE_ONLY_AUDIT_EVERY = 8_000  # one audit per stage boundary
+# when iteration % progress_every == 0, so the 5 000 default leaves a 4 000-step screen with no
+# progress figure at all -- and the ghost cold lobes are read off that figure
 """The validated --fine-only regime. They are defaults, not constants: any CLI flag wins."""
 
 
@@ -180,15 +176,16 @@ class RunConfig:
     stage_coarse: int = 12_000
     stage_fine: int = 12_000
     stage_polish: int = 12_000
-    # --fine-only: two fine stages with RAR and no coarse spin-up (the warm-start schedule).
-    # Lengths come from stage_fine and stage_polish, rates from lr and lr_stage3.
+    # --fine-only: one fine stage, no RAR, no coarse spin-up (the warm-start schedule).
+    # The length comes from stage_fine and the rate from lr; stage_polish and lr_stage3 belong
+    # to the three-stage plan.
     fine_only: bool = False
     # Viscosity floor. Zero: the target equation is the one with 1/Re_0. Raise it only on a
     # measurement, and expect it to show up in run_config.json.
     nu_floor: float = 0.0
-    # RAR: on every stage whose Stage.rar is True (stages 2 and 3 by default, both fine stages of a
-    # --fine-only run; never the coarse spin-up). 1 000 on the stage-local step gives 12 refreshes
-    # per 12k fine stage (8 per 8k stage).
+    # RAR: on every stage whose Stage.rar is True (stages 2 and 3 of the three-stage plan; never
+    # the coarse spin-up and never a --fine-only stage). 1 000 on the stage-local step gives 12
+    # refreshes per 12k fine stage.
     rar_every: int = 1_000
     # 16 000, not 100 000: the interior residual engine holds fifteen backward passes, measured at
     # ~2.8 GB per 1 000 points in float32, so a 100 000-point pool in one graph is 280 GB. Scored in
@@ -284,26 +281,27 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         "--stage-fine",
         type=int,
         default=None,
-        help="stage-2 length (default 12000; 8000 under --fine-only)",
+        help="stage-2 length (default 12000; 16000 is the one --fine-only stage)",
     )
     parser.add_argument(
         "--stage-polish",
         type=int,
         default=None,
-        help="last stage length (default 12000; 8000 under --fine-only)",
+        help="stage-3 length, three-stage plan only (default 12000; unused under --fine-only)",
     )
     parser.add_argument(
         "--audit-every",
         type=int,
         default=None,
-        help="audit cadence in steps (default 10000; 8000 under --fine-only)",
+        help="audit cadence in steps (default 10000; 4000 under --fine-only)",
     )
     parser.add_argument(
         "--fine-only",
         action="store_true",
         help=(
-            "two fine stages with RAR, no coarse spin-up (the warm-start schedule): default "
-            "8000 + 8000 steps at 2e-4 then 5e-5, audit every 8000 steps"
+            "one fine stage with no refinement and no coarse spin-up (the warm-start "
+            "schedule): default 16000 steps at 1e-4 with a cosine to 1.5e-5, audit and "
+            "progress every 4000 steps"
         ),
     )
     parser.add_argument(
@@ -395,14 +393,7 @@ def parse_args(argv: Sequence[str]) -> RunConfig:
         cfg = replace(cfg, fine_only=True)
     explicit = frozenset(
         name
-        for name in (
-            "lr",
-            "lr_stage1",
-            "lr_stage3",
-            "stage_fine",
-            "stage_polish",
-            "audit_every",
-        )
+        for name in ("lr", "stage_fine", "audit_every")
         if getattr(args, name) is not None
     )
     cfg = warm_start_defaults(cfg, explicit)
@@ -4383,18 +4374,21 @@ def stage_points(cfg: RunConfig) -> Tuple[SampleConfig, SampleConfig]:
 
 
 def plan_stages(cfg: RunConfig) -> List[Stage]:
-    """The steady stages: coarse spin-up, fine resolution, fine polish -- or two fine stages.
+    """The steady stages: coarse spin-up, fine resolution, fine polish -- or one fine stage.
 
     Default (``fine_only=False``):
       stage 1  ``stage_coarse`` steps at ``lr_stage1``  COARSE  no RAR
       stage 2  ``stage_fine``   steps at ``lr``         FINE    RAR every ``rar_every``
       stage 3  ``stage_polish`` steps at ``lr_stage3``  FINE    RAR every ``rar_every``
       every stage's cosine ends at 5 % of its rate (``eta_min=None``).
-    Warm start (``fine_only=True``, ``--fine-only``): no coarse spin-up; two fine stages with RAR,
-    ``stage_fine`` at ``lr`` (cosine floor 3e-5) and ``stage_polish`` at ``lr_stage3`` (floor
-    2.5e-5), each clamped to ``<= stage.lr`` so a tiny ``--lr`` cannot make the cosine ramp up. A
-    warm start starts from a developed field: the coarse budget has nothing to spin up and the
-    8e-4 opening rate is 8x the rate the field converged at.
+    Warm start (``fine_only=True``, ``--fine-only``): no coarse spin-up, one fine stage of
+    ``stage_fine`` steps at ``lr`` with a cosine to ``FINE_ONLY_ETA_MIN`` (clamped to ``<= lr``
+    so a tiny ``--lr`` cannot make the cosine ramp up) and no residual refinement. A warm start
+    starts from a developed field: the coarse budget has nothing to spin up and the 8e-4 opening
+    rate is 8x the rate the field converged at. RAR stays off here: in ft4 the 1 320 persistent
+    anchors collected on the 0.12 m shut-pane rind and L_continuity rose 3.12e-3 -> 9.54e-3 by
+    step 12 000, while ``sample_interior`` already draws jet, door, aperture-edge and bulk
+    strata fresh every step.
 
     All three train the same steady PDE on the same parameter distribution: there is no time
     window, no replay and no stage branch anywhere in the forward pass. Every stage is
@@ -4405,15 +4399,12 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
     """
     coarse, fine = stage_points(cfg)
     if cfg.fine_only:
-        labels = ["fine warm-start", "fine polish"]
-        lengths = [cfg.stage_fine, cfg.stage_polish]
-        lrs = [cfg.lr, cfg.lr_stage3]
-        points = [fine, fine]
-        uses_rar = [True, True]
-        eta_mins: List[float | None] = [
-            min(cfg.lr, max(cfg.lr * 0.05, FINE_ONLY_ETA_FLOORS[0])),
-            min(cfg.lr_stage3, max(cfg.lr_stage3 * 0.05, FINE_ONLY_ETA_FLOORS[1])),
-        ]
+        labels = ["fine warm-start"]
+        lengths = [cfg.stage_fine]
+        lrs = [cfg.lr]
+        points = [fine]
+        uses_rar = [False]
+        eta_mins: List[float | None] = [min(float(cfg.lr), FINE_ONLY_ETA_MIN)]
     else:
         labels = ["coarse spin-up", "fine resolution", "fine polish"]
         lengths = [cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish]
@@ -4444,13 +4435,13 @@ def max_iters_notice(cfg: RunConfig) -> str | None:
     """Warning text when ``max_iters`` overrides every stage length, else None.
 
     ``plan_stages`` sets every stage to ``cfg.max_iters``: passing ``--max-iters 8000`` turns the
-    configured 12 000 x 3 = 36 000 steps into 3 x 8 000 = 24 000 (2 x 8 000 = 16 000 with
+    configured 12 000 x 3 = 36 000 steps into 3 x 8 000 = 24 000 (1 x 8 000 = 8 000 with
     ``--fine-only``) with nothing else on the log line saying so.
     """
     if cfg.max_iters <= 0:
         return None
     planned = (
-        (cfg.stage_fine, cfg.stage_polish)
+        (cfg.stage_fine,)
         if cfg.fine_only
         else (cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish)
     )
@@ -4468,7 +4459,7 @@ def validate_resume_schedule(
 
     main() builds plan_stages(cfg) from the CLI and only then loads the checkpoint, so every
     schedule field the resumed stages are built from comes from this command, not from the run.
-    Resuming a finished 2-stage --fine-only run (stage_index = 2) without --fine-only plans 3
+    Resuming a finished 1-stage --fine-only run (stage_index = 1) without --fine-only plans 3
     stages and runs an unplanned 12 000-step Stage 3; resuming a 3-stage Stage-2 checkpoint with
     --fine-only plans 2 stages, skips both and exits after zero steps; and resuming any run without
     repeating its flags rebuilds the stage lengths (a new T_max under a stage already under way),
@@ -4488,15 +4479,18 @@ def validate_resume_schedule(
     checked: List[Tuple[str, type]] = [
         ("tag", str),
         ("stage_fine", int),
-        ("stage_polish", int),
         ("max_iters", int),
         ("lr", float),
-        ("lr_stage3", float),
         ("points_per_slab", int),
     ]
     if not saved_fine_only:
-        # the coarse stage and its rate exist only in the three-stage plan
-        checked += [("stage_coarse", int), ("lr_stage1", float)]
+        # the coarse stage, the polish stage and their rates exist only in the three-stage plan
+        checked += [
+            ("stage_coarse", int),
+            ("stage_polish", int),
+            ("lr_stage1", float),
+            ("lr_stage3", float),
+        ]
     mismatches: List[str] = []
     for key, convert in checked:
         if key not in saved_config:
@@ -4522,29 +4516,25 @@ def warm_start_defaults(cfg: RunConfig, explicit: FrozenSet[str]) -> RunConfig:
     """Give a --fine-only run the validated warm-start numbers for every field the CLI left alone.
 
     ``explicit`` holds the argparse destinations that were actually passed (``getattr(args, name)
-    is not None``), so `--fine-only --lr 3e-4` keeps its rate (`--fine-only --lr-stage3 8e-5`
-    keeps 8e-5 while still taking the regime's lr) and a bare `--fine-only` gets the regime the
-    4 000-step screen validated: two 8 000-step stages at 2e-4 then 5e-5 (cosine floors 3e-5 /
-    2.5e-5, FINE_ONLY_ETA_FLOORS) with an audit at each stage boundary, and the slab at 1 024
-    points per plane per mu vector. A from-scratch run (``fine_only`` False) is returned unchanged:
-    its 3 x 12 000 plan at 8e-4 / 3e-4 / 8e-5 is the schedule the 36 000-step reference run used.
-    `--max-iters` still overrides both lengths; `--smoke` still overrides everything.
+    is not None``), so `--fine-only --lr 3e-4` keeps its rate and a bare `--fine-only` gets the
+    regime the fifth screen validated: one 16 000-step stage at 1e-4 with a cosine floor of
+    1.5e-5 (FINE_ONLY_ETA_MIN), an audit and a progress figure every 4 000 steps, and the slab
+    at 1 024 points per plane per mu vector. A from-scratch run (``fine_only`` False) is returned
+    unchanged: its 3 x 12 000 plan at 8e-4 / 3e-4 / 8e-5 is the schedule the 36 000-step
+    reference run used. `--max-iters` still overrides the length; `--smoke` still overrides
+    everything.
     """
     if not cfg.fine_only:
         return cfg
-    # Split by the flag that actually sets each field: --lr sets all three rates in parse_args,
-    # and --lr-stage3 / --lr-stage1 override one of them afterwards. So a given "lr" means the
-    # caller already chose the rates, and a given "lr_stage3" alone must keep the regime's lr.
     if "lr" not in explicit:
         cfg = replace(cfg, lr=FINE_ONLY_LR)
-    if not explicit & {"lr", "lr_stage3"}:
-        cfg = replace(cfg, lr_stage3=FINE_ONLY_LR_STAGE3)
     if "stage_fine" not in explicit:
-        cfg = replace(cfg, stage_fine=FINE_ONLY_STAGE_FINE)
-    if "stage_polish" not in explicit:
-        cfg = replace(cfg, stage_polish=FINE_ONLY_STAGE_POLISH)
+        cfg = replace(cfg, stage_fine=FINE_ONLY_STEPS)
     if "audit_every" not in explicit:
         cfg = replace(cfg, audit_every=FINE_ONLY_AUDIT_EVERY)
+    # progress_every has no CLI flag, so there is nothing to consult: set it unconditionally
+    # under --fine-only (the --smoke block in parse_args still overrides it to 20)
+    cfg = replace(cfg, progress_every=FINE_ONLY_PROGRESS_EVERY)
     return cfg
 
 
