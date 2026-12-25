@@ -643,7 +643,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "input is exactly the isothermal model and a shut room is exactly at rest. Velocity is "
             "zero on every wall by construction (a mask inside the forward pass). The temperature "
             "head is a bounded mixing fraction between &theta;<sub>room</sub> and "
-            "&theta;<sub>in</sub>, gated by the same quiescent envelope, and the temperature field "
+            "&theta;<sub>in</sub>, gated by the same quiescent envelope, multiplied by a "
+            "shut-inlet factor on the six apertures (0 on a pane with &mu;<sub>k</sub> = 0, 1 "
+            "everywhere else), so a shut window sits at &theta;<sub>room</sub> by construction, "
+            "and the temperature field "
             "feeds back into the vertical momentum through the Richardson number (buoyancy). "
             "Training uses only the STL geometry and the sampled conditions: no measured data "
             "enters the loss, and the audit measures internal physical consistency. The progress "
@@ -942,6 +945,17 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 ),
             ),
             (
+                "&delta;<sub>th</sub>",
+                (
+                    "0.05 m, ramp of the shut-inlet thermal gate "
+                    "(<code>INLET_THERMAL_DELTA_M</code>, equal to &delta;<sub>frame</sub>): "
+                    "a shut inlet holds &theta; = &theta;<sub>room</sub> within this distance "
+                    "of its aperture, while an open inlet is untouched &mdash; the ramp is "
+                    "never below the pane's own frame taper, so the 0.112 m mullion between "
+                    "two apertures does not gate an open window."
+                ),
+            ),
+            (
                 "&#8467;(x)",
                 (
                     "Wall mask <code>tanh(d<sub>wall</sub> / &delta;<sub>wall</sub>)</code>: 0 on "
@@ -1089,17 +1103,18 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "`--fine-only`",
                 (
-                    "Two fine stages with refinement and no coarse spin-up: "
-                    "<code>--stage-fine</code> steps at <code>--lr</code>, then "
-                    "<code>--stage-polish</code> steps at <code>--lr-stage3</code>. Its defaults "
-                    "are the validated warm-start regime &mdash; 8 000 + 8 000 steps at "
-                    "2 &times; 10<sup>&minus;4</sup> then 5 &times; 10<sup>&minus;5</sup>, "
-                    "cosine floors 3 &times; 10<sup>&minus;5</sup> and "
-                    "2.5 &times; 10<sup>&minus;5</sup> (<code>FINE_ONLY_ETA_FLOORS</code>), an "
-                    "audit every 8 000 steps &mdash; so "
+                    "One fine stage with no refinement and no coarse spin-up: "
+                    "<code>--stage-fine</code> steps at <code>--lr</code>, one cosine to "
+                    "&eta;<sub>min</sub> = 1.5 &times; 10<sup>&minus;5</sup>, an audit and "
+                    "a progress figure every 4 000 steps. Its defaults are the warm-start "
+                    "regime &mdash; 16 000 steps at 1 &times; 10<sup>&minus;4</sup> &mdash; so "
                     "<code>--warm-start &lt;checkpoint&gt; --fine-only</code> needs no numeric "
-                    "flag. It is the schedule a warm start uses, and <code>--resume</code> must "
-                    "repeat it to match the checkpoint."
+                    "flag. Persistent residual refinement is off in this stage because the "
+                    "interior sampler already draws jet, door, aperture-edge and bulk points "
+                    "fresh every step; on the fourth warm-start run the 1 320 persistent "
+                    "anchors collected on the 0.12 m shut-pane no-slip rind and the continuity "
+                    "residual tripled by step 12 000. It is the schedule a warm start uses, "
+                    "and <code>--resume</code> must repeat it to match the checkpoint."
                 ),
             ),
             (
@@ -1114,7 +1129,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "`--audit-every`",
                 (
-                    "Steps between audits (default 10 000, 8 000 under <code>--fine-only</code>): "
+                    "Steps between audits (default 10 000, 4 000 under <code>--fine-only</code>): "
                     "set it to the stage length so every stage boundary writes one."
                 ),
             ),
@@ -1139,7 +1154,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "velocity: Dirichlet inflow along n<sub>in</sub> at the speed of equation 7, "
                     "tangential target 0, at full speed in every stage; temperature: the blend of "
                     "equation 8 (full &theta;<sub>in</sub> in the open core, &theta;<sub>room</sub> "
-                    "on the sash and when the window is shut)."
+                    "on the sash and when the window is shut). On a shut window the temperature is "
+                    "structural, not a residual: the same inlet gate that makes the pane a wall "
+                    "multiplies (&theta; &minus; &theta;<sub>room</sub>), so it is exactly "
+                    "&theta;<sub>room</sub> on and in front of the pane."
                 ),
             ),
             (
@@ -1175,14 +1193,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "residual-based refinement refresh every 1 000 steps; stage 3: 12 000 steps at "
                     "8 &times; 10<sup>&minus;5</sup>, full budget with the same refresh. Each "
                     "cosine ends at 5 % of its stage rate unless <code>Stage.eta_min</code> sets a "
-                    "floor. <code>--fine-only</code> drops the coarse stage and runs two fine "
-                    "stages with refinement, by default 8 000 steps at "
-                    "2 &times; 10<sup>&minus;4</sup> (cosine floor 3 &times; 10<sup>&minus;5</sup>) "
-                    "then 8 000 steps at 5 &times; 10<sup>&minus;5</sup> (floor "
-                    "2.5 &times; 10<sup>&minus;5</sup>, halved from 10<sup>&minus;4</sup> after "
-                    "the third screen showed a 2 000-step polish stage doubling the single-window "
-                    "shut inflow), an audit at each stage boundary; that is "
-                    "the schedule a warm start uses and the defaults <code>--fine-only</code> "
+                    "floor. <code>--fine-only</code> drops the coarse stage and runs one fine "
+                    "stage with no refinement: 16 000 steps at 1 &times; "
+                    "10<sup>&minus;4</sup> with a cosine floor of 1.5 &times; "
+                    "10<sup>&minus;5</sup> and an audit every 4 000 steps; that is the "
+                    "schedule a warm start uses and the defaults <code>--fine-only</code> "
                     "carries. All "
                     "stages train the same steady PDE on the same parameter distribution and "
                     "share one Adam; only the learning rate, the point budget and the balancer "
@@ -1250,15 +1265,27 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "falls only as 1/M, which the balancer then has to work around."
             ),
             (
-                "The interior continuity residual and the open-pane velocity boundary residual "
-                "are both divided by the row's mean opening (&mu;<sub>mean</sub>, floor 0.10) "
-                "rather than by its widest window: room mean speed follows total inflow, and "
-                "dividing the two terms differently left the boundary 4-9&times; weaker than "
-                "continuity on the sparse rows. An open pane's divisor carries a further "
-                "1/&radic;(N<sub>open</sub>/6) so the six-pane average does not dilute a "
-                "single-window row; a shut pane is sealed structurally by the wall mask "
+                "The interior continuity residual is divided by the row's mean opening "
+                "(&mu;<sub>mean</sub>) clamped to [0.25, 0.50] over 0.50, so every row at or "
+                "above &mu;<sub>mean</sub> 0.50 carries unit weight and a sparse row is "
+                "boosted at most 4&times; (0.10 gave a single-window row 25&times; and took "
+                "58.8 % of the continuity loss). The mass-balance residuals use the same "
+                "upper clamp on q<sub>in</sub>/q<sub>ref</sub> with their own floors (0.08 and "
+                "0.15), so a row at &mu; = 1.0 is not divided down either. The open-pane "
+                "velocity boundary residual is divided by the row's widest opening "
+                "(&mu;<sub>max</sub>) clamped to [0.10, 0.50] over 0.50 times "
+                "&radic;(N<sub>open</sub>/6): an open pane's target speed scales with its own "
+                "&mu;<sub>k</sub>, so a fixed relative error carries the same boundary loss "
+                "(1/4 of the unit reference weight) on every open count and every opening up "
+                "to 0.50. A shut pane is sealed structurally by the wall mask "
                 "(&mu;<sub>k</sub> = 0 &rarr; &#8467; = 0), so its velocity residual is "
-                "identically zero and carries no weight."
+                "identically zero, and the same gate multiplies (&theta; &minus; "
+                "&theta;<sub>room</sub>) over a 0.05 m ramp (&delta;<sub>th</sub>), so a shut "
+                "pane sits at room temperature instead of carrying a stagnant cold lobe the "
+                "energy equation has no diffusivity to remove. With a shut pane's thermal "
+                "residual therefore exactly zero, the window temperature residual is divided "
+                "by &radic;(N<sub>open</sub>/6) alone, the same row parity as the velocity "
+                "BC."
             ),
         ),
     ),
