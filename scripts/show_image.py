@@ -12,7 +12,9 @@ once per cell (~18 px), so it looks pixelated by construction.
     .venv/bin/python scripts/show_image.py plot.png --width 60
     .venv/bin/python scripts/show_image.py plot.png --image-protocol kitty
 
-A 1980x660 figure at the default width is 120 columns x 20 rows: the whole picture, no scrolling.
+By default the picture is drawn at ``DEFAULT_SCALE`` of the width the terminal fits -- 60 % of it, so
+a 1980x660 figure in a 122-column terminal is 72 columns x 12 rows rather than filling the window.
+``--width`` states the columns outright and is only clamped to what fits.
 """
 
 from __future__ import annotations
@@ -30,6 +32,14 @@ from PIL import Image
 UPPER_HALF = "\u2580"
 RESET = "\x1b[0m"
 SPACE = " "
+
+DEFAULT_SCALE = 0.6
+"""Fraction of the terminal's usable width the default drawing occupies.
+
+The full width is the most that fits without wrapping, not the most that reads well: a figure that
+wide fills the window, so every new picture scrolls the previous one away and the log line above it
+out of view. 60 % leaves the neighbouring output on screen. An explicit ``--width`` is not scaled.
+"""
 
 
 def colour_mode(requested: str | None = None) -> str:
@@ -119,15 +129,18 @@ def render(
 
 
 def terminal_width(requested: int | None = None, margin: int = 2) -> int:
-    """The width to draw at: what fits, never more.
+    """The width to draw at: ``DEFAULT_SCALE`` of what fits, and never more than fits.
 
     A picture wider than the terminal does not shrink -- the terminal wraps every row, which shears
     the image into an unreadable diagonal. Measured: a 1980-pixel figure drawn at 110 columns into an
-    80-column terminal was exactly that.
+    80-column terminal was exactly that. ``requested`` is used as given, clamped to that same limit,
+    so an explicit width can be anything that fits; it is not scaled.
     """
     columns = shutil.get_terminal_size(fallback=(110, 40)).columns
     limit = max(20, columns - margin)
-    return limit if requested is None else max(20, min(int(requested), limit))
+    if requested is None:
+        return max(20, round(limit * DEFAULT_SCALE))
+    return max(20, min(int(requested), limit))
 
 
 def image_protocol(requested: str | None = None) -> str:
@@ -269,7 +282,7 @@ def main(argv: list[str] | None = None) -> int:
         "--width",
         type=int,
         default=None,
-        help="terminal columns (default: what the terminal fits)",
+        help="terminal columns (default: 60 % of what the terminal fits)",
     )
     parser.add_argument(
         "--panels",

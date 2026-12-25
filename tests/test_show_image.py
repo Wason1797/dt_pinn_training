@@ -80,8 +80,9 @@ def test_a_figure_wider_than_the_terminal_is_clamped(monkeypatch):
         "shutil.get_terminal_size",
         lambda fallback=(110, 40): os.terminal_size((80, 40)),
     )
-    assert terminal_width() == 78
+    assert terminal_width() == 47, "the default is 60 % of the 78 columns that fit"
     assert terminal_width(200) == 78, "asking for more than fits must not wrap"
+    assert terminal_width(60) == 60, "an explicit width is used as given, never scaled"
 
 
 def test_the_calibration_probe_has_the_geometry_it_promises():
@@ -168,7 +169,9 @@ def test_the_cli_sends_the_kitty_payload_when_the_terminal_is_rex(
     with redirect_stdout(out):
         assert main([str(path)]) == 0
     written = out.getvalue()
-    assert "\x1b_Ga=T,f=100,c=98,q=2" in written
+    assert "\x1b_Ga=T,f=100,c=59,q=2" in written, (
+        "98 columns fit, the default draws 60 % of them"
+    )
     assert UPPER_HALF not in written, (
         "no block fallback when a graphics protocol is available"
     )
