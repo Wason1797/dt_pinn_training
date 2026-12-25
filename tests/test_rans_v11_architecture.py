@@ -32,9 +32,9 @@ def test_the_frequencies_are_a_fixed_seeded_two_band_gaussian_buffer():
     assert net.frequencies.shape == (3, 128)
     first, second = net.frequencies[:, :64], net.frequencies[:, 64:]
     assert float(first.std()) == pytest.approx(1.0, rel=0.25)
-    assert float(second.std()) == pytest.approx(4.0, rel=0.25)
+    assert float(second.std()) == pytest.approx(2.0, rel=0.25)
     assert torch.equal(FourierMLP(seed=0).frequencies, net.frequencies)
-    assert net.fourier_scales == (1.0, 4.0)
+    assert net.fourier_scales == (1.0, 2.0)
 
 
 def test_the_trunk_has_no_trainable_activation_slopes():
@@ -53,7 +53,7 @@ def test_scales_must_be_positive_and_split_the_feature_budget():
 def test_run_config_defaults_are_the_v11_architecture_and_one_chunk():
     cfg = RunConfig()
     assert (cfg.n_f, cfg.width, cfg.layers) == (128, 320, 5)
-    assert cfg.fourier_scales == (1.0, 4.0)
+    assert cfg.fourier_scales == (1.0, 2.0)
     assert cfg.interior_chunks == 1
     assert not hasattr(cfg, "fourier_spatial")
 

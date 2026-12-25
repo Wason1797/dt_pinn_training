@@ -631,7 +631,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "The network is the v11 architecture "
             "(<code>fourier_mlp_v11_steady_msrff</code>): a fixed, seeded, two-band Gaussian "
             "random Fourier feature lift (<code>n_f</code> = 128 frequencies, standard deviations "
-            "1.0 and 4.0, a non-trainable buffer in the state dict, so the lift cannot shrink "
+            "1.0 and 2.0, a non-trainable buffer in the state dict, so the lift cannot shrink "
             "away), the six opening fractions appended raw (encoded width 2&middot;128 + 6 = 262) "
             "and a trunk of five 320-wide SiLU layers, 636 169 trainable parameters. The velocity "
             "is the v7 buoyancy/pressure ansatz: "
@@ -708,7 +708,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "<code>(3, 128)</code>), "
             "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code> = 128, "
             "<code>width</code> = 320, <code>layers</code> = 5, "
-            "<code>fourier_scales</code> = [1.0, 4.0], "
+            "<code>fourier_scales</code> = [1.0, 2.0], "
             "<code>in_features</code> = 11, "
             "<code>out_features</code> = 5), <code>mask</code> (distance volume, origin, "
             "spacing, dims, delta_wall, sealed_low, sealed_high, inlet_low, inlet_high), "
@@ -721,7 +721,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "<code>stage_step</code>, <code>iteration</code>, <code>optimiser</code>, "
             "<code>balancer_weights</code>, <code>history</code>. The run manifest carries "
             "<code>network</code> (model_arch, n_f 128, width 320, layers 5, "
-            "fourier_scales [1.0, 4.0]) and the room's scales. It is a resume "
+            "fourier_scales [1.0, 2.0]) and the room's scales. It is a resume "
             "file, not a serving file."
         ),
         equations=(

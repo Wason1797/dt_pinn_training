@@ -116,9 +116,14 @@ class RunConfig:
     )
     layers: int = 5
     # Fixed two-band Gaussian random Fourier features: sigma 1.0 carries the bulk circulation,
-    # sigma 4.0 the inlet jets, the door throat and the vertical shear across dz~ = 0.405.
+    # sigma 2.0 the inlet jets, the door throat and the vertical shear across dz~ = 0.405. The
+    # upper band was 4.0 through ft6: the ft6_calib field beat v7 on macro-scale FD divergence
+    # (0.4027 against 0.4362) while the pointwise AD audit A4 sat at 0.4414 against 0.3617, the
+    # signature of grid-scale derivative ringing in the fixed sigma 4.0 band. Only a
+    # from-scratch run can pay for the lower band: every earlier v11 checkpoint was lifted at
+    # 4.0 and warm_start_from refuses a different tuple by name.
     # A trainable uniform [-3, 3] lift was free to shrink every active frequency to zero.
-    fourier_scales: Tuple[float, ...] = (1.0, 4.0)
+    fourier_scales: Tuple[float, ...] = (1.0, 2.0)
     # sampling (these are the STAGE 2-3 budgets; plan_stages builds stage 1 at the spec's coarse budget)
     batch_mu: int = 8  # parameter vectors per step
     # 10 250 points in ONE graph: 10 000 measured at 19.9 GB peak and 3.98 s/step on a 32 GB machine
@@ -2602,7 +2607,7 @@ v11_steady_msrff: (N, 11) -> (N, 5), steady. Column 3 is no longer a time: the i
 ``p = pressure(h) + q_gate(mu) * dtheta_in * buoy[:, 3:4]``,
 ``theta = theta_room + dtheta_in * q_gate(mu) * sigmoid(temperature(...))``) on the v10 engine:
 a fixed (non-trainable) two-band Gaussian random Fourier feature matrix (n_f = 128, sigmas 1.0 and
-4.0, a buffer in the state dict) and a 5 x 320 SiLU trunk, 636 169 trainable parameters. There is
+2.0, a buffer in the state dict) and a 5 x 320 SiLU trunk, 636 169 trainable parameters. There is
 no time coordinate, no initial condition, no potential-flow basis and no causal time weighting:
 the interior PDE is the steady one. The velocity head uses the default Linear init (v9/v10 zeroed
 it because u_pot carried the base flow, which no longer exists); only the temperature and buoyancy
@@ -2626,7 +2631,7 @@ class FourierMLP(nn.Module):
         n_f: int = 128,
         width: int = 320,
         layers: int = 5,
-        fourier_scales: Tuple[float, ...] = (1.0, 4.0),
+        fourier_scales: Tuple[float, ...] = (1.0, 2.0),
         seed: int = 0,
     ) -> None:
         super().__init__()
