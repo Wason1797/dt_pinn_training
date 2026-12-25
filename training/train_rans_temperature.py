@@ -183,9 +183,10 @@ class RunConfig:
     # Viscosity floor. Zero: the target equation is the one with 1/Re_0. Raise it only on a
     # measurement, and expect it to show up in run_config.json.
     nu_floor: float = 0.0
-    # RAR: on every stage whose Stage.rar is True (stages 2 and 3 of the three-stage plan; never
-    # the coarse spin-up and never a --fine-only stage). 1 000 on the stage-local step gives 12
-    # refreshes per 12k fine stage.
+    # RAR: on every stage whose Stage.rar is True -- no shipped stage sets it: the three-stage
+    # plan runs every stage without refinement (the from-scratch parent's 1 320 persistent anchors
+    # collected on the 0.12 m shut-pane rind and tripled L_continuity) and --fine-only never uses
+    # it either. 1 000 on the stage-local step would give 12 refreshes per 12k fine stage.
     rar_every: int = 1_000
     # 16 000, not 100 000: the interior residual engine holds fifteen backward passes, measured at
     # ~2.8 GB per 1 000 points in float32, so a 100 000-point pool in one graph is 280 GB. Scored in
@@ -4518,9 +4519,15 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
 
     Default (``fine_only=False``):
       stage 1  ``stage_coarse`` steps at ``lr_stage1``  COARSE  no RAR
-      stage 2  ``stage_fine``   steps at ``lr``         FINE    RAR every ``rar_every``
-      stage 3  ``stage_polish`` steps at ``lr_stage3``  FINE    RAR every ``rar_every``
+      stage 2  ``stage_fine``   steps at ``lr``         FINE    no RAR
+      stage 3  ``stage_polish`` steps at ``lr_stage3``  FINE    no RAR
       every stage's cosine ends at 5 % of its rate (``eta_min=None``).
+
+    No shipped stage uses persistent residual refinement. The from-scratch parent run collected
+    1 320 persistent anchors on the 0.12 m shut-pane rind while ``L_continuity`` tripled
+    (3.12e-3 -> 9.54e-3) by step 12 000 and A4 stayed at 0.5466; the two warm-start screens that
+    ran without RAR reached A4 0.4414 and 0.4471. ``Stage.rar`` and ``rar_every`` stay (a stage
+    may still ask for it); every stage ``plan_stages`` builds sets it False.
     Warm start (``fine_only=True``, ``--fine-only``): no coarse spin-up, one fine stage of
     ``stage_fine`` steps at ``lr`` with a cosine to ``FINE_ONLY_ETA_MIN`` (clamped to ``<= lr``
     so a tiny ``--lr`` cannot make the cosine ramp up) and no residual refinement. A warm start
@@ -4550,7 +4557,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
         lengths = [cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish]
         lrs = [cfg.lr_stage1, cfg.lr, cfg.lr_stage3]
         points = [coarse, fine, fine]
-        uses_rar = [False, True, True]
+        uses_rar = [False, False, False]
         eta_mins = [None, None, None]
     if cfg.max_iters > 0:
         lengths = [cfg.max_iters] * len(labels)

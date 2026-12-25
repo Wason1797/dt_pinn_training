@@ -613,14 +613,14 @@ def test_sample_parameters_covers_all_open_low_speed_and_partial_open_rows():
         assert any(row[row > 0].min() >= 0.15 for row in mu[partial]), seed
 
 
-def test_the_default_plan_keeps_rar_off_the_coarse_stage():
+def test_the_default_plan_runs_every_stage_without_rar():
     stages = plan_stages(RunConfig())
     assert [stage.label for stage in stages] == [
         "coarse spin-up",
         "fine resolution",
         "fine polish",
     ]
-    assert [stage.rar for stage in stages] == [False, True, True]
+    assert [stage.rar for stage in stages] == [False, False, False]
     assert all(stage.eta_min is None for stage in stages)
 
 
