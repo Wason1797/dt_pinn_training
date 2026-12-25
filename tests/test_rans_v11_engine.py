@@ -94,16 +94,18 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
     alpha_grad = torch.autograd.grad(
         alpha_eff.sum(), interior.coords, create_graph=False, retain_graph=True
     )[0].detach()
+    uvw_detached = interior.uvw.detach()
+    jac_detached = interior.jacobian.detach() if interior.jacobian is not None else None
     return {
         "momentum": mom / momentum_force_scale(features, scales),
         "continuity": continuity(interior) / interior_continuity_scale(features),
         "energy": energy_residual(
-            interior.uvw,
+            uvw_detached,
             interior.theta,
             interior.theta_room,
             interior.coords,
-            alpha_eff,
-            jac=interior.jacobian,
+            alpha_eff.detach(),
+            jac=jac_detached,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,

@@ -707,3 +707,18 @@ def test_the_interior_energy_residual_uses_the_wall_damped_diffusivity():
     assert torch.allclose(res["energy"], damped, atol=1e-12)
     # control: the pre-change closure is a different residual on this fixture
     assert not torch.allclose(damped, energy_with(module.EDDY_EPS_U), atol=1e-12)
+
+
+def test_the_energy_residual_does_not_backpropagate_into_the_velocity_heads():
+    """L_energy's gradient reaches the temperature head and nothing that writes uvw."""
+    module, model, mask, features, scales, stage = _energy_residual_fixture(
+        perturbed=True
+    )
+    res = module.interior_residuals(model, mask, features, scales, stage)
+    model.zero_grad(set_to_none=True)
+    res["energy"].pow(2).mean().backward()
+    for head in (model.velocity.weight, model.buoyancy_vel[-1].weight):
+        assert head.grad is None or float(head.grad.abs().max()) == 0.0
+    # presence control: the temperature head is still trained by this term
+    assert model.temperature[-1].weight.grad is not None
+    assert float(model.temperature[-1].weight.grad.abs().max()) > 0.0

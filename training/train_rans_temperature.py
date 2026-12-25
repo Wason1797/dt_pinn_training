@@ -4112,16 +4112,23 @@ def interior_residuals(
         )[0].detach()
     else:
         alpha_grad = torch.zeros_like(interior.coords)
+    # One-way thermal coupling: the energy residual's advection and divergence terms read the
+    # velocity field but do not train it. Measured on ft5_calib, L_energy's gradient into
+    # model.velocity.weight was 3.9e-4 against continuity's 1.4e-2 (2.8 %), so this is insulation
+    # from the airflow objective, not a fix. The trunk is shared, so the temperature head still
+    # moves the hidden layers that the velocity head reads.
+    uvw_detached = interior.uvw.detach()
+    jac_detached = interior.jacobian.detach() if interior.jacobian is not None else None
     return {
         "momentum": mom / force_scale,
         "continuity": continuity(interior) / interior_continuity_scale(features),
         "energy": energy_residual(
-            interior.uvw,
+            uvw_detached,
             interior.theta,
             interior.theta_room,
             interior.coords,
-            alpha_eff,
-            jac=interior.jacobian,
+            alpha_eff.detach(),
+            jac=jac_detached,
             grad_theta=interior.grad_theta,
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,
