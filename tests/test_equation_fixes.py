@@ -182,30 +182,22 @@ def test_momentum_force_scale_amplifies_low_speed_buoyancy():
     assert not scale.requires_grad
 
 
-def test_window_thermal_weights_give_open_and_closed_points_equal_50_percent():
-    drive = torch.zeros((3, 6, 2, 1), dtype=torch.float64)
-    drive[0, 0, :, :] = 0.3  # mixed row: 1 open window, 5 closed
-    drive[1, :, :, :] = 0.5  # all-open row -> weight 1.0
-    # row 2: all-closed row -> weight 1.0
-    weights = train_rans_temperature.balanced_window_weights(drive)
-    assert not weights.requires_grad
-    assert torch.isfinite(weights).all()
-    assert torch.allclose(weights[1], torch.ones_like(weights[1]))
-    assert torch.allclose(weights[2], torch.ones_like(weights[2]))
-    assert abs(float(weights.pow(2).mean()) - 1.0) < 1e-12
-
-    w_mixed = weights[0].reshape(-1, 1)
-    d_mixed = drive[0].reshape(-1, 1)
-    open_mask = (d_mixed > 0.0).to(torch.float64)
-    closed_mask = (d_mixed == 0.0).to(torch.float64)
-    loss_open = train_rans_temperature.scalar_losses(
-        {"windows_t": open_mask * w_mixed}
-    )["windows_t"]
-    loss_closed = train_rans_temperature.scalar_losses(
-        {"windows_t": closed_mask * w_mixed}
-    )["windows_t"]
-    assert abs(float(loss_open) - 0.5) < 1e-12
-    assert abs(float(loss_closed) - 0.5) < 1e-12
+def test_window_thermal_scale_holds_row_parity_across_open_counts():
+    """After the shut-inlet gate a shut pane's residual is exactly 0, so windows_t divides the
+    open panes by sqrt(open fraction): (N_open / 6) / scale^2 == 1 on every open count."""
+    module = train_rans_temperature
+    for count in (1, 2, 3, 6):
+        features = torch.zeros((1, 11), dtype=torch.float64)
+        features[0, 3 : 3 + count] = 0.3
+        scale = float(module.window_thermal_scale(features))
+        assert abs((count / 6.0) / scale**2 - 1.0) < 1e-9
+    shut = torch.zeros((1, 11), dtype=torch.float64)
+    assert torch.allclose(
+        module.window_thermal_scale(shut),
+        torch.ones((1, 1), dtype=torch.float64),
+        atol=1e-12,
+    )
+    assert not hasattr(module, "balanced_window_weights")
 
 
 def test_window_velocity_scale_uses_the_widest_opening_and_the_open_fraction():

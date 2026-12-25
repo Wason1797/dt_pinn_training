@@ -3291,25 +3291,6 @@ def window_thermal_residual(
     return theta - target
 
 
-def balanced_window_weights(drive: torch.Tensor) -> torch.Tensor:
-    """(B, W, M) or (B, W, M, 1) -> detached sqrt weights, 50/50 per mixed row."""
-    orig_shape = drive.shape
-    d = drive.squeeze(-1) if (drive.ndim == 4 and drive.shape[-1] == 1) else drive
-    if d.ndim != 3:
-        raise ValueError(f"Expected (B, W, M) or (B, W, M, 1), got {tuple(orig_shape)}")
-    is_open = (d > 0.0).to(d.dtype)
-    open_frac = is_open.mean(dim=(1, 2), keepdim=True)
-    closed_frac = 1.0 - open_frac
-    mixed = (open_frac > 0.0) & (closed_frac > 0.0)
-    w_mixed = torch.where(
-        d > 0.0,
-        0.5 / open_frac.clamp(min=1e-4),
-        0.5 / closed_frac.clamp(min=1e-4),
-    )
-    weight = torch.where(mixed, w_mixed, torch.ones_like(d))
-    return weight.sqrt().reshape(orig_shape).detach()
-
-
 # ---------------------------------------------------------------------------
 # Losses, balancing and one step (Phase 6)
 # ---------------------------------------------------------------------------
@@ -3988,6 +3969,27 @@ def window_velocity_scale(features: torch.Tensor) -> torch.Tensor:
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
+def window_thermal_scale(features: torch.Tensor) -> torch.Tensor:
+    """(N, 1) detached row-parity divisor for the window thermal residual: sqrt(open fraction).
+
+    The shut-inlet thermal gate makes a shut pane's residual exactly zero, so the 50/50
+    balanced weights of ft3-ft4 (which split a mixed row's weight between its open and shut
+    panes) only halved the open panes: a single-window row carried 0.5x its all-open share.
+    Dividing by sqrt(open fraction) restores the row parity window_velocity_scale carries for
+    the velocity BC: (N_open / 6) / scale^2 == 1. The all-shut anchor (mu_max == 0) returns 1.0.
+    """
+    mu_block = features[:, 3:9]
+    mu_max = mu_block.amax(dim=1, keepdim=True)
+    open_fraction = (
+        (mu_block > 0.0)
+        .to(features.dtype)
+        .mean(dim=1, keepdim=True)
+        .clamp(min=1.0 / 6.0)
+    )
+    scale = open_fraction.sqrt()
+    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
+
+
 def mass_balance_scale(
     q_ratio: torch.Tensor, active: torch.Tensor, floor: float
 ) -> torch.Tensor:
@@ -4205,15 +4207,12 @@ def boundary_residuals(
     ) / window_velocity_scale(window_rows)
     theta_in_win = batch.windows[..., 9].reshape(-1, 1)
     theta_room_win = batch.windows[..., 10].reshape(-1, 1)
-    win_t_weights = balanced_window_weights(
-        drive.reshape(batch_mu, n_windows, per_window, 1)
-    ).reshape(-1, 1)
-    residuals["windows_t"] = (
-        window_thermal_residual(
-            window_field.theta, drive, theta_in_win, theta_room_win, frame
-        )
-        * win_t_weights
-    )
+    # A shut pane's thermal residual is exactly zero through the shut-inlet gate, so the term
+    # keeps row parity with / sqrt(open fraction) instead of the 50/50 open/shut split that
+    # halved a mixed row's open panes (window_thermal_scale).
+    residuals["windows_t"] = window_thermal_residual(
+        window_field.theta, drive, theta_in_win, theta_room_win, frame
+    ) / window_thermal_scale(window_rows)
 
     n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
     door_field = evaluate(
