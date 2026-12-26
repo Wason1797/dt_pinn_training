@@ -99,6 +99,7 @@ OPERATORS = {
     "approx": "≈",
     "pm": "±",
     "sum": "∑",
+    "prod": "∏",
     "langle": "⟨",
     "rangle": "⟩",
 }
@@ -628,12 +629,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "the inlet and room temperatures to the steady velocity, pressure and temperature "
             "fields. There is no time coordinate: the model is the equilibrium field of one "
             "opening/temperature combination, and the transient is left to the scalar model. "
-            "The network is the v11 architecture "
-            "(<code>fourier_mlp_v11_steady_msrff</code>): a fixed, seeded, two-band Gaussian "
+            "The network is the v12 architecture "
+            "(<code>fourier_mlp_v12_steady_msrff</code>): a fixed, seeded, two-band Gaussian "
             "random Fourier feature lift (<code>n_f</code> = 128 frequencies, standard deviations "
             "1.0 and 2.0, a non-trainable buffer in the state dict, so the lift cannot shrink "
             "away), the six opening fractions appended raw (encoded width 2&middot;128 + 6 = 262) "
-            "and a trunk of five 320-wide SiLU layers, 636 169 trainable parameters. The velocity "
+            "and a trunk of five 320-wide SiLU layers; 628 622 trainable parameters, the "
+            "temperature head reading the lift directly (270 inputs) instead of the trunk. "
+            "The velocity "
             "is the v7 buoyancy/pressure ansatz: "
             "<code>u&#771; = &psi;(&mu;) &#8467;(x) (u<sub>raw</sub> + &Delta;&theta;<sub>in</sub> "
             "b<sub>u</sub>)</code> and "
@@ -643,8 +646,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "input is exactly the isothermal model and a shut room is exactly at rest. Velocity is "
             "zero on every wall by construction (a mask inside the forward pass). The temperature "
             "head is a bounded mixing fraction between &theta;<sub>room</sub> and "
-            "&theta;<sub>in</sub>, gated by the same quiescent envelope, so a shut room sits at "
-            "&theta;<sub>room</sub> exactly, and the temperature field "
+            "&theta;<sub>in</sub>: one mixing logit per window, each gated by that window's own "
+            "shut factor, combined as 1 - &prod;<sub>k</sub> (1 - &mu;<sub>gate,k</sub> "
+            "&sigma;(z<sub>k</sub>)) (equation 9), so a shut window contributes exactly zero "
+            "everywhere, and the quiescent envelope sends a shut room to &theta;<sub>room</sub> "
+            "exactly. The temperature field "
             "feeds back into the vertical momentum through the Richardson number (buoyancy). "
             "Training uses only the STL geometry and the sampled conditions: no measured data "
             "enters the loss, and the audit measures internal physical consistency. The progress "
@@ -673,11 +679,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Command(
                 "uv run python training/train_rans_temperature.py --warm-start "
                 "outputs/<date>/<tag>/model_final.pth",
-                "Seed the weights from another v11 thermal checkpoint "
-                "(fourier_mlp_v11_steady_msrff) is the only accepted source: the network has "
-                "a fixed Fourier lift, an 11-column input and a SiLU trunk, and an earlier "
-                "weight set does not fit that shape (the frequency matrix is a buffer). Fresh "
-                "optimiser, stage 1.",
+                "Seed the weights from another v12 thermal checkpoint "
+                "(fourier_mlp_v12_steady_msrff) is the only accepted source: the network has "
+                "a fixed Fourier lift, an 11-column input, a SiLU trunk and a six-channel "
+                "thermal head, and an earlier weight set does not fit that shape (the frequency "
+                "matrix is a buffer). Fresh optimiser, stage 1.",
             ),
         ),
         inputs=(
@@ -701,7 +707,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>fourier_mlp_v11_steady_msrff</code>. Keys: <code>model</code> (state dict, "
+            "<code>fourier_mlp_v12_steady_msrff</code>. Keys: <code>model</code> (state dict, "
             "including the fixed <code>frequencies</code> buffer of shape "
             "<code>(3, 128)</code>), "
             "<code>model_arch</code>, <code>model_shape</code> (<code>n_f</code> = 128, "
@@ -790,10 +796,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\gamma_k = \tanh \left( \frac{\mu_k}{0.004} \right) \mathrm{frame}(x)",
             ),
             Equation(
-                "9 &middot; temperature head (bounded mixing fraction)",
+                "9 &middot; temperature head (bounded six-channel mixing fraction)",
                 r"\theta = \theta_{\mathrm{room}} + "
                 r"(\theta_{\mathrm{in}} - \theta_{\mathrm{room}}) \, "
-                r"\psi(\mu) \, \sigma(\mathrm{logit})",
+                r"\psi(\mu) \left[ 1 - \prod_{k=1}^{6} \left( 1 - "
+                r"\tanh\left(\frac{\mu_k}{0.004}\right) \sigma(z_k) \right) \right]",
             ),
             Equation(
                 "10 &middot; velocity and pressure ansatz with the buoyancy branch (v7)",
@@ -958,6 +965,16 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "Quiescent gate <code>tanh(&Sigma;<sub>k</sub> &mu;<sub>k</sub> / 0.004)</code> "
                     "(<code>QUIESCENT_DELTA</code> = 0.004): exactly 0 when all six windows are "
                     "shut, 0.987 at a single window opened to 0.01."
+                ),
+            ),
+            (
+                "z<sub>k</sub>",
+                (
+                    "Logit the temperature head emits for window k (<code>self.temperature</code>, "
+                    "six outputs, reading <code>encoded</code> plus &theta;<sub>in</sub>, "
+                    "&theta;<sub>room</sub> and &mu;<sub>gate</sub> = 270 inputs). Zero weights, "
+                    "bias -4: &sigma;(-4) = 0.018 per window, so the all-open step-0 mixing "
+                    "fraction is 1 - (1 - 0.018)<sup>6</sup> = 0.103."
                 ),
             ),
             (
@@ -1253,6 +1270,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "floor temperature difference is not modelled."
             ),
             (
+                "The momentum residual reads &theta; detached: the energy and boundary thermal "
+                "terms train the temperature head, not the momentum balance, so a cold plume "
+                "cannot be erased by the vertical-momentum residual."
+            ),
+            (
                 "A boundary layer thinner than a grid cell (192x128x64, cell &asymp; 8 cm) is not "
                 "representable; the wall layer is a modelled ramp, not a resolved layer."
             ),
@@ -1275,9 +1297,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "velocity difference) and A14 (the non-isothermal temperature deviation)."
             ),
             (
-                "Checkpoints whose model_arch is not fourier_mlp_v11_steady_msrff are refused by "
-                "--resume and by --warm-start: v11 is steady with an 11-column input, so an "
-                "earlier weight set (the v8/v9/v10 transient families) does not fit."
+                "Checkpoints whose model_arch is not fourier_mlp_v12_steady_msrff are refused by "
+                "--resume and by --warm-start: v12 is steady with an 11-column input and a "
+                "six-channel thermal head, so an earlier weight set (the v8-v11 families) does "
+                "not fit."
             ),
             (
                 "The slab-flux planes are sampled, not integrated: <code>--points-per-slab</code> "

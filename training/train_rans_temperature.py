@@ -115,7 +115,7 @@ class RunConfig:
     # network
     n_f: int = 128
     width: int = (
-        320  # 5 x 64-aligned for Metal GEMM tiles; 636 169 trainable parameters
+        320  # 5 x 64-aligned for Metal GEMM tiles; 628 622 trainable parameters
     )
     layers: int = 5
     # Fixed two-band Gaussian random Fourier features: sigma 1.0 carries the bulk circulation,
@@ -2549,36 +2549,57 @@ def plot_progress_scenarios(
 # ---------------------------------------------------------------------------
 
 
-MODEL_ARCH = "fourier_mlp_v11_steady_msrff"
+MODEL_ARCH = "fourier_mlp_v12_steady_msrff"
 """Which forward pass a state dict belongs to.
 
-Bumped whenever the input lift or the layer widths change, because the failure it prevents is not
-loud: ``load_state_dict`` on a checkpoint from another architecture raises a ``RuntimeError`` about
-a size mismatch three frames inside torch, and the operator's next move is to guess.
-``load_checkpoint`` compares this string first and names both architectures.
+Bumped whenever the input lift, the layer widths or a head's wiring change, because the failure it
+prevents is not loud: ``load_state_dict`` on a checkpoint from another architecture raises a
+``RuntimeError`` about a size mismatch three frames inside torch, and the operator's next move is
+to guess. ``load_checkpoint`` compares this string first and names both architectures.
 
-v11_steady_msrff: (N, 11) -> (N, 5), steady. Column 3 is no longer a time: the inputs are
-(x~, y~, z~, mu_1..mu_6, theta_in, theta_room). The forward pass is the v7 ansatz
+v12_steady_msrff: (N, 11) -> (N, 5), steady. The input contract is unchanged: (x~, y~, z~, mu_1..mu_6,
+theta_in, theta_room). The velocity and pressure heads are the v7 ansatz
 (``uvw = q_gate(mu) * ell * (velocity(h) + dtheta_in * buoy[:, :3])``,
-``p = pressure(h) + q_gate(mu) * dtheta_in * buoy[:, 3:4]``,
-``theta = theta_room + dtheta_in * q_gate(mu) * sigmoid(temperature(...))``) on the v10 engine:
-a fixed (non-trainable) two-band Gaussian random Fourier feature matrix (n_f = 128, sigmas 1.0 and
-2.0, a buffer in the state dict) and a 5 x 320 SiLU trunk, 636 169 trainable parameters. There is
-no time coordinate, no initial condition, no potential-flow basis and no causal time weighting:
-the interior PDE is the steady one. The velocity head uses the default Linear init (v9/v10 zeroed
-it because u_pot carried the base flow, which no longer exists); only the temperature and buoyancy
-output layers stay zero-initialised.
+``p = pressure(h) + q_gate(mu) * dtheta_in * buoy[:, 3:4]``) with the four-output buoyancy branch
+reading ``[hidden_first, features[:, 3:], mu_gate, mix.detach()]``. The temperature head is
+decoupled from the airflow trunk: it reads ``encoded`` (the Fourier lift plus the six mu columns)
+and ``[theta_in, theta_room, mu_gate]`` (270 dims) and emits one logit per window, combined as
+``theta = theta_room + dtheta_in * q_gate(mu) * (1 - prod_k (1 - mu_gate_k * sigmoid(z_k)))``
+(``thermal_mixing_fraction``): a shut window contributes exactly 0 and a shut room sits at
+theta_room exactly. Engine: a fixed (non-trainable) two-band Gaussian random Fourier feature matrix
+(n_f = 128, sigmas 1.0 and 2.0, a buffer in the state dict) and a 5 x 320 SiLU trunk, 628 622
+trainable parameters. There is no time coordinate, no initial condition, no potential-flow basis
+and no causal time weighting: the interior PDE is the steady one. The velocity head uses the
+default Linear init; only the temperature and buoyancy output layers stay zero-initialised (bias
+init in TEMPERATURE_HEAD_BIAS_INIT).
 """
 
 AIRFLOW_PARAM_DIMS = 6  # six mu; the airflow trunk never sees theta
 MU_GATE_DIMS = 6
 TEMPERATURE_HEAD_WIDTH = 128
-TEMPERATURE_HEAD_BIAS_INIT = -3.0
+TEMPERATURE_HEAD_BIAS_INIT = -4.0
+# sigmoid(-4) = 0.0180 per channel, so the all-open step-0 mixing fraction is
+# 1 - (1 - 0.0180)^6 = 0.1032 (v11's single channel read sigmoid(-3) = 0.0474).
 BUOYANCY_HEAD_WIDTH = 128
 
 
+def thermal_mixing_fraction(
+    logits: torch.Tensor, mu_gate: torch.Tensor, q_gate: torch.Tensor
+) -> torch.Tensor:
+    """(N, 6) per-window logits -> (N, 1) mixing fraction 1 - prod_k (1 - mu_gate_k sigmoid(z_k)).
+
+    One channel per window, each multiplied by that window's shut gate
+    (``tanh(mu_k / QUIESCENT_DELTA)``): a shut window (mu_k = 0) contributes exactly 0, so a shut
+    pane cannot inject a cold channel anywhere in the room. The product is the probability that at
+    least one channel mixes, so 0 <= mix <= 1 (A11 bounds and A12 isothermal invariance hold
+    exactly) and the quiescent envelope q_gate sends the all-shut row to theta_room.
+    """
+    per_window = mu_gate * torch.sigmoid(logits)
+    return q_gate * (1.0 - torch.prod(1.0 - per_window, dim=-1, keepdim=True))
+
+
 class FourierMLP(nn.Module):
-    """(N, 12) -> (N, 5): [u~, v~, w~, p~, theta]. Spatial Fourier lift only."""
+    """(N, 11) -> (N, 5): [u~, v~, w~, p~, theta]; spatial Fourier lift, v12 six-channel thermal head."""
 
     def __init__(
         self,
@@ -2595,7 +2616,7 @@ class FourierMLP(nn.Module):
         self.spatial_dims = 3
         self.param_dims = (
             int(in_features) - self.spatial_dims
-        )  # 9 = tau + 6 mu + 2 theta
+        )  # 8 = 6 mu + theta_in + theta_room
         scales = tuple(float(value) for value in fourier_scales)
         if not scales or any(value <= 0.0 for value in scales):
             raise ValueError(
@@ -2619,29 +2640,34 @@ class FourierMLP(nn.Module):
         self.register_buffer("frequencies", torch.cat(bands, dim=1))
         self.fourier_scales = scales
 
-        self.encoded_width = 2 * int(n_f) + AIRFLOW_PARAM_DIMS  # 256 + 7 = 263
+        self.encoded_width = 2 * int(n_f) + AIRFLOW_PARAM_DIMS  # 256 + 6 = 262
         self.first = nn.Linear(self.encoded_width, width)
         self.hidden = nn.ModuleList(nn.Linear(width, width) for _ in range(layers - 1))
         self.velocity = nn.Linear(width, 3)
         self.pressure = nn.Sequential(nn.Linear(width, 64), nn.SiLU(), nn.Linear(64, 1))
-        self.temperature_input_dims = self.param_dims + MU_GATE_DIMS
+        # v12: the temperature head reads the Fourier lift itself (encoded) plus [theta_in,
+        # theta_room, mu_gate], so it shares no weight with the airflow trunk; one logit per window.
+        self.temperature_input_dims = self.encoded_width + 2 + MU_GATE_DIMS
         self.temperature = nn.Sequential(
-            nn.Linear(width + self.temperature_input_dims, TEMPERATURE_HEAD_WIDTH),
+            nn.Linear(self.temperature_input_dims, TEMPERATURE_HEAD_WIDTH),
             nn.SiLU(),
             nn.Linear(TEMPERATURE_HEAD_WIDTH, TEMPERATURE_HEAD_WIDTH),
             nn.SiLU(),
-            nn.Linear(TEMPERATURE_HEAD_WIDTH, 1),
+            nn.Linear(TEMPERATURE_HEAD_WIDTH, MU_GATE_DIMS),
         )
-        # Bias -3 gives a small healthy mixing fraction at step 0 (sigmoid(-3) ~= 0.047) with a
-        # useful gradient, instead of a zero-init head whose zero-loss terms trip the balancer.
+        # Bias -4: sigmoid(-4) = 0.0180 per channel, so the all-open mixing fraction at step 0 is
+        # 1 - (1 - 0.0180)^6 = 0.1032 (a single open window starts at 0.0180) with a useful
+        # gradient, instead of a zero-init head whose zero-loss terms trip the balancer.
         temperature_out = self.temperature[-1]
         if not isinstance(temperature_out, nn.Linear):
             raise TypeError("temperature head must end in a Linear layer")
         nn.init.zeros_(temperature_out.weight)
         nn.init.constant_(temperature_out.bias, TEMPERATURE_HEAD_BIAS_INIT)
-        # outputs [u', v', w', p']: velocity correction (3) + thermal-pressure perturbation (1)
+        # outputs [u', v', w', p']: velocity correction (3) + thermal-pressure perturbation (1),
+        # on [hidden_first, features[:, 3:], mu_gate, mix.detach()] = width + 8 + 6 + 1
+        self.buoyancy_input_dims = width + self.param_dims + MU_GATE_DIMS + 1
         self.buoyancy_vel = nn.Sequential(
-            nn.Linear(width + self.temperature_input_dims + 1, BUOYANCY_HEAD_WIDTH),
+            nn.Linear(self.buoyancy_input_dims, BUOYANCY_HEAD_WIDTH),
             nn.SiLU(),
             nn.Linear(BUOYANCY_HEAD_WIDTH, BUOYANCY_HEAD_WIDTH),
             nn.SiLU(),
@@ -2682,6 +2708,8 @@ class FourierMLP(nn.Module):
         ``pressure(hidden)``; all are multiplied by ``dtheta_in`` so isothermal inputs are
         unchanged, and the thermal-pressure perturbation is additionally multiplied by
         ``quiescent_gate(mu)`` so a shut, non-isothermal room has no buoyant pressure field.
+        v12: the temperature head reads ``encoded`` (no trunk weight) and emits one mixing logit
+        per window, combined by ``thermal_mixing_fraction``.
         """
         encoded = self.encode(features)
         hidden_first = F.silu(self.first(encoded))
@@ -2694,12 +2722,13 @@ class FourierMLP(nn.Module):
         dtheta_in = theta_in - theta_room
         mu_gate = torch.tanh(mu / QUIESCENT_DELTA)
         q_gate = quiescent_gate(mu)
-        thermal_input = torch.cat(
-            [hidden_first, features[:, self.spatial_dims :], mu_gate], dim=-1
-        )
-        mix = q_gate * torch.sigmoid(self.temperature(thermal_input))
+        thermal_input = torch.cat([encoded, theta_in, theta_room, mu_gate], dim=-1)
+        mix = thermal_mixing_fraction(self.temperature(thermal_input), mu_gate, q_gate)
         theta = theta_room + dtheta_in * mix
-        buoyancy_input = torch.cat([thermal_input, mix.detach()], dim=-1)
+        buoyancy_input = torch.cat(
+            [hidden_first, features[:, self.spatial_dims :], mu_gate, mix.detach()],
+            dim=-1,
+        )
         buoy = self.buoyancy_vel(buoyancy_input)
         uvw = self.velocity(hidden) + dtheta_in * buoy[:, :3]
         pressure = self.pressure(hidden) + q_gate * dtheta_in * buoy[:, 3:4]
@@ -4188,12 +4217,14 @@ def interior_residuals(
         lap=interior.laplacian,
         div_grad=interior.div_grad,
         nu_grad=nu_grad,
-        theta=interior.theta,
+        # theta is detached: the momentum residual reads the temperature field (buoyancy) but does
+        # not train it, so L_momentum_z cannot erase a cold plume the thermal terms put there.
+        theta=interior.theta.detach(),
         theta_room=interior.theta_room,
         ri_0=scales.ri_0,
     )
     force_scale = momentum_force_scale(features, scales)
-    # The energy equation's own closure: eps_u = ENERGY_EPS_U, so stagnant air carries real
+    # The energy equation's own closure: eps_u = stage.energy_eps_u, so stagnant air carries real
     # diffusivity. Its gradient is differentiated once with create_graph=False and detached: the
     # thermal residual never needs a second derivative of alpha.
     alpha_eff = _effective_diffusivity(
@@ -5305,8 +5336,9 @@ def warm_start_from(
     if saved_arch != MODEL_ARCH:
         raise ValueError(
             f"{path} was written by model architecture {saved_arch!r}; this trainer builds "
-            f"{MODEL_ARCH!r}. v11 is steady with 11 input columns, so an earlier weight set is "
-            "not loadable: warm-start from a v11 checkpoint or start fresh."
+            f"{MODEL_ARCH!r}. v12 is steady with 11 input columns and a six-channel thermal "
+            "head, so an earlier weight set is not loadable: warm-start from a v12 checkpoint "
+            "or start fresh."
         )
     shape = payload["model_shape"]
     for name, loaded, wanted in (

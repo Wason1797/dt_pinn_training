@@ -86,7 +86,7 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
         _effective_viscosity(interior, scales, stage.nu_floor),
         jac=interior.jacobian,
         lap=interior.laplacian,
-        theta=interior.theta,
+        theta=interior.theta.detach(),
         theta_room=interior.theta_room,
         ri_0=scales.ri_0,
     )
@@ -353,3 +353,33 @@ def test_the_window_residual_is_structurally_zero_on_shut_panes():
     window = residuals["windows"]
     assert float(window[shut].abs().max()) < 1e-6
     assert float(window[mixed].abs().max()) < 1e-6
+
+
+def test_the_thermal_head_reads_no_trunk_weight():
+    """v12: theta's gradient reaches the temperature head only, never the trunk or the flow heads."""
+    _, _, _, scales, model, mask, _, features = _v11_scene()
+    model.zero_grad(set_to_none=True)
+    field = evaluate(
+        model, mask, features, scales, need_jacobian=False, need_laplacian=False
+    )
+    field.theta.pow(2).mean().backward()
+    for name, parameter in model.named_parameters():
+        if name.startswith("temperature."):
+            assert parameter.grad is not None, name
+        elif name.startswith(("first.", "hidden.", "velocity.", "pressure.")):
+            assert parameter.grad is None or float(parameter.grad.abs().max()) == 0.0, (
+                name
+            )
+    assert float(model.temperature[-1].weight.grad.abs().max()) > 0.0
+
+
+def test_the_momentum_residual_sends_no_gradient_to_the_thermal_head():
+    """theta is detached inside the momentum residual, so L_momentum_z cannot erase a cold plume."""
+    _, _, _, scales, model, mask, stage, features = _v11_scene()
+    residuals = interior_residuals(model, mask, features, scales, stage)
+    model.zero_grad(set_to_none=True)
+    residuals["momentum"].pow(2).mean().backward()
+    assert model.temperature[-1].weight.grad is None
+    # presence control: the momentum residual still trains the velocity head
+    assert model.velocity.weight.grad is not None
+    assert float(model.velocity.weight.grad.abs().max()) > 0.0

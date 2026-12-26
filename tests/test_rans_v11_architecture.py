@@ -1,4 +1,4 @@
-"""v11 network: fixed two-band Gaussian RFF, SiLU trunk, 5 x 320, 636 169 parameters."""
+"""v12 network: fixed two-band Gaussian RFF, SiLU trunk, 5 x 320, 628 622 parameters, six-channel thermal head."""
 
 from __future__ import annotations
 
@@ -16,10 +16,10 @@ from training.train_rans_temperature import (
 def test_the_default_v11_network_is_a_5x320_msrff_silu_trunk():
     torch.manual_seed(0)
     net = FourierMLP()
-    assert MODEL_ARCH == "fourier_mlp_v11_steady_msrff"
+    assert MODEL_ARCH == "fourier_mlp_v12_steady_msrff"
     assert (net.layers, net.width, net.n_f) == (5, 320, 128)
     assert net.encoded_width == 2 * 128 + 6
-    assert rans_parameter_count(net) == 636_169
+    assert rans_parameter_count(net) == 628_622
 
 
 def test_the_frequencies_are_a_fixed_seeded_two_band_gaussian_buffer():
@@ -128,7 +128,7 @@ def test_write_manifest_records_the_network(tmp_path):
     )
     saved = json.loads(path.read_text())
     assert saved["network"]["fourier_scales"] == [1.0, 4.0]
-    assert saved["network"]["model_arch"] == "fourier_mlp_v11_steady_msrff"
+    assert saved["network"]["model_arch"] == "fourier_mlp_v12_steady_msrff"
     assert "causal_weight_floor" not in saved
 
 

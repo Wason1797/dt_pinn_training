@@ -147,6 +147,7 @@ def test_evaluate_writes_json_and_summary_on_a_smoke_checkpoint(tmp_path):
     import torch
 
     from training.train_rans_temperature import (
+        MODEL_ARCH,
         FluidMask,
         FourierMLP,
         RunConfig,
@@ -168,7 +169,7 @@ def test_evaluate_writes_json_and_summary_on_a_smoke_checkpoint(tmp_path):
     # the fixture is float32 while smoke_room's grids are float64: the trainer's loader owns
     # the dtype, so the checkpoint must round-trip through it before anything is scouted
     _, _, loaded_cfg, payload = load_checkpoint(checkpoint, device="cpu")
-    assert payload["model_arch"].startswith("fourier_mlp_v11")
+    assert payload["model_arch"] == MODEL_ARCH
 
     output = tmp_path / "eval"
     result = script.evaluate(

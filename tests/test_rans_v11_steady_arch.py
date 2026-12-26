@@ -13,12 +13,14 @@ from training.train_rans_temperature import (
     rans_parameter_count,
 )
 
-V11_TRAINABLE_PARAMETERS = 636_169
-"""636 745 (v10) minus the time input's share: 320 (first) + 128 (temperature) + 128 (buoyancy)."""
+V12_TRAINABLE_PARAMETERS = 628_622
+"""636 169 (v11) minus the 7 547 parameters the temperature head stops sharing with the trunk:
+(v11 head 334x128+128 + 128x128+128 + 128+1 = 59 521) - (v12 head 270x128+128 + 128x128+128 +
+128x6+6 = 51 974)."""
 
 
 def test_the_v11_contract_is_eleven_features_and_no_time_column():
-    assert MODEL_ARCH == "fourier_mlp_v11_steady_msrff"
+    assert MODEL_ARCH == "fourier_mlp_v12_steady_msrff"
     assert FEATURE_DIM == 11
     assert AIRFLOW_PARAM_DIMS == 6
     assert PARAM_DIM == 8
@@ -30,7 +32,7 @@ def test_the_default_v11_network_is_a_5x320_msrff_silu_trunk():
     assert (net.layers, net.width, net.n_f) == (5, 320, 128)
     assert net.in_features == 11
     assert net.encoded_width == 2 * 128 + 6
-    assert rans_parameter_count(net) == V11_TRAINABLE_PARAMETERS
+    assert rans_parameter_count(net) == V12_TRAINABLE_PARAMETERS
 
 
 def test_the_velocity_head_is_not_zero_initialised():

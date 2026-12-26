@@ -8,6 +8,7 @@ import torch
 from training.train_rans_temperature import (
     DOOR_GRAD_SCALE,
     GEOMETRY_DIR,
+    TEMPERATURE_HEAD_BIAS_INIT,
     Field,
     FourierMLP,
     Scales,
@@ -23,6 +24,7 @@ from training.train_rans_temperature import (
     momentum_residual,
     rans_parameter_count,
     reference_scales,
+    thermal_mixing_fraction,
     window_thermal_residual,
 )
 
@@ -56,7 +58,7 @@ def test_network_accepts_eleven_inputs_and_emits_five_outputs():
     changed = features.clone()
     changed[:, 9:] = torch.rand(7, 2)
     assert torch.equal(net.encode(changed), encoded)
-    assert rans_parameter_count(net) == 636_169
+    assert rans_parameter_count(net) == 628_622
 
 
 def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
@@ -64,7 +66,8 @@ def test_v6_mixing_head_obeys_maximum_principle_isothermal_and_closed_room():
     net = FourierMLP(n_f=8, width=16, layers=2)
     params = dict(net.named_parameters())
     bias = params["temperature.4.bias"].detach()
-    assert torch.allclose(bias, torch.full_like(bias, -3.0))
+    assert torch.allclose(bias, torch.full_like(bias, TEMPERATURE_HEAD_BIAS_INIT))
+    assert TEMPERATURE_HEAD_BIAS_INIT == -4.0
     assert torch.count_nonzero(params["temperature.4.weight"]) == 0
     with torch.no_grad():
         params["temperature.4.weight"].normal_(0.0, 1.0)
@@ -375,7 +378,10 @@ def test_v6_theta_head_starts_near_the_room_baseline_in_the_mixing_bounds():
     features = torch.rand(64, 11)
     features[:, 3:9] = 0.5
     theta = net(features)[:, 4]
-    mix0 = float(torch.sigmoid(torch.tensor(-3.0)))
+    mix0 = (
+        1.0
+        - (1.0 - float(torch.sigmoid(torch.tensor(TEMPERATURE_HEAD_BIAS_INIT)))) ** 6
+    )
     expected = features[:, 10] + (features[:, 9] - features[:, 10]) * mix0
     assert torch.allclose(theta, expected, atol=1e-5)
     iso = features.clone()
@@ -383,24 +389,28 @@ def test_v6_theta_head_starts_near_the_room_baseline_in_the_mixing_bounds():
     assert torch.allclose(net(iso)[:, 4], iso[:, 10], atol=1e-6)
 
 
-def test_temperature_branch_reads_hidden_zero_and_the_parameter_columns():
+def test_temperature_head_reads_the_encoded_lift_and_the_parameter_columns():
     net = FourierMLP(n_f=8, width=16, layers=2)
-    assert net.temperature[0].in_features == net.width + net.param_dims + 6
+    assert net.temperature[0].in_features == net.encoded_width + 2 + 6
     assert net.temperature[0].in_features == 30
+    assert net.temperature[-1].out_features == 6
+    assert net.buoyancy_vel[0].in_features == net.width + net.param_dims + 6 + 1
 
 
-def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
+def test_temperature_head_trains_with_the_whole_trunk_dead():
     torch.manual_seed(4)
     net = FourierMLP(n_f=8, width=16, layers=2)
     for name, parameter in net.named_parameters():
         if not name.startswith("temperature."):
             parameter.requires_grad_(False)
     with torch.no_grad():
-        # Mimic the measured warm-start collapse: the layer the v4 head read is input-independent.
-        net.hidden[-1].weight.zero_()
+        for layer in (net.first, *net.hidden):
+            layer.weight.zero_()
+            layer.bias.zero_()
     features = torch.rand(256, 11)
     theta_in = features[:, 9:10]
     theta_room = features[:, 10:11]
+    features[:, 3:9] = 0.5
     target = theta_room + 0.4 * (theta_in - theta_room)
     optimiser = torch.optim.Adam(net.temperature.parameters(), lr=5e-3)
     for _ in range(150):
@@ -413,6 +423,31 @@ def test_temperature_branch_trains_even_with_a_dead_terminal_hidden_layer():
         theta = net(features)[:, 4]
     rms = float(torch.sqrt(((theta - target[:, 0]) ** 2).mean()))
     assert rms < 0.05
+
+
+def test_thermal_mixing_fraction_is_zero_on_a_shut_channel_and_bounded():
+    torch.manual_seed(0)
+    logits = torch.randn(64, 6)
+    gate = torch.ones(64, 6)
+    gate[:, 0] = 0.0  # window 1 shut
+    q = torch.ones(64, 1)
+    mix = thermal_mixing_fraction(logits, gate, q)
+    assert mix.shape == (64, 1)
+    assert torch.all(mix >= 0.0) and torch.all(mix <= 1.0)
+    killed = logits.clone()
+    killed[:, 0] = -1e9
+    assert torch.allclose(mix, thermal_mixing_fraction(killed, gate, q), atol=1e-12)
+    single = torch.zeros(8, 6)
+    single[:, 3] = 0.5
+    single_gate = torch.zeros(8, 6)
+    single_gate[:, 3] = 1.0
+    assert torch.allclose(
+        thermal_mixing_fraction(single, single_gate, torch.ones(8, 1)),
+        torch.sigmoid(torch.full((8, 1), 0.5)),
+        atol=1e-12,
+    )
+    shut_row = thermal_mixing_fraction(logits, torch.zeros(64, 6), torch.zeros(64, 1))
+    assert torch.equal(shut_row, torch.zeros(64, 1))
 
 
 def test_v7_thermal_pressure_is_isothermal_invariant_and_responds_to_contrast():
