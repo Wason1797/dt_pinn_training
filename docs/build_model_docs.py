@@ -771,7 +771,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\frac{\tilde{\nu}_{t,\mathrm{en}}}{\mathrm{Pr}_{\mathrm{turb}}}, \quad "
                 r"\tilde{\nu}_{t,\mathrm{en}} = 0.03874 \, "
                 r"|\tilde{u}|_{\epsilon_{\mathrm{en}}} \frac{l_m}{L_{\mathrm{ref}}}, \quad "
-                r"\epsilon_{\mathrm{en}} = 0.02, \quad "
+                r"\epsilon_{\mathrm{en}} = 0.05,\ 0.025,\ 0.015 \ \text{(stages 1, 2, 3)}, \quad "
                 r"\tilde{\alpha}_{\mathrm{lam}} = "
                 r"\frac{\tilde{\nu}_{\mathrm{lam}}}{\mathrm{Pr}_{\mathrm{lam}}}, \quad "
                 r"\mathrm{Pr}_{\mathrm{lam}} = 0.71, \quad "
@@ -1001,10 +1001,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "&epsilon;<sub>en</sub>",
                 (
-                    "0.02, the energy equation's own background speed floor "
-                    "(<code>ENERGY_EPS_U</code>): a stagnant pocket carries "
+                    "stage-annealed background speed floor of the energy equation "
+                    "(<code>ENERGY_EPS_U_STAGES</code> = 0.05, 0.025, 0.015; 0.015 alone under "
+                    "<code>--fine-only</code>): a stagnant pocket carries "
                     "&alpha;&#771;<sub>eff</sub> &asymp; 3.7&times;10<sup>&minus;5</sup> "
-                    "(0.0036 m&sup2;/s) and relaxes to &theta;<sub>room</sub>; "
+                    "(0.0036 m&sup2;/s) at the 0.02 reference and relaxes to "
+                    "&theta;<sub>room</sub>; &alpha;&#771;<sub>eff</sub> is linear in "
+                    "&epsilon;<sub>en</sub> at standstill, so stage 1 is 2.5&times; the 0.02 "
+                    "reference and stage 3 is 0.75&times;. "
                     "<code>l<sub>m</sub></code> keeps the wall damping, so at a wall "
                     "&alpha;&#771;<sub>eff</sub> falls back to its laminar value."
                 ),
@@ -1057,8 +1061,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "thermal diffusivity in the energy equation. Its gradient is evaluated once "
                     "and detached, and the velocity it advects is detached too, so the thermal "
                     "term cannot pull the velocity field. The residual is divided by "
-                    "<code>clamp(sqrt(|u&#771;|&sup2; + &epsilon;<sub>en</sub>&sup2;) / 0.10, "
-                    "max 1)</code> (<code>ENERGY_TRANSPORT_REF_U</code>), 1.0 on the all-shut row."
+                    "<code>clamp(sqrt(|u&#771;|&sup2; + &epsilon;<sub>en</sub>&sup2;) / "
+                    "(5 &epsilon;<sub>en</sub>), "
+                    "max 1)</code> (<code>ENERGY_TRANSPORT_RATIO</code> = 5, the same 0.2 "
+                    "standstill divisor at every stage), 1.0 on the all-shut row."
                 ),
             ),
             (
@@ -1298,7 +1304,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             ),
             (
                 "The energy equation's eddy diffusivity uses its own background speed floor "
-                "&epsilon;<sub>en</sub> = 0.02 (not the momentum closure's 1e-3), so stagnant air "
+                "&epsilon;<sub>en</sub> = 0.05, 0.025, 0.015 over the three stages (not the "
+                "momentum closure's 1e-3), so stagnant air "
                 "has the diffusivity needed to relax to &theta;<sub>room</sub>; the momentum "
                 "viscosity is unchanged. The residual is normalised on local transport, at most "
                 "5&times; (25&times; squared) in a dead zone. Because the flow is steady and "

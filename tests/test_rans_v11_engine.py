@@ -12,7 +12,7 @@ from training.train_rans_temperature import (
     FourierMLP,
     SampleConfig,
     Stage,
-    ENERGY_EPS_U,
+    ENERGY_EPS_U_STAGES,
     _effective_diffusivity,
     _effective_viscosities,
     _effective_viscosity,
@@ -57,6 +57,7 @@ def _v11_scene():
         lr=8e-4,
         parameterised=True,
         points=SampleConfig(6, 4, 4),
+        energy_eps_u=ENERGY_EPS_U_STAGES[1],
     )
     points = np.array(
         [
@@ -90,7 +91,7 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
         ri_0=scales.ri_0,
     )
     alpha_eff = _effective_diffusivity(
-        interior, scales, stage.nu_floor, eps_u=ENERGY_EPS_U
+        interior, scales, stage.nu_floor, eps_u=stage.energy_eps_u
     )
     alpha_grad = torch.autograd.grad(
         alpha_eff.sum(), interior.coords, create_graph=False, retain_graph=True
@@ -111,7 +112,7 @@ def _reference_interior_residuals(model, mask, features, scales, stage):
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,
         )
-        / energy_transport_scale(features, uvw_detached),
+        / energy_transport_scale(features, uvw_detached, eps_u=stage.energy_eps_u),
     }
 
 

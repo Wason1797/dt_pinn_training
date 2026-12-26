@@ -596,7 +596,10 @@ def test_the_energy_diffusivity_takes_its_own_background_speed_floor():
     module, model, mask, features, scales, _ = _energy_residual_fixture(perturbed=False)
     assert module.EDDY_EPS_U == 1e-3
     assert module.ENERGY_EPS_U == 0.02
-    assert module.ENERGY_TRANSPORT_REF_U == 0.10
+    assert module.ENERGY_EPS_U_STAGES == (0.05, 0.025, 0.015)
+    assert module.FINE_ONLY_ENERGY_EPS_U == 0.015
+    assert module.ENERGY_TRANSPORT_RATIO == 5.0
+    assert not hasattr(module, "ENERGY_TRANSPORT_REF_U")
     field = module.evaluate(model, mask, features, scales)
     alpha = module._effective_diffusivity(field, scales, 0.0, eps_u=module.ENERGY_EPS_U)
     nu_t = module.eddy_viscosity(
@@ -631,6 +634,15 @@ def test_the_interior_energy_residual_uses_the_wall_damped_diffusivity():
     module, model, mask, features, scales, stage = _energy_residual_fixture(
         perturbed=True
     )
+    stage = module.Stage(
+        label=stage.label,
+        iterations=stage.iterations,
+        lr=stage.lr,
+        parameterised=stage.parameterised,
+        points=stage.points,
+        rar=stage.rar,
+        energy_eps_u=module.ENERGY_EPS_U_STAGES[0],
+    )
     res = module.interior_residuals(model, mask, features, scales, stage)
     field = module.evaluate(model, mask, features, scales)
 
@@ -651,8 +663,10 @@ def test_the_interior_energy_residual_uses_the_wall_damped_diffusivity():
             alpha_grad=alpha_grad,
         )
 
-    damped = energy_with(module.ENERGY_EPS_U)
-    scale = module.energy_transport_scale(features, field.uvw.detach())
+    damped = energy_with(stage.energy_eps_u)
+    scale = module.energy_transport_scale(
+        features, field.uvw.detach(), eps_u=stage.energy_eps_u
+    )
     assert torch.allclose(res["energy"], damped / scale, atol=1e-12)
     # the shut pane is sealed (|u| = 0, so scale is exactly ENERGY_EPS_U/REF_U = 0.2);
     # the room-centre row carries velocity and is not on the stagnant floor
@@ -681,14 +695,43 @@ def test_energy_transport_scale_boosts_stagnant_points_and_leaves_jets_and_the_s
         dtype=torch.float64,
     )
     scale = module.energy_transport_scale(features, uvw)
-    stagnant = module.ENERGY_EPS_U / module.ENERGY_TRANSPORT_REF_U
+    stagnant = 1.0 / module.ENERGY_TRANSPORT_RATIO
     assert abs(float(scale[0]) - stagnant) < 1e-12
-    ramp = (
-        float(np.sqrt(0.05**2 + module.ENERGY_EPS_U**2)) / module.ENERGY_TRANSPORT_REF_U
+    ramp = float(np.sqrt(0.05**2 + module.ENERGY_EPS_U**2)) / (
+        module.ENERGY_TRANSPORT_RATIO * module.ENERGY_EPS_U
     )
     assert abs(float(scale[1]) - ramp) < 1e-12
     assert float(scale[2]) == 1.0
     assert float(scale[3]) == 1.0
+
+
+def test_the_energy_stage_schedule_is_the_annealed_curriculum():
+    module = train_rans_temperature
+    stages = module.plan_stages(module.RunConfig())
+    assert [stage.energy_eps_u for stage in stages] == [0.05, 0.025, 0.015]
+    fine = module.plan_stages(module.RunConfig(fine_only=True))
+    assert [stage.energy_eps_u for stage in fine] == [0.015]
+    smoke = module.plan_stages(module.RunConfig(max_iters=10))
+    assert [stage.energy_eps_u for stage in smoke] == [0.05, 0.025, 0.015]
+    # the Stage default stays the reference floor
+    default = module.Stage("steady", 1, 3e-4, True, module.SampleConfig(1, 1, 1))
+    assert default.energy_eps_u == module.ENERGY_EPS_U
+
+
+def test_the_energy_background_floor_scales_the_stagnant_diffusivity():
+    """nu_t ~ sqrt(|u|^2 + eps^2): at zero speed alpha_eff is linear in eps, so the curriculum
+    gives stage 1 2.5x the reference floor's diffusivity and stage 3 0.75x."""
+    module = train_rans_temperature
+    uvw = torch.zeros(4, 3, dtype=torch.float64)
+    wall = torch.ones(4, 1, dtype=torch.float64)
+    reference = module.eddy_viscosity(uvw, wall, 3.136, 7.74, eps_u=module.ENERGY_EPS_U)
+    for eps in module.ENERGY_EPS_U_STAGES:
+        value = module.eddy_viscosity(uvw, wall, 3.136, 7.74, eps_u=eps)
+        assert torch.allclose(
+            value, reference * (eps / module.ENERGY_EPS_U), rtol=1e-12
+        )
+    assert module.ENERGY_EPS_U_STAGES[0] > module.ENERGY_EPS_U
+    assert module.ENERGY_EPS_U_STAGES[-1] < module.ENERGY_EPS_U
 
 
 def test_the_energy_residual_does_not_backpropagate_into_the_velocity_heads():

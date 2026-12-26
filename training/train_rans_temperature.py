@@ -2919,6 +2919,38 @@ The energy equation carries its own, much larger floor -- ``ENERGY_EPS_U`` -- in
 ``_effective_diffusivity``; this one is unchanged from the v11 baseline.
 """
 
+ENERGY_EPS_U = 0.02
+"""Background speed floor of the energy equation's diffusivity: 0.02 * U_ref = 0.25 m/s.
+
+A stagnant pocket (|u~| = 0) then has l_m/L_ref = 0.0405 and alpha ~ 3.7e-5 dimensionless
+(0.0036 m^2/s), which gives the energy residual authority to relax a ghost lobe in front of a
+shut window to theta_room without diffusing the open jets. Measured on the ft6_calib field
+(1 200-point sample_interior draw, seed 0, mean alpha against the eps 1e-3 closure on the same
+field): all_open mu 0.5 1.19x against 1.60x at 0.05, the open window-2 jet line 1.01x against
+1.05x. Wall damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there). Momentum keeps
+EDDY_EPS_U. Stages 1-3 run the curriculum ENERGY_EPS_U_STAGES, not this reference value.
+"""
+
+ENERGY_EPS_U_STAGES: Tuple[float, float, float] = (0.05, 0.025, 0.015)
+"""The three-stage diffusion curriculum of the energy equation (stage 1, 2, 3).
+
+Stage 1 clears the dead zones (alpha_eff at a standstill 2.5x the 0.02 reference floor), stage 3
+recovers crisp plumes (0.75x). Same PDE, one closure constant per stage; the momentum closure
+keeps EDDY_EPS_U throughout.
+"""
+
+FINE_ONLY_ENERGY_EPS_U = 0.015
+"""Background speed floor of the one-stage fine-only plan (a developed field wants crisp plumes)."""
+
+ENERGY_TRANSPORT_RATIO = 5.0
+"""Reference speed of the energy transport divisor, as a multiple of the stage's eps_u.
+
+``ref_u = ENERGY_TRANSPORT_RATIO * eps_u`` keeps the standstill divisor
+``sqrt(eps_u^2)/ref_u = 1/5 = 0.2`` constant across the curriculum -- a 5x residual (25x squared)
+weight in a dead zone, the pair the v11 from-scratch run shipped (0.02 with 0.10). A fixed
+reference speed instead would weaken the boost as eps_u falls.
+"""
+
 
 def eddy_viscosity(
     uvw: torch.Tensor,
@@ -3371,6 +3403,9 @@ class Stage:
     rar: bool = True  # residual-based refinement refresh inside this stage
     eta_min: float | None = (
         None  # cosine floor; None -> 5 % of lr (the default schedule)
+    )
+    energy_eps_u: float = (
+        ENERGY_EPS_U  # background speed floor of the energy closure in this stage
     )
 
 
@@ -3991,42 +4026,23 @@ def momentum_force_scale(
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
-ENERGY_EPS_U = 0.02
-"""Background speed floor of the energy equation's diffusivity: 0.02 * U_ref = 0.25 m/s.
+def energy_transport_scale(
+    features: torch.Tensor, uvw: torch.Tensor, eps_u: float = ENERGY_EPS_U
+) -> torch.Tensor:
+    """(N, 1) divisor on R_energy: 1.0 in a jet, 1/ENERGY_TRANSPORT_RATIO = 0.2 at a standstill.
 
-A stagnant pocket (|u~| = 0) then has l_m/L_ref = 0.0405 and alpha ~ 3.7e-5 dimensionless
-(0.0036 m^2/s), which gives the energy residual authority to relax a ghost lobe in front of a
-shut window to theta_room without diffusing the open jets. Measured on the ft6_calib field
-(1 200-point sample_interior draw, seed 0, mean alpha against the eps 1e-3 closure on the same
-field): all_open mu 0.5 1.19x against 1.60x at 0.05, the open window-2 jet line 1.01x against
-1.05x. Wall damping is kept (l_m -> 0 at a wall, alpha -> alpha_laminar there). Momentum keeps
-EDDY_EPS_U.
-"""
-
-ENERGY_TRANSPORT_REF_U = 0.10
-"""Reference speed (0.10 * U_ref = 1.25 m/s) of the energy residual's transport divisor.
-
-See ``energy_transport_scale``: a point slower than this is divided by speed/REF_U, so a dead zone
-carries at most 5x the residual weight (25x squared) of a jet, and the all-shut row stays at 1.0.
-Paired with ENERGY_EPS_U so the standstill divisor stays ENERGY_EPS_U / REF_U = 0.2: a smaller
-floor with the old 0.25 reference would have made it 0.08 (12.5x residual, 156x squared).
-"""
-
-
-def energy_transport_scale(features: torch.Tensor, uvw: torch.Tensor) -> torch.Tensor:
-    """(N, 1) divisor on R_energy: 1.0 in a jet, ENERGY_EPS_U/REF_U = 0.2 at a standstill.
-
-    ``sqrt(|u~|^2 + ENERGY_EPS_U^2) / ENERGY_TRANSPORT_REF_U`` detached and clamped at 1: a point
-    faster than the reference speed keeps unit weight, a stagnant pocket is divided by at least
-    0.2 (5x the residual, 25x squared) so a ghost lobe behind a shut window carries real weight
-    against the jets. Read ``features`` for the opening, not ``uvw``: the all-shut row has
-    ``max_k mu_k = 0`` and is left at 1.0 (its residual is exactly zero anyway).
+    ``sqrt(|u~|^2 + eps_u^2) / (ENERGY_TRANSPORT_RATIO * eps_u)`` detached and clamped at 1: a point
+    faster than the reference speed keeps unit weight, a stagnant pocket is divided by 0.2 (5x the
+    residual, 25x squared) so a ghost lobe behind a shut window carries real weight against the
+    jets. Read ``features`` for the opening, not ``uvw``: the all-shut row has ``max_k mu_k = 0``
+    and is left at 1.0 (its residual is exactly zero anyway).
     """
-    speed = torch.sqrt((uvw.detach() ** 2).sum(dim=1, keepdim=True) + ENERGY_EPS_U**2)
+    ref_u = ENERGY_TRANSPORT_RATIO * float(eps_u)
+    speed = torch.sqrt((uvw.detach() ** 2).sum(dim=1, keepdim=True) + float(eps_u) ** 2)
     mu_active = features[:, 3:9].amax(dim=1, keepdim=True) > 0.0
     return torch.where(
         mu_active,
-        torch.clamp(speed / ENERGY_TRANSPORT_REF_U, max=1.0),
+        torch.clamp(speed / ref_u, max=1.0),
         torch.ones_like(speed),
     ).detach()
 
@@ -4046,10 +4062,11 @@ def interior_residuals(
     into chunks and accumulated, the peak belongs to one chunk while the gradient is still the
     full-batch gradient.
 
-    The energy equation carries its own diffusivity closure (``eps_u = ENERGY_EPS_U``, see that
-    constant) instead of the momentum equation's ``nu_t``: stagnant air gets real diffusivity. Its
-    residual is read on a detached velocity field and divided by ``energy_transport_scale`` (1.0 in
-    a jet, 0.2 at a standstill), so a stagnant pocket carries real weight without training the flow.
+    The energy equation carries its own diffusivity closure (``eps_u = stage.energy_eps_u``, the
+    annealed curriculum, see ``ENERGY_EPS_U_STAGES``) instead of the momentum equation's ``nu_t``:
+    stagnant air gets real diffusivity. Its residual is read on a detached velocity field and
+    divided by ``energy_transport_scale`` (1.0 in a jet, 0.2 at a standstill), so a stagnant pocket
+    carries real weight without training the flow.
     """
     interior = evaluate(model, mask_module, features, scales)
     nu_eff = _effective_viscosity(interior, scales, stage.nu_floor)
@@ -4080,7 +4097,7 @@ def interior_residuals(
     # diffusivity. Its gradient is differentiated once with create_graph=False and detached: the
     # thermal residual never needs a second derivative of alpha.
     alpha_eff = _effective_diffusivity(
-        interior, scales, stage.nu_floor, eps_u=ENERGY_EPS_U
+        interior, scales, stage.nu_floor, eps_u=stage.energy_eps_u
     )
     if alpha_eff.requires_grad:
         alpha_grad = torch.autograd.grad(
@@ -4112,7 +4129,7 @@ def interior_residuals(
             lap_theta=interior.lap_theta,
             alpha_grad=alpha_grad,
         )
-        / energy_transport_scale(features, uvw_detached),
+        / energy_transport_scale(features, uvw_detached, eps_u=stage.energy_eps_u),
     }
 
 
@@ -4509,6 +4526,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
         points = [fine]
         uses_rar = [False]
         eta_mins: List[float | None] = [min(float(cfg.lr), FINE_ONLY_ETA_MIN)]
+        energy_eps = [FINE_ONLY_ENERGY_EPS_U]
     else:
         labels = ["coarse spin-up", "fine resolution", "fine polish"]
         lengths = [cfg.stage_coarse, cfg.stage_fine, cfg.stage_polish]
@@ -4516,6 +4534,7 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
         points = [coarse, fine, fine]
         uses_rar = [False, False, False]
         eta_mins = [None, None, None]
+        energy_eps = list(ENERGY_EPS_U_STAGES)
     if cfg.max_iters > 0:
         lengths = [cfg.max_iters] * len(labels)
     return [
@@ -4528,9 +4547,10 @@ def plan_stages(cfg: RunConfig) -> List[Stage]:
             rar=use_rar,
             eta_min=eta_min,
             nu_floor=float(cfg.nu_floor),
+            energy_eps_u=float(eps),
         )
-        for label, length, lr, budget, use_rar, eta_min in zip(
-            labels, lengths, lrs, points, uses_rar, eta_mins
+        for label, length, lr, budget, use_rar, eta_min, eps in zip(
+            labels, lengths, lrs, points, uses_rar, eta_mins, energy_eps
         )
     ]
 
@@ -6466,11 +6486,13 @@ def main(argv: Sequence[str] | None = None) -> int:
             weights = balancer.initial_weights()
             log.info("restored balancer weights from %s", cfg.resume)
         log.info(
-            "stage %d %s: warm Adam, fresh scheduler/balancer, lr %.1e -> %.1e, %d keys",
+            "stage %d %s: warm Adam, fresh scheduler/balancer, lr %.1e -> %.1e, "
+            "eps_u %.3f, %d keys",
             index + 1,
             stage.label,
             stage.lr,
             eta_min,
+            stage.energy_eps_u,
             len(keys),
         )
         stage_started = time.time()
