@@ -643,10 +643,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "input is exactly the isothermal model and a shut room is exactly at rest. Velocity is "
             "zero on every wall by construction (a mask inside the forward pass). The temperature "
             "head is a bounded mixing fraction between &theta;<sub>room</sub> and "
-            "&theta;<sub>in</sub>, gated by the same quiescent envelope, multiplied by a "
-            "shut-inlet factor on the six apertures (0 on a pane with &mu;<sub>k</sub> = 0, 1 "
-            "everywhere else), so a shut window sits at &theta;<sub>room</sub> by construction, "
-            "and the temperature field "
+            "&theta;<sub>in</sub>, gated by the same quiescent envelope, so a shut room sits at "
+            "&theta;<sub>room</sub> exactly, and the temperature field "
             "feeds back into the vertical momentum through the Richardson number (buoyancy). "
             "Training uses only the STL geometry and the sampled conditions: no measured data "
             "enters the loss, and the audit measures internal physical consistency. The progress "
@@ -945,17 +943,6 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "&#363; = 0 on the pane) and the uncapped distance by "
                     "&mu;<sub>k</sub> = 0.01 (<code>tanh(10) = 1</code> in float32), so the "
                     "low-speed sparse rows are not attenuated."
-                ),
-            ),
-            (
-                "&delta;<sub>th</sub>",
-                (
-                    "0.05 m, ramp of the shut-inlet thermal gate "
-                    "(<code>INLET_THERMAL_DELTA_M</code>, equal to &delta;<sub>frame</sub>): "
-                    "a shut inlet holds &theta; = &theta;<sub>room</sub> within this distance "
-                    "of its aperture, while an open inlet is untouched &mdash; the ramp is "
-                    "never below the pane's own frame taper, so the 0.112 m mullion between "
-                    "two apertures does not gate an open window."
                 ),
             ),
             (
@@ -1303,13 +1290,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "(1/4 of the unit reference weight) on every open count and every opening up "
                 "to 0.50. A shut pane is sealed structurally by the wall mask "
                 "(&mu;<sub>k</sub> = 0 &rarr; &#8467; = 0), so its velocity residual is "
-                "identically zero, and the same gate multiplies (&theta; &minus; "
-                "&theta;<sub>room</sub>) over a 0.05 m ramp (&delta;<sub>th</sub>), so a shut "
-                "pane sits at room temperature instead of carrying a stagnant cold lobe the "
-                "energy equation has no diffusivity to remove. With a shut pane's thermal "
-                "residual therefore exactly zero, the window temperature residual is divided "
-                "by &radic;(N<sub>open</sub>/6) alone, the same row parity as the velocity "
-                "BC."
+                "identically zero. The window temperature residual has no hard shut gate: its "
+                "target is the self-switching blend of equation 8, so a shut pane (drive 0) "
+                "targets &theta;<sub>room</sub>, and a mixed row splits its squared weight "
+                "50/50 between the open and the shut panes "
+                "(<code>balanced_window_weights</code>)."
             ),
             (
                 "The energy equation's eddy diffusivity uses its own background speed floor "

@@ -963,14 +963,6 @@ between the two has to be smooth in mu because the sampler draws mu continuously
 sealed, and only a Sobol draw below ~0.003 is partially damped.
 """
 
-INLET_THERMAL_DELTA_M = (
-    0.05  # 5 cm ramp on the shut-inlet thermal gate, equal to delta_frame.
-)
-# The window apertures are 0.112 m (w1/w2) and 0.119 m (w4/w5) apart, so a 0.12 m ramp
-# (delta_wall) leaves the shut neighbour's gate at 0.73 on the adjacent open pane's edge and
-# clips 44.7 % of that pane's aperture below its own frame taper; at 0.05 m the gate is never
-# below frame_weight anywhere on an open pane: tanh((gap + d)/delta) > tanh(d/delta) >= frame.
-
 
 def _aperture_boxes(patches: Sequence[Patch]) -> Tuple[np.ndarray, np.ndarray]:
     """(K, 3) aperture low / high corners, each collapsed to ``patch.plane`` along its axis.
@@ -1096,21 +1088,16 @@ class FluidMask(nn.Module):
         )
         return each, torch.tanh(gate_mu / INLET_MASK_DELTA)
 
-    def wall_distance_and_thermal_gate(
+    def wall_distance(
         self, coords: torch.Tensor, mu: torch.Tensor | None = None
-    ) -> Tuple[torch.Tensor, torch.Tensor]:
-        """(N, 3) metres in (x, y, z) -> (wall distance (N, 1) m, thermal gate (N, 1) in [0, 1]).
+    ) -> torch.Tensor:
+        """(N, 1) metres from each point to the nearest wall, sealed pane or shut inlet aperture.
 
         ``mu`` is the row's inlet openings, shape (K,) or (N, K). An inlet with mu_k = 0 is a
         no-slip wall of its own (the distance is capped by its aperture rectangle, so the mask is
         exactly 0 on the pane); an inlet at mu_k >= 0.01 is not capped at all. The switch is
         ``tanh(mu_k / INLET_MASK_DELTA)`` -- see that constant. ``mu=None`` leaves the inlets
-        uncapped, which is what the pre-ft4 callers and ``assert_patch_is_open`` rely on.
-
-        The second output is the shut-inlet thermal gate (``shut_inlet_mask``): both are read
-        off one ``_box_distance`` call, because ``evaluate`` needs the two for the same points
-        and a second call would build a second (N, K) autograd graph for every derivative to
-        walk.
+        uncapped, which is what ``assert_patch_is_open`` relies on.
         """
         unit = (coords - self.origin.to(coords.dtype)) / (
             (self.dims.to(coords.dtype) - 1.0) * self.spacing.to(coords.dtype)
@@ -1151,41 +1138,7 @@ class FluidMask(nn.Module):
             distance = torch.minimum(
                 distance, effective.min(dim=1, keepdim=True).values
             )
-            per_inlet = (1.0 - gate) * torch.tanh(each / INLET_THERMAL_DELTA_M) + gate
-            thermal_gate = per_inlet.amin(dim=1, keepdim=True)
-        else:
-            thermal_gate = torch.ones_like(distance)
-        return distance, thermal_gate
-
-    def wall_distance(
-        self, coords: torch.Tensor, mu: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """(N, 1) metres; see ``wall_distance_and_thermal_gate`` for the distance itself."""
-        return self.wall_distance_and_thermal_gate(coords, mu=mu)[0]
-
-    def shut_inlet_mask(
-        self, coords: torch.Tensor, mu: torch.Tensor | None = None
-    ) -> torch.Tensor:
-        """(N, 1) factor on ``(theta - theta_room)``: 0 on a shut active inlet, 1 elsewhere.
-
-        The velocity is sealed on a shut pane by ``wall_distance`` (``mu_k = 0`` -> ``ell = 0``);
-        the temperature was not, so a shut window kept a mixing fraction. With ``u = 0`` and
-        ``nu_t = 0`` the energy residual has no diffusive authority (alpha_eff ~ 2.2e-7) to erase
-        a cold lobe sitting 20 cm inside the room: the fourth warm-start run's progress figure
-        showed 16-18 C lobes in front of shut windows 3-6, and ``windows_t`` paid for them
-        (8.5 % of the weighted loss at the end of ft4 against 1.9 % at the 8 000-step boundary).
-        The gate is the same ``tanh(mu_k / INLET_MASK_DELTA)`` switch as ``wall_distance``: a
-        shut inlet (g = 0) is ``tanh(aperture distance / INLET_THERMAL_DELTA_M)``, an open one
-        (g = 1) is exactly 1. ``mu=None`` (the pre-ft4 callers) returns 1.
-        """
-        inlet_low = _buffer(self, "inlet_low")
-        if int(inlet_low.shape[0]) == 0 or mu is None:
-            return torch.ones(
-                (coords.shape[0], 1), dtype=coords.dtype, device=coords.device
-            )
-        each, gate = self._inlet_box_and_gate(coords, mu)
-        per_inlet = (1.0 - gate) * torch.tanh(each / INLET_THERMAL_DELTA_M) + gate
-        return per_inlet.amin(dim=1, keepdim=True)
+        return distance
 
     def forward(
         self, coords: torch.Tensor, mu: torch.Tensor | None = None
@@ -2871,9 +2824,7 @@ def evaluate(
       scales advection by ``L_ref = 7.74`` and diffusion by ``L_ref² = 59.8``;
     * ``x_tilde`` is the ONE leaf: ``linked`` is built from it, so it stays an ancestor of the
       pressure and viscosity fields that ``momentum_residual`` differentiates w.r.t. ``coords``
-      (differentiating a sibling ``cat`` of the same rows raises "does not require grad");
-    * the shut-inlet thermal gate: ``theta`` is lifted to ``theta_room`` on a shut inlet pane
-      (``FluidMask.shut_inlet_mask``), the velocity seal's thermal twin, before any derivative.
+      (differentiating a sibling ``cat`` of the same rows raises "does not require grad").
 
     The centre is built on ``x_tilde.device``: a CPU tensor here makes every later subtraction fail
     on MPS with ``Expected all tensors to be on the same device``.
@@ -2905,14 +2856,7 @@ def evaluate(
     # is a wall. The engine tests' stub masks take coordinates only, and a FluidMask built without
     # active_inlets ignores mu anyway.
     if isinstance(mask_module, FluidMask):
-        distance, thermal_gate = mask_module.wall_distance_and_thermal_gate(
-            coords_m, mu=linked[:, 3:9]
-        )  # metres and the shut-inlet gate, both differentiable
-        # The same structural seal for heat: a shut window (mu_k = 0) holds theta = theta_room
-        # in its pocket, so the mixing fraction cannot leave a stagnant lobe the energy equation
-        # has no diffusivity to remove. Convex in theta, so the bounds of A11 and the isothermal
-        # limit of A12 hold exactly. A stub mask (the engine tests' _FlatMask) leaves theta alone.
-        theta = theta_room + thermal_gate * (theta - theta_room)
+        distance = mask_module.wall_distance(coords_m, mu=linked[:, 3:9])
     else:
         distance = mask_module.wall_distance(coords_m)
     ell = torch.tanh(distance / mask_module.delta_wall)
@@ -3989,25 +3933,23 @@ def window_velocity_scale(features: torch.Tensor) -> torch.Tensor:
     return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
 
 
-def window_thermal_scale(features: torch.Tensor) -> torch.Tensor:
-    """(N, 1) detached row-parity divisor for the window thermal residual: sqrt(open fraction).
-
-    The shut-inlet thermal gate makes a shut pane's residual exactly zero, so the 50/50
-    balanced weights of ft3-ft4 (which split a mixed row's weight between its open and shut
-    panes) only halved the open panes: a single-window row carried 0.5x its all-open share.
-    Dividing by sqrt(open fraction) restores the row parity window_velocity_scale carries for
-    the velocity BC: (N_open / 6) / scale^2 == 1. The all-shut anchor (mu_max == 0) returns 1.0.
-    """
-    mu_block = features[:, 3:9]
-    mu_max = mu_block.amax(dim=1, keepdim=True)
-    open_fraction = (
-        (mu_block > 0.0)
-        .to(features.dtype)
-        .mean(dim=1, keepdim=True)
-        .clamp(min=1.0 / 6.0)
+def balanced_window_weights(drive: torch.Tensor) -> torch.Tensor:
+    """(B, W, M) or (B, W, M, 1) -> detached sqrt weights, 50/50 per mixed row."""
+    orig_shape = drive.shape
+    d = drive.squeeze(-1) if (drive.ndim == 4 and drive.shape[-1] == 1) else drive
+    if d.ndim != 3:
+        raise ValueError(f"Expected (B, W, M) or (B, W, M, 1), got {tuple(orig_shape)}")
+    is_open = (d > 0.0).to(d.dtype)
+    open_frac = is_open.mean(dim=(1, 2), keepdim=True)
+    closed_frac = 1.0 - open_frac
+    mixed = (open_frac > 0.0) & (closed_frac > 0.0)
+    w_mixed = torch.where(
+        d > 0.0,
+        0.5 / open_frac.clamp(min=1e-4),
+        0.5 / closed_frac.clamp(min=1e-4),
     )
-    scale = open_fraction.sqrt()
-    return torch.where(mu_max > 0.0, scale, torch.ones_like(scale)).detach()
+    weight = torch.where(mixed, w_mixed, torch.ones_like(d))
+    return weight.sqrt().reshape(orig_shape).detach()
 
 
 def mass_balance_scale(
@@ -4295,12 +4237,18 @@ def boundary_residuals(
     ) / window_velocity_scale(window_rows)
     theta_in_win = batch.windows[..., 9].reshape(-1, 1)
     theta_room_win = batch.windows[..., 10].reshape(-1, 1)
-    # A shut pane's thermal residual is exactly zero through the shut-inlet gate, so the term
-    # keeps row parity with / sqrt(open fraction) instead of the 50/50 open/shut split that
-    # halved a mixed row's open panes (window_thermal_scale).
-    residuals["windows_t"] = window_thermal_residual(
-        window_field.theta, drive, theta_in_win, theta_room_win, frame
-    ) / window_thermal_scale(window_rows)
+    # No hard shut-inlet thermal gate: a shut pane's windows_t residual is live again, so the
+    # mixed-row split returns (50/50 open vs shut, squared), which is what holds the shut panes at
+    # theta_room while the open panes keep their blend to theta_in.
+    win_t_weights = balanced_window_weights(
+        drive.reshape(batch_mu, n_windows, per_window, 1)
+    ).reshape(-1, 1)
+    residuals["windows_t"] = (
+        window_thermal_residual(
+            window_field.theta, drive, theta_in_win, theta_room_win, frame
+        )
+        * win_t_weights
+    )
 
     n_doors, per_door = batch.doors.shape[1], batch.doors.shape[2]
     door_field = evaluate(

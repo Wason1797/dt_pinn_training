@@ -182,22 +182,27 @@ def test_momentum_force_scale_amplifies_low_speed_buoyancy():
     assert not scale.requires_grad
 
 
-def test_window_thermal_scale_holds_row_parity_across_open_counts():
-    """After the shut-inlet gate a shut pane's residual is exactly 0, so windows_t divides the
-    open panes by sqrt(open fraction): (N_open / 6) / scale^2 == 1 on every open count."""
+def test_balanced_window_weights_split_a_mixed_row_fifty_fifty_open_and_shut():
+    """Squared weights: a mixed row gives half its windows_t weight to the open panes and half to
+    the shut panes, and every row keeps the same total (mean squared weight 1.0)."""
     module = train_rans_temperature
-    for count in (1, 2, 3, 6):
-        features = torch.zeros((1, 11), dtype=torch.float64)
-        features[0, 3 : 3 + count] = 0.3
-        scale = float(module.window_thermal_scale(features))
-        assert abs((count / 6.0) / scale**2 - 1.0) < 1e-9
-    shut = torch.zeros((1, 11), dtype=torch.float64)
-    assert torch.allclose(
-        module.window_thermal_scale(shut),
-        torch.ones((1, 1), dtype=torch.float64),
-        atol=1e-12,
-    )
-    assert not hasattr(module, "balanced_window_weights")
+    drive = torch.zeros((3, 6, 4, 1), dtype=torch.float64)
+    drive[0] = 0.3  # all six open
+    drive[1, 2] = 0.5  # window 3 alone open
+    drive[2] = 0.0  # all shut
+    weights = module.balanced_window_weights(drive)
+    assert weights.shape == drive.shape
+    assert not weights.requires_grad
+    squared = weights**2
+    for row in range(3):
+        assert abs(float(squared[row].mean()) - 1.0) < 1e-12
+    total = float(squared[1].sum())
+    assert abs(float(squared[1, 2].sum()) / total - 0.5) < 1e-12
+    assert abs(float(squared[1, 2].mean()) - 3.0) < 1e-12
+    assert abs(float(squared[1, 0].mean()) - 0.6) < 1e-12
+    assert not hasattr(module, "window_thermal_scale")
+    with pytest.raises(ValueError):
+        module.balanced_window_weights(torch.zeros(6, 4))
 
 
 def test_window_velocity_scale_uses_the_widest_opening_and_the_open_fraction():
@@ -472,6 +477,10 @@ def test_fluid_mask_seals_shut_inlets_and_leaves_open_ones_untouched():
     # a wrong mu width is a caller bug, not a silent broadcast
     with pytest.raises(ValueError):
         mask.wall_distance(on_window2, mu=torch.zeros((len(on_window2), 5)))
+    # the thermal twin is gone: the mask carries the velocity seal only
+    assert not hasattr(mask, "shut_inlet_mask")
+    assert not hasattr(mask, "wall_distance_and_thermal_gate")
+    assert not hasattr(module, "INLET_THERMAL_DELTA_M")
 
 
 def test_evaluate_zeroes_velocity_on_a_shut_window_with_finite_derivatives():
@@ -498,66 +507,9 @@ def test_evaluate_zeroes_velocity_on_a_shut_window_with_finite_derivatives():
     assert torch.isfinite(field.laplacian).all()
 
 
-def test_shut_inlet_thermal_gate_seals_shut_pane_without_mullion_crosstalk():
-    module = train_rans_temperature
-    geometry, scales, grids, _ = _thermal_scene()
-    mask = module.FluidMask(
-        grids.mask,
-        0.12,
-        closed_windows=geometry.closed_windows,
-        active_inlets=geometry.inlets,
-    )
-    rng = np.random.default_rng(7)
-    pts_w1_np = module.sample_patch(geometry.inlets[0], 24, rng)
-    pts_w2_np = module.sample_patch(geometry.inlets[1], 24, rng)
-    on_window1 = torch.as_tensor(pts_w1_np, dtype=torch.float64)
-    on_window2 = torch.as_tensor(pts_w2_np, dtype=torch.float64)
-
-    # window_1 shut, window_2 open across the 0.112 m mullion
-    mu_w1_shut = torch.tensor([[0.0, 0.5, 0.5, 0.5, 0.5, 0.5]], dtype=torch.float64)
-    assert float(mask.shut_inlet_mask(on_window1, mu_w1_shut).max()) == 0.0
-    assert (
-        float(
-            mask.shut_inlet_mask(
-                on_window1, torch.zeros((1, 6), dtype=torch.float64)
-            ).max()
-        )
-        == 0.0
-    )
-    # the open pane is never clipped below its own frame taper (delta_thermal == delta_frame)
-    target_frame_w2 = torch.as_tensor(
-        module.frame_weight(pts_w2_np, geometry.inlets[1], 0.05),
-        dtype=torch.float64,
-    )
-    gate_on_w2 = mask.shut_inlet_mask(on_window2, mu_w1_shut)
-    assert bool((gate_on_w2 >= target_frame_w2 - 1e-12).all())
-
-    live = torch.tensor([[0.5, 0.5, 0.5, 0.5, 0.5, 0.5]], dtype=torch.float64)
-    assert torch.allclose(
-        mask.shut_inlet_mask(on_window1, live),
-        torch.ones((len(on_window1), 1), dtype=torch.float64),
-        atol=1e-9,
-    )
-    # the room centre is 4.26 m from the window wall: the gate is the identity there
-    centre = torch.as_tensor(scales.centre, dtype=torch.float64).reshape(1, 3)
-    assert torch.allclose(
-        mask.shut_inlet_mask(centre, mu_w1_shut),
-        torch.ones((1, 1), dtype=torch.float64),
-        atol=1e-9,
-    )
-    # no mu at all (the pre-ft4 callers) leaves the field alone
-    assert torch.equal(
-        mask.shut_inlet_mask(on_window1, None),
-        torch.ones((len(on_window1), 1), dtype=torch.float64),
-    )
-    with pytest.raises(ValueError, match="mu must have shape"):
-        mask.shut_inlet_mask(
-            on_window1, torch.zeros((len(on_window1), 5), dtype=torch.float64)
-        )
-
-
-def test_evaluate_holds_a_shut_window_pane_at_room_temperature_with_finite_derivatives():
-    """The velocity seal's thermal twin: theta == theta_room on a shut pane, derivatives finite."""
+def test_evaluate_leaves_a_shut_window_pane_free_and_finite():
+    """No hard shut-inlet gate: theta on a shut pane is the head's own bounded value with finite
+    derivatives, and it is no longer pinned to theta_room by construction."""
     module = train_rans_temperature
     geometry, scales, grids, _ = _thermal_scene()
     mask = module.FluidMask(
@@ -570,7 +522,10 @@ def test_evaluate_holds_a_shut_window_pane_at_room_temperature_with_finite_deriv
     model = module.FourierMLP(n_f=8, width=16, layers=2).to(torch.float64)
     rng = np.random.default_rng(5)
     on_window2 = module.sample_patch(geometry.inlets[1], 16, rng)
-    shut = np.tile([0.5, 0.0, 0.5, 0.5, 0.5, 0.5, 0.2, 0.7], (len(on_window2), 1))
+    theta_in, theta_room = 0.2, 0.7
+    shut = np.tile(
+        [0.5, 0.0, 0.5, 0.5, 0.5, 0.5, theta_in, theta_room], (len(on_window2), 1)
+    )
     field = module.evaluate(
         model,
         mask,
@@ -579,21 +534,13 @@ def test_evaluate_holds_a_shut_window_pane_at_room_temperature_with_finite_deriv
         need_jacobian=True,
         need_laplacian=True,
     )
-    assert torch.allclose(field.theta, field.theta_room, atol=1e-12)
+    assert torch.isfinite(field.theta).all()
     assert field.grad_theta is not None and torch.isfinite(field.grad_theta).all()
     assert field.lap_theta is not None and torch.isfinite(field.lap_theta).all()
-
-    # the same pane with window 2 half open keeps a mixing fraction
-    live = np.tile([0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.2, 0.7], (len(on_window2), 1))
-    open_field = module.evaluate(
-        model,
-        mask,
-        module.to_features(on_window2, live, scales),
-        scales,
-        need_jacobian=False,
-        need_laplacian=False,
-    )
-    assert float((open_field.theta - open_field.theta_room).abs().max()) > 1e-6
+    assert torch.all(field.theta >= theta_in - 1e-9)
+    assert torch.all(field.theta <= theta_room + 1e-9)
+    # presence control: with the hard gate gone the pane is free to carry a mixing fraction
+    assert float((field.theta - field.theta_room).abs().max()) > 1e-6
 
 
 def _energy_residual_fixture(perturbed: bool):
