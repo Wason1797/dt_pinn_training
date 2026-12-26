@@ -47,14 +47,17 @@ OUTPUT_ROOT = REPO_ROOT / "outputs"
 
 log = logging.getLogger("rans")
 
-FLOOR_ENERGY = 0.5
+FLOOR_ENERGY = (
+    1.5  # raised with the split balancer: energy held 2.5 % of the 36k run at 0.5
+)
 FLOOR_WINDOWS_T = 2.0
 FLOOR_WALLS_T = 0.25
 FLOOR_CONTINUITY = 2.0
 FLOOR_WINDOWS = 2.0
 FLOOR_MOMENTUM = 0.5
 # momentum_z alone pays for Ri_0 (theta - theta_room); ft4 held it at 0.9-0.95 unaided while
-# the A13 probe residual equalled -buoyancy. Floors sum to 10.0 + 1.0 = 11.0 < 13 steady keys.
+# the A13 probe residual equalled -buoyancy. Floors sum to 12.0 < 13 steady keys: 8.25 against the
+# 9 airflow keys, 3.75 against the 3 thermal keys (the thermal group is floor-driven by design).
 FLOOR_MOMENTUM_Z = 1.5
 FLOOR_FLUX = 0.75
 FLOOR_DOOR_FLUX = 0.25
@@ -3456,6 +3459,23 @@ by zero: ``_weighted_loss`` reads ``weights.get("sealed", 0.0)``.
 """
 
 
+AIRFLOW_BALANCED_KEYS: Tuple[LossKey, ...] = (
+    "momentum_x",
+    "momentum_y",
+    "momentum_z",
+    "continuity",
+    "windows",
+    "doors",
+    "flux",
+    "slab_flux",
+    "door_flux",
+)
+THERMAL_BALANCED_KEYS: Tuple[LossKey, ...] = ("energy", "windows_t", "walls_t")
+"""The two ReLoBraLo groups: the airflow terms compete with each other, the thermal terms with each
+other, so a thermal spike cannot take the airflow softmax budget (and the reverse). Together they
+are exactly ``BALANCED_KEYS``."""
+
+
 class Residuals(TypedDict, total=False):
     """One step's raw residuals, in the shapes the reductions need.
 
@@ -3791,6 +3811,86 @@ class LossBalancer(Generic[BalancerKey]):
             key: float(probabilities[index]) * len(ratios)
             for index, key in enumerate(ratios)
         }
+
+
+class SplitLossBalancer:
+    """Two ``LossBalancer`` groups (airflow, thermal) behind the balancer's own interface.
+
+    ``AIRFLOW_BALANCED_KEYS`` and ``THERMAL_BALANCED_KEYS``; each group runs its own ratios, floors
+    and warm-up over the same shared generator (deterministic draws). The thermal floors saturate
+    that group's budget by construction (2.0 + 1.5 + 0.25 against K = 3), so the thermal weights
+    are floor-driven with ``energy`` free to rise above 1.5.
+    """
+
+    def __init__(
+        self,
+        alpha: float = 0.95,
+        beta: float = 0.99,
+        temperature: float = 1.0,
+        warmup_steps: int = BALANCER_WARMUP_STEPS,
+        base_weight: float = 1.0,
+        enabled: bool = True,
+        floors: Mapping[LossKey, float] | None = None,
+        generator: torch.Generator | None = None,
+    ) -> None:
+        floor_map: Dict[LossKey, float] = dict(floors or {})
+        # main() reads balancer.enabled every step; the split class must bind it itself
+        self.enabled = bool(enabled)
+        self.groups: Tuple[LossBalancer[LossKey], LossBalancer[LossKey]] = (
+            LossBalancer(
+                AIRFLOW_BALANCED_KEYS,
+                alpha=alpha,
+                beta=beta,
+                temperature=temperature,
+                warmup_steps=warmup_steps,
+                base_weight=base_weight,
+                enabled=enabled,
+                floors={
+                    key: floor_map[key]
+                    for key in AIRFLOW_BALANCED_KEYS
+                    if key in floor_map
+                },
+                generator=generator,
+            ),
+            LossBalancer(
+                THERMAL_BALANCED_KEYS,
+                alpha=alpha,
+                beta=beta,
+                temperature=temperature,
+                warmup_steps=warmup_steps,
+                base_weight=base_weight,
+                enabled=enabled,
+                floors={
+                    key: floor_map[key]
+                    for key in THERMAL_BALANCED_KEYS
+                    if key in floor_map
+                },
+                generator=generator,
+            ),
+        )
+
+    def initial_weights(self) -> Dict[LossKey, float]:
+        merged: Dict[LossKey, float] = {}
+        for group in self.groups:
+            merged.update(group.initial_weights())
+        return merged
+
+    def update(self, terms: Mapping[LossKey, torch.Tensor]) -> Dict[LossKey, float]:
+        merged: Dict[LossKey, float] = {}
+        for group in self.groups:
+            merged.update(group.update(terms))
+        return merged
+
+    def restore_weights(
+        self, saved: Mapping[LossKey, float], floors: Mapping[LossKey, float]
+    ) -> None:
+        """Resume path: reload saved weights, re-clamping each key to its floor."""
+        for group in self.groups:
+            for key in group.keys:
+                if key in saved:
+                    group.weights[key] = max(
+                        float(saved[key]), float(floors.get(key, 0.0))
+                    )
 
 
 def slab_flux_residual(
@@ -4358,7 +4458,7 @@ def training_step(
     batch: Batch,
     scales: Scales,
     stage: Stage,
-    balancer: LossBalancer[LossKey],
+    balancer: LossBalancer[LossKey] | SplitLossBalancer,
     weights: Weights,
 ) -> Tuple[torch.Tensor, StepRow]:
     """One forward + residual + weighted loss. Returns ``(loss, log row)``.
@@ -4390,7 +4490,7 @@ def accumulate_step(
     batch: Batch,
     scales: Scales,
     stage: Stage,
-    balancer: LossBalancer[LossKey],
+    balancer: LossBalancer[LossKey] | SplitLossBalancer,
     weights: Weights,
     chunks: int,
 ) -> Tuple[float, StepRow, TermValues]:
@@ -6462,8 +6562,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             "slab_flux": cfg.floor_slab_flux,
             "door_flux": cfg.floor_door_flux,
         }
-        balancer = LossBalancer(
-            keys,
+        balancer = SplitLossBalancer(
             alpha=cfg.balance_alpha,
             beta=cfg.balance_beta,
             floors=floors,
@@ -6478,11 +6577,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             # re-learns it from all-ones at a point where the run had spent thousands of steps on
             # it. The floor is re-applied because a checkpoint written before a floor changed must
             # not resurrect the weaker bound.
-            for key in keys:
-                if key in resumed_weights:
-                    balancer.weights[key] = max(
-                        float(resumed_weights[key]), float(floors.get(key, 0.0))
-                    )
+            balancer.restore_weights(resumed_weights, floors)
             weights = balancer.initial_weights()
             log.info("restored balancer weights from %s", cfg.resume)
         log.info(

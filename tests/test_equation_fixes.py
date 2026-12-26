@@ -747,3 +747,84 @@ def test_the_energy_residual_does_not_backpropagate_into_the_velocity_heads():
     # presence control: the temperature head is still trained by this term
     assert model.temperature[-1].weight.grad is not None
     assert float(model.temperature[-1].weight.grad.abs().max()) > 0.0
+
+
+def test_the_balancer_groups_partition_the_balanced_keys():
+    module = train_rans_temperature
+    assert set(module.AIRFLOW_BALANCED_KEYS) | set(module.THERMAL_BALANCED_KEYS) == set(
+        module.BALANCED_KEYS
+    )
+    assert not set(module.AIRFLOW_BALANCED_KEYS) & set(module.THERMAL_BALANCED_KEYS)
+    assert len(module.AIRFLOW_BALANCED_KEYS) == 9
+    assert module.THERMAL_BALANCED_KEYS == ("energy", "windows_t", "walls_t")
+
+
+def test_split_balancer_keeps_the_airflow_weights_identical_when_a_thermal_term_spikes():
+    """A 100x jump in a thermal term moves only the thermal group; the single balancer moved all.
+
+    Two split balancers built with the same seed see the same airflow terms and the same random
+    lookback draws; only one of them sees the spike, so their airflow weights must stay
+    bit-identical (comparing before/after on ONE balancer would be wrong: the rho draw advances
+    the weights of an unchanged group too).
+    """
+    module = train_rans_temperature
+
+    def build():
+        return module.SplitLossBalancer(
+            warmup_steps=0, base_weight=0.25, generator=torch.Generator().manual_seed(0)
+        )
+
+    base = {key: torch.tensor(0.01) for key in module.BALANCED_KEYS}
+    spiked = dict(base)
+    spiked["energy"] = torch.tensor(1.0)
+    quiet, noisy = build(), build()
+    for _ in range(3):
+        quiet.update(base)
+        noisy.update(base)
+    for _ in range(2):
+        quiet.update(base)
+        noisy.update(spiked)
+    quiet_weights, noisy_weights = quiet.initial_weights(), noisy.initial_weights()
+    for key in module.AIRFLOW_BALANCED_KEYS:
+        assert noisy_weights[key] == quiet_weights[key], key
+    assert noisy_weights["energy"] != quiet_weights["energy"]
+    # presence control: one balancer over all 12 keys moves the airflow weights on the same spike
+    single_quiet = module.LossBalancer(
+        module.BALANCED_KEYS,
+        warmup_steps=0,
+        base_weight=0.25,
+        generator=torch.Generator().manual_seed(0),
+    )
+    single_noisy = module.LossBalancer(
+        module.BALANCED_KEYS,
+        warmup_steps=0,
+        base_weight=0.25,
+        generator=torch.Generator().manual_seed(0),
+    )
+    for _ in range(3):
+        single_quiet.update(base)
+        single_noisy.update(base)
+    for _ in range(2):
+        single_quiet.update(base)
+        single_noisy.update(spiked)
+    control_quiet = single_quiet.initial_weights()
+    control_noisy = single_noisy.initial_weights()
+    assert any(
+        control_noisy[key] != control_quiet[key] for key in module.AIRFLOW_BALANCED_KEYS
+    )
+
+
+def test_split_balancer_restores_weights_through_both_groups():
+    module = train_rans_temperature
+    floors = {"energy": 1.5, "windows_t": 2.0, "walls_t": 0.25, "continuity": 2.0}
+    balancer = module.SplitLossBalancer(
+        floors=floors, base_weight=0.25, generator=torch.Generator().manual_seed(1)
+    )
+    balancer.restore_weights(
+        {"energy": 0.1, "windows_t": 3.0, "velocity_flux": 9.0}, floors
+    )
+    weights = balancer.initial_weights()
+    assert weights["energy"] == 1.5
+    assert weights["windows_t"] == 3.0
+    assert weights["continuity"] == 2.0
+    assert "velocity_flux" not in weights

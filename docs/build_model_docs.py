@@ -811,8 +811,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             Equation(
                 "12 &middot; loss floors over the 12 balanced keys (continuity, momentum x/y/z, "
                 "energy, windows, windows_t, doors, walls_t, flux, slab_flux, door_flux)",
-                r"\text{floor sum} = 2.0 + 2.0 + 2.0 + 0.5 + 0.5 + 1.5 + 0.5 + 0.25 + "
-                r"0.75 + 0.75 + 0.25 = 11.0 < 12",
+                r"\text{floor sum} = 2.0 + 2.0 + 2.0 + 0.5 + 0.5 + 1.5 + 1.5 + 0.25 + "
+                r"0.75 + 0.75 + 0.25 = 12.0 \le 12",
             ),
         ),
         symbols=(
@@ -1193,8 +1193,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "there is no initial-condition term and no time term: the 13 logged loss keys "
                     "are momentum (x, y, z), continuity, energy, windows, windows_t, doors, "
                     "walls_t, flux, slab_flux, door_flux and sealed. The ReLoBraLo balancer "
-                    "excludes sealed (structurally zero), so 12 keys carry weights; every floor "
-                    "is the one listed in equation 12."
+                    "excludes sealed (structurally zero), so 12 keys carry weights. Two "
+                    "ReLoBraLo groups are balanced separately (nine airflow terms: momentum "
+                    "x/y/z, continuity, windows, doors, flux, slab_flux, door_flux; three "
+                    "thermal terms: energy, windows_t, walls_t), so a thermal spike cannot take "
+                    "the airflow budget. Every floor is the one listed in equation 12."
                 ),
             ),
             (

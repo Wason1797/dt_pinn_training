@@ -209,7 +209,25 @@ def test_balancer_floors_are_scaled_below_the_term_count():
         "door_flux": cfg.floor_door_flux,
     }
     steady = Stage("steady", 1, 3e-4, True, SampleConfig(1, 1, 1))
-    assert sum(floors.values()) == 11.0
+    airflow = sum(
+        floors[key]
+        for key in (
+            "windows",
+            "continuity",
+            "momentum_x",
+            "momentum_y",
+            "momentum_z",
+            "flux",
+            "slab_flux",
+            "door_flux",
+        )
+    )
+    thermal = floors["windows_t"] + floors["energy"] + floors["walls_t"]
+    assert sum(floors.values()) == 12.0
+    assert airflow == 8.25 and airflow < 9
+    # the thermal group's floors exceed its own K = 3: that group is floor-driven by design
+    assert thermal == 3.75
+    assert floors["energy"] == 1.5
     assert floors["momentum_z"] == 1.5
     assert floors["momentum_z"] > floors["momentum_x"]
     assert sum(floors.values()) < len(LOSS_KEYS)
@@ -272,7 +290,7 @@ def test_thermal_run_config_defaults_and_cli_overrides():
     assert (cfg.lr_stage1, cfg.lr, cfg.lr_stage3) == (8e-4, 3e-4, 8e-5)
     assert cfg.wall_band == 0.04 and cfg.points_walls == 1600
     assert (cfg.floor_energy, cfg.floor_windows_t, cfg.floor_walls_t) == (
-        0.5,
+        1.5,
         2.0,
         0.25,
     )
