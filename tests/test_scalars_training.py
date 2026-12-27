@@ -192,6 +192,7 @@ def test_make_scalar_batch_shapes_and_scenario_rows():
     assert batch.bulk_points.shape == (b, cfg.global_bulk_points, 3)
     assert batch.window_global_points.shape == (b, 6, cfg.global_patch_points, 3)
     assert batch.wall_global_points.shape == (b, cfg.global_patch_points, 3)
+    assert batch.door_global_points.shape == (b, 2, cfg.global_patch_points, 3)
     assert 460.0 < batch.wall_area < 500.0
     assert float(batch.setup.n_people[0]) == 0.0
     assert bool(torch.all(batch.setup.window_mus[1] == 0.0))

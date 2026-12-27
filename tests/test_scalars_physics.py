@@ -848,3 +848,65 @@ def test_prior_delta_vent_is_temperature_only():
     assert abs(float(delta[0, 2]) - (16.0 - 22.0)) < 1e-6
     assert mu.shape == (7, 6)
     assert theta_in.shape == (7, 1) and theta_room.shape == (7, 1)
+
+
+def test_door_outflow_net_vent_flux_is_zero_on_uniform_field_and_safe_at_zero_flow():
+    from training.train_scalars_pinn import door_outflow_net_vent_flux
+
+    areas_win = torch.full((6,), 1.75, dtype=torch.float64)
+    areas_door = torch.full((2,), 2.10, dtype=torch.float64)
+    phi_in = torch.tensor([420.0, 0.008, 16.0], dtype=torch.float64)
+    pred_doors = phi_in.view(1, 1, 3).expand(2, 24, 3).clone().requires_grad_(True)
+    u_in = torch.full((6,), 1.5, dtype=torch.float64)
+    u_out = torch.full(
+        (2, 24), 3.6, dtype=torch.float64
+    )  # (2, Gp): one speed per door point
+
+    # exact zero on any uniform field, whatever the Monte-Carlo q_in / q_out are
+    flux = door_outflow_net_vent_flux(
+        u_in, areas_win, u_out, areas_door, pred_doors, phi_in
+    )
+    assert torch.allclose(flux, torch.zeros(3, dtype=torch.float64), atol=1e-12)
+
+    # zero outflow (early t, or mu = 0) takes the area-weighted fallback: still exact zero,
+    # with a finite gradient (q_in = 6 * 1.75 * 1.5 = 15.75 m3/s over 48 door points)
+    u_out_zero = torch.zeros((2, 24), dtype=torch.float64)
+    flux_zero = door_outflow_net_vent_flux(
+        u_in, areas_win, u_out_zero, areas_door, pred_doors, phi_in
+    )
+    assert torch.allclose(flux_zero, torch.zeros(3, dtype=torch.float64), atol=1e-12)
+    flux_zero.sum().backward()
+    assert bool(torch.isfinite(pred_doors.grad).all())
+    assert abs(float(pred_doors.grad[0, 0, 0]) + 15.75 / 48.0) < 1e-9
+
+    # a door field 10 ppm below outdoor drains the budget at q_in * 10 ppm
+    lower = pred_doors.detach().clone()
+    lower[:, :, 0] = 410.0
+    drained = door_outflow_net_vent_flux(
+        u_in, areas_win, u_out, areas_door, lower, phi_in
+    )
+    assert abs(float(drained[0]) - 15.75 * 10.0) < 1e-9
+    assert abs(float(drained[2])) == 0.0
+
+    # the door mean is flux-weighted POINTWISE: door 0 carries a speed and a scalar rising
+    # together (u 1..3 m/s, CO2 400..440 ppm), door 1 is uniform at 2 m/s and 420 ppm. The
+    # product of the two means (the mean-of-u bug) reads exactly 0.0 on this fixture.
+    mixed_u = torch.stack(
+        [torch.linspace(1.0, 3.0, 24), torch.full((24,), 2.0)], dim=0
+    ).to(torch.float64)
+    mixed_phi = torch.empty((2, 24, 3), dtype=torch.float64)
+    mixed_phi[0, :, 0] = torch.linspace(400.0, 440.0, 24)
+    mixed_phi[0, :, 1] = 0.008
+    mixed_phi[0, :, 2] = 16.0
+    mixed_phi[1, :, 0] = 420.0
+    mixed_phi[1, :, 1] = 0.008
+    mixed_phi[1, :, 2] = 16.0
+    pointwise = door_outflow_net_vent_flux(
+        u_in, areas_win, mixed_u, areas_door, mixed_phi, phi_in
+    )
+    a = float(areas_door[0])
+    door0_flux = float((mixed_u[0] * mixed_phi[0, :, 0]).mean())
+    door0_q = float(mixed_u[0].mean())
+    door_mean = (a * door0_flux + a * 2.0 * 420.0) / (a * door0_q + a * 2.0)
+    q_in = float((areas_win * u_in).sum())
+    assert abs(float(pointwise[0]) - q_in * (420.0 - door_mean)) < 1e-9
