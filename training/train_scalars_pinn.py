@@ -2367,7 +2367,7 @@ def compute_loss_terms(
         delta_d, mu_d, theta_in_d, theta_room_d = scenario_prior_inputs(
             setup, index, n_d
         )
-        pred_d, _, grad_d, _ = evaluate_scalar_model(
+        _, _, grad_d, _ = evaluate_scalar_model(
             model,
             basis,
             x_d,
