@@ -1153,6 +1153,37 @@ def global_conservation_residual(
     return raw
 
 
+SHUT_ACCUMULATION_REF = 0.12
+SHUT_ACCUMULATION_FLOOR = 0.22
+
+
+def shut_accumulation_scale(
+    n_people: torch.Tensor,
+    q_in_m3_s: torch.Tensor,
+    source_rate: float,
+    volume_m3: float,
+    delta_phi: float,
+    t_ref: float = HORIZON_S,
+) -> torch.Tensor:
+    """(1,) detached divisor equalising the shut-room source signal across the three fields.
+
+    For a shut occupied room the dimensionless budget residual is
+    ``(t_ref / V) * N * source_rate / delta_phi``: 0.1197 for CO2, 0.0274 for H2O and 0.0420
+    for temperature at 30 people, so the H2O term is 19x weaker in L2 and temperature 8x.
+    Dividing by ``clamp(expected / SHUT_ACCUMULATION_REF, SHUT_ACCUMULATION_FLOOR, 1.0)``
+    equalises all three to ``SHUT_ACCUMULATION_REF`` up to the floor; a room with an open
+    window (``q_in > 1e-6``) or no people is returned unchanged.
+    """
+    is_shut_occupied = (q_in_m3_s <= 1e-6) & (n_people > 0.0)
+    expected_norm = (
+        (t_ref / float(volume_m3)) * n_people * float(source_rate) / float(delta_phi)
+    )
+    ratio = torch.clamp(
+        expected_norm / SHUT_ACCUMULATION_REF, min=SHUT_ACCUMULATION_FLOOR, max=1.0
+    )
+    return torch.where(is_shut_occupied, ratio, torch.ones_like(ratio)).detach()
+
+
 DEFAULT_SCALAR_FLOOR_PDE = 0.5
 DEFAULT_SCALAR_FLOOR_WINDOW = 0.75
 DEFAULT_SCALAR_FLOOR_BC = 0.5
@@ -2198,16 +2229,25 @@ def compute_loss_terms(
             )
         psych_bulk = psychrometric_penalty(pred_bulk).mean()
         for field in range(3):
+            source_rate = (
+                SOURCE_CO2 if field == 0 else SOURCE_H2O if field == 1 else SOURCE_HEAT
+            )
             wall_loss = wall_loss_t if field == 2 else torch.zeros_like(wall_loss_t)
             residual_glob = global_conservation_residual(
                 mean_dphi_dt[field].reshape(1),
                 setup.n_people[index].reshape(1),
-                SOURCE_CO2 if field == 0 else SOURCE_H2O if field == 1 else SOURCE_HEAT,
+                source_rate,
                 window_exchange[field : field + 1],
                 wall_loss.reshape(1),
                 volume,
                 FIELD_DELTAS[field],
                 q_in_m3_s=q_in_g,
+            ) / shut_accumulation_scale(
+                setup.n_people[index].reshape(1),
+                q_in_g,
+                source_rate,
+                volume,
+                FIELD_DELTAS[field],
             )
             key = (
                 "mass_co2"

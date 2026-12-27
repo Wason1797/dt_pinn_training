@@ -208,7 +208,7 @@ def test_make_scalar_batch_shapes_and_scenario_rows():
 
 
 def test_twelve_loss_keys_are_finite_with_gradients(tmp_path):
-    from tests.scalars_support import smoke_room
+    from tests.scalars_support import randomise_scalar_heads, smoke_room
     from training.train_rans_temperature import reference_scales
     from training.train_scalars_pinn import (
         SCALAR_LOSS_KEYS,
@@ -244,6 +244,7 @@ def test_twelve_loss_keys_are_finite_with_gradients(tmp_path):
     )
     torch.manual_seed(0)
     model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    randomise_scalar_heads(model, seed=0)
     losses = compute_loss_terms(
         model, basis, occupancy, flow, batch, cfg, 1.0, batch.window_areas
     )

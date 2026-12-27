@@ -47,7 +47,7 @@ def tiny_flow_checkpoint(tmp_path):
 
 def randomise_scalar_heads(model: torch.nn.Module, seed: int = 0) -> None:
     """Fill the three head last layers so a fresh model's field is not identically phi0."""
-    import torch.nn as nn
+    from torch import nn
 
     gen = torch.Generator().manual_seed(int(seed))
     with torch.no_grad():

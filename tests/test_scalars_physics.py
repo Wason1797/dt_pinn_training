@@ -685,6 +685,83 @@ def test_door_outflow_helper_is_deleted():
     assert not hasattr(train_mod, "DOOR_OUTFLOW_MIN_M3_S")
 
 
+def test_shut_accumulation_scale_equalises_h2o_and_temp_with_co2():
+    from training.train_scalars_pinn import (
+        DELTA_C_PPM,
+        DELTA_T_C,
+        DELTA_X,
+        HORIZON_S,
+        SHUT_ACCUMULATION_FLOOR,
+        SHUT_ACCUMULATION_REF,
+        SOURCE_CO2,
+        SOURCE_H2O,
+        SOURCE_HEAT,
+        shut_accumulation_scale,
+    )
+
+    volume = 413.4378
+    n30 = torch.tensor([30.0])
+    shut = torch.tensor([0.0])
+
+    def expected_norm(source: float, delta_phi: float) -> float:
+        return (HORIZON_S / volume) * 30.0 * source / delta_phi
+
+    for source, delta_phi in (
+        (SOURCE_CO2, DELTA_C_PPM),
+        (SOURCE_H2O, DELTA_X),
+        (SOURCE_HEAT, DELTA_T_C),
+    ):
+        divisor = float(shut_accumulation_scale(n30, shut, source, volume, delta_phi))
+        expected = expected_norm(source, delta_phi) / SHUT_ACCUMULATION_REF
+        assert abs(divisor - expected) < 1e-6 * expected
+        # dividing by the divisor puts every field on the same SHUT_ACCUMULATION_REF level
+        assert abs(
+            expected_norm(source, delta_phi) / divisor - SHUT_ACCUMULATION_REF
+        ) < (1e-6 * SHUT_ACCUMULATION_REF)
+    # a floor for small occupancy, no scaling in an open room or an empty closed room
+    assert (
+        abs(
+            float(
+                shut_accumulation_scale(
+                    torch.tensor([1.0]), shut, SOURCE_H2O, volume, DELTA_X
+                )
+            )
+            - SHUT_ACCUMULATION_FLOOR
+        )
+        < 1e-6
+    )
+    assert (
+        float(
+            shut_accumulation_scale(
+                n30, torch.tensor([1.0]), SOURCE_H2O, volume, DELTA_X
+            )
+        )
+        == 1.0
+    )
+    assert (
+        float(
+            shut_accumulation_scale(
+                torch.tensor([0.0]), shut, SOURCE_H2O, volume, DELTA_X
+            )
+        )
+        == 1.0
+    )
+    # the shut threshold is q_in <= 1e-6 m3/s: 1e-9 fires, 1e-3 does not
+    fired = float(
+        shut_accumulation_scale(n30, torch.tensor([1e-9]), SOURCE_H2O, volume, DELTA_X)
+    )
+    expected_h2o = expected_norm(SOURCE_H2O, DELTA_X) / SHUT_ACCUMULATION_REF
+    assert abs(fired - expected_h2o) < 1e-6 * expected_h2o
+    assert (
+        float(
+            shut_accumulation_scale(
+                n30, torch.tensor([1e-3]), SOURCE_H2O, volume, DELTA_X
+            )
+        )
+        == 1.0
+    )
+
+
 def test_mean_square_is_the_shared_reduction():
     from training.train_scalars_pinn import mean_square
 
