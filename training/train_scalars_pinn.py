@@ -1153,54 +1153,6 @@ def global_conservation_residual(
     return raw
 
 
-DOOR_OUTFLOW_MIN_M3_S = 1e-4
-
-
-def door_outflow_net_vent_flux(
-    u_in_w: torch.Tensor,
-    areas_win: torch.Tensor,
-    u_out_d: torch.Tensor,
-    areas_door: torch.Tensor,
-    pred_doors_g: torch.Tensor,
-    phi_in: torch.Tensor,
-    q_out_floor: float = DOOR_OUTFLOW_MIN_M3_S,
-) -> torch.Tensor:
-    """(3,) net ventilation flux ``Q_in * (phi_in - phi_door_bar)``, difference form.
-
-    ``u_in_w`` (6,) is the area-mean inward normal speed per window and ``u_out_d`` (2, Gp) the
-    outward normal speed at every door patch point (detached); ``areas_win`` (6,) and
-    ``areas_door`` (2,) their areas; ``pred_doors_g`` (2, Gp, 3) the predicted field on the door
-    patches (live graph) and ``phi_in`` (3,) the outdoor values. ``phi_door_bar`` is the
-    flux-weighted door mean ``sum_d A_d mean_g(u_d phi_d) / sum_d A_d mean_g(u_d)`` — the
-    pointwise product, never ``mean(u) * mean(phi)``. Every argument is cast to
-    ``pred_doors_g``'s device and dtype, so the caller can pass CPU float32 area tensors next to
-    MPS predictions. The difference form (a) is 0 on a uniform field (to float32 round-off) at
-    any q_in / q_out, (b) avoids the cancellation of two ~420 * Q_in numbers, and (c) falls back
-    to the area-weighted door mean when ``Q_out <= q_out_floor`` (early t or a shut room), so
-    the gradient stays finite instead of 0/0. It is shift-invariant in Celsius/Kelvin.
-    """
-    dtype, device = pred_doors_g.dtype, pred_doors_g.device
-    u_in = u_in_w.detach().to(device=device, dtype=dtype).clamp(min=0.0)
-    u_out = u_out_d.detach().to(device=device, dtype=dtype).clamp(min=0.0)
-    a_win = areas_win.detach().to(device=device, dtype=dtype).reshape(-1)
-    a_door = areas_door.detach().to(device=device, dtype=dtype).reshape(-1)
-    phi_in_vec = phi_in.detach().to(device=device, dtype=dtype).reshape(3)
-
-    q_in = (a_win * u_in).sum()
-    q_out = (a_door * u_out.mean(dim=1)).sum()
-    if float(q_out.item()) > float(q_out_floor):
-        weighted = (
-            a_door[:, None] * (u_out[:, :, None] * pred_doors_g).mean(dim=1)
-        ).sum(dim=0)
-        phi_door_bar = weighted / q_out
-    else:
-        area_total = a_door.sum().clamp(min=1e-12)
-        phi_door_bar = (a_door[:, None] * pred_doors_g.mean(dim=1)).sum(
-            dim=0
-        ) / area_total
-    return q_in * (phi_in_vec - phi_door_bar)
-
-
 DEFAULT_SCALAR_FLOOR_PDE = 0.5
 DEFAULT_SCALAR_FLOOR_WINDOW = 0.75
 DEFAULT_SCALAR_FLOOR_BC = 0.5
@@ -2194,19 +2146,6 @@ def compute_loss_terms(
         door_g = batch.door_global_points[index].reshape(-1, 3)
         n_dg = door_g.shape[0]
         x_dg = (door_g - centre) / l_ref
-        mu_dg, theta_in_dg, theta_room_dg = scenario_flow_inputs(setup, index, n_dg)
-        u_dg, _, _ = flow.query(
-            x_dg, mu_dg, theta_in_dg, theta_room_dg, need_shear=False
-        )
-        door_normals_g = batch.door_normals.to(
-            dtype=dtype, device=device
-        ).repeat_interleave(cfg.global_patch_points, dim=0)
-        u_out_g = (
-            (u_dg * door_normals_g)
-            .sum(dim=1, keepdim=True)
-            .clamp(min=0.0)
-            .reshape(2, cfg.global_patch_points)
-        )
         pred_dg = evaluate_scalar_model(
             model,
             basis,
@@ -2218,13 +2157,16 @@ def compute_loss_terms(
             blobs_a,
             deriv_order=0,
         )[0].reshape(2, cfg.global_patch_points, 3)
-        net_vent_flux = door_outflow_net_vent_flux(
-            u_in_g.reshape(6),
-            batch.window_areas,
-            u_out_g,
-            batch.door_areas,
-            pred_dg,
-            scenario_phi_in(setup, index),
+        room_mean_phi = pred_bulk.mean(dim=0)
+        window_exchange = torch.stack(
+            [
+                (
+                    window_areas_t
+                    * u_in_g[:, 0]
+                    * (phi_in_all[field][index] - room_mean_phi[field])
+                ).sum()
+                for field in range(3)
+            ]
         )
         wall_g = batch.wall_global_points[index]
         n_wall_g = wall_g.shape[0]
@@ -2261,7 +2203,7 @@ def compute_loss_terms(
                 mean_dphi_dt[field].reshape(1),
                 setup.n_people[index].reshape(1),
                 SOURCE_CO2 if field == 0 else SOURCE_H2O if field == 1 else SOURCE_HEAT,
-                net_vent_flux[field : field + 1],
+                window_exchange[field : field + 1],
                 wall_loss.reshape(1),
                 volume,
                 FIELD_DELTAS[field],
