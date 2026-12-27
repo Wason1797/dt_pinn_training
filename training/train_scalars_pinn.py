@@ -956,7 +956,11 @@ def assert_compatible_geometry(flow_scales: Scales, scalar_scales: Scales) -> No
 
 
 class FrozenFlowBackbone:
-    """The frozen v8 airflow/turbulence network; its time column is the v8 global time s(t)."""
+    """The frozen steady thermal airflow backbone (a Fourier-MLP flow checkpoint).
+
+    The flow model is steady, so it has no time column and the scalar model alone owns
+    time; the thermal inputs are clamped to the v12 [10, 40] C box in ``query``.
+    """
 
     def __init__(self, checkpoint_path: Path | str, device: str = "cpu") -> None:
         self.path = Path(checkpoint_path)
