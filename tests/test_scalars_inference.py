@@ -166,3 +166,43 @@ def test_eval_scalars_script_writes_the_audit(tmp_path):
     assert isinstance(result["all_passed"], bool)
     assert script.flow_fingerprint_matches({"flow": {"sha256": "x"}}, "x")
     assert not script.flow_fingerprint_matches({"flow": {"sha256": "x"}}, "y")
+
+
+def test_inference_applies_the_ventilation_prior(tmp_path):
+    script = _load_script("inference/14_inference_scalars.py")
+    geometry, basis, flow, model, _, _ = _pair(tmp_path)
+    readings = {
+        name: {"co2_ppm": 520.0, "temp_c": 22.0, "rh_pct": 50.0}
+        for name in SENSOR_NAMES
+    }
+    coords = script.room_lattice(geometry.bounds, 3)
+    outdoor = {"co2_ppm": 420.0, "temp_c": 16.0, "rh_pct": 45.0}
+    areas = np.array([patch.area for patch in geometry.inlets])
+
+    def rollout():
+        return script.predict_room_horizon(
+            readings,
+            [0.5] * 6,
+            outdoor,
+            [0],
+            coords,
+            ModuleAReconstructor(basis),
+            flow,
+            model,
+            basis,
+            areas,
+            device="cpu",
+        )
+
+    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
+    with_prior = rollout()
+    # the same weights with the prior switched off is exactly the 4-argument branch, so this
+    # isolates the prior: if the rollout ignored it, the two runs would be identical.
+    model.vent_prior.has_prior.fill_(False)
+    without_prior = rollout()
+    assert not np.allclose(
+        with_prior[0]["co2_dry_ppm"], without_prior[0]["co2_dry_ppm"], atol=1e-6
+    )
+    assert np.allclose(
+        with_prior[0]["velocity_ms"], without_prior[0]["velocity_ms"], atol=1e-6
+    )

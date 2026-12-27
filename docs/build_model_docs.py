@@ -1354,6 +1354,13 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "probe values at t = 0, an occupancy count 0-40 that drives the spot sources, and "
             "six window inlet speeds. The model is trained against physics, not measurements; "
             "its gates S1-S6 compare it with a well-mixed box model.</p>"
+            "<p>The trained field is <code>phi0 + g(tau) * scale * delta_net + "
+            "g(tau) * m_v12(x) * (phi_in - phi0_mean)</code>: the second term is the "
+            "decoupled six-channel thermal head of the frozen flow model, which supplies the "
+            "ventilation plume shape <code>m_v12</code> (a mixing fraction in [0, 1] built "
+            "from one logit per window) from step 0. Its spatial derivatives are evaluated "
+            "analytically and detached, and <code>g(tau) = 1 - exp(-(2 + 30 Q*) tau)</code> "
+            "is the same time gate the trained branch uses.</p>"
         ),
         commands=(
             Command(
@@ -1397,14 +1404,20 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_scalar_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>scalars_rff_mlp_v2</code>. Keys: <code>model_arch</code>, "
-            "<code>model</code>, <code>model_shape</code> (cond_dim, n_rff, width, layers, "
-            "seed), <code>config</code>, <code>basis</code> (initial-field basis), "
-            "<code>scales</code> (the three field scales), <code>flow</code> (path, sha256, "
+            "<code>scalars_rff_mlp_v3</code>. Keys: <code>model_arch</code>, "
+            "<code>model</code> (the trained network plus the frozen "
+            "<code>vent_prior</code> submodule: the flow's Fourier lift and its six-channel "
+            "temperature head, with a bool buffer <code>has_prior</code>), "
+            "<code>model_shape</code> (cond_dim, n_rff, width, layers, seed, "
+            "vent_prior_n_f, vent_prior_head_width, has_vent_prior), <code>config</code>, "
+            "<code>basis</code> (initial-field basis), <code>scales</code> (the three field "
+            "scales), <code>flow</code> (path, sha256, "
             "model_arch, scales of the frozen backbone), <code>spots</code>, "
             "<code>anchor_coords</code>, <code>sensor_coords</code>, <code>iteration</code>, "
             "<code>stage_index</code>, <code>stage_step</code>, <code>optimiser</code> state, "
             "<code>balancer_weights</code>, <code>history</code>, <code>data_free</code>. "
+            "Because the prior lives inside the state dict, a scalar checkpoint predicts "
+            "without the flow file. "
             "<code>--resume</code> restores all of it and refuses a checkpoint whose flow sha256 "
             "or room basis differs."
         ),

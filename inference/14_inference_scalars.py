@@ -45,6 +45,7 @@ from training.train_scalars_pinn import (
     co2_wet_from_dry,
     load_scalar_checkpoint,
     rh_to_xh2o_np,
+    scalar_field_with_prior,
     xh2o_to_rh,
 )
 
@@ -136,6 +137,11 @@ def predict_room_horizon(
         .unsqueeze(0)
         .expand(query_coords_m.shape[0], -1)
     )
+    phi_in = torch.as_tensor(
+        [float(outdoor["co2_ppm"]), x_in_np, float(outdoor["temp_c"])],
+        dtype=dtype,
+        device=dev,
+    )
     results: list[dict[str, object]] = []
     for step_index, n_people in enumerate(people_schedule):
         n_tensor = torch.tensor([float(n_people)], dtype=dtype, device=dev)
@@ -152,21 +158,39 @@ def predict_room_horizon(
             phi0_a.unsqueeze(0),
             areas,
         )[0]
-        tau_one_q = torch.ones((query_coords_m.shape[0], 1), dtype=dtype, device=dev)
-        pred_q = scalar_model(
+        delta_vent = (phi_in - phi0_a.mean(dim=0)).reshape(1, 3)
+        theta_room = (float(phi0_a[:, 2].mean()) - T_MIN_C) / DELTA_T_C
+        n_q = query_coords_m.shape[0]
+        tau_one_q = torch.ones((n_q, 1), dtype=dtype, device=dev)
+        pred_q, _, _, _ = scalar_field_with_prior(
+            scalar_model,
             x_tilde_q,
             tau_one_q,
-            cond.unsqueeze(0).expand(query_coords_m.shape[0], -1),
+            cond.unsqueeze(0).expand(n_q, -1),
             phi0_q,
+            delta_vent,
+            mu_t,
+            torch.full((n_q, 1), theta_in, dtype=dtype, device=dev),
+            torch.full((n_q, 1), theta_room, dtype=dtype, device=dev),
+            deriv_order=0,
         )
-        tau_one_a = torch.ones((ANCHOR_COORDS_M.shape[0], 1), dtype=dtype, device=dev)
-        next_phi0_a = scalar_model(
+        n_a = ANCHOR_COORDS_M.shape[0]
+        mu_t_a = (
+            torch.as_tensor(mu, dtype=dtype, device=dev).unsqueeze(0).expand(n_a, -1)
+        )
+        tau_one_a = torch.ones((n_a, 1), dtype=dtype, device=dev)
+        next_phi0_a, _, _, _ = scalar_field_with_prior(
+            scalar_model,
             x_tilde_a,
             tau_one_a,
-            cond.unsqueeze(0).expand(ANCHOR_COORDS_M.shape[0], -1),
+            cond.unsqueeze(0).expand(n_a, -1),
             phi0_a,
+            delta_vent,
+            mu_t_a,
+            torch.full((n_a, 1), theta_in, dtype=dtype, device=dev),
+            torch.full((n_a, 1), theta_room, dtype=dtype, device=dev),
+            deriv_order=0,
         )
-        theta_room = (float(phi0_a[:, 2].mean()) - T_MIN_C) / DELTA_T_C
         u_flow, _, _ = flow.query(
             x_tilde_q,
             mu_t,
