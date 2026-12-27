@@ -797,3 +797,25 @@ def test_extremum_principle_penalty_bounds_the_upper_end_only_for_an_empty_room(
     assert abs(float(empty[2]) - (1.0 / 30.0) ** 2 / 2.0) < 1e-15
     occupied = extremum_principle_penalty(warm, phi0, phi_in, t_room, 5)
     assert float(occupied.abs().max()) == 0.0  # sources may raise the ceiling
+
+
+def test_extremum_principle_penalty_flattens_3d_input_and_gates_windows_open():
+    from training.train_scalars_pinn import audit_setup, extremum_principle_penalty
+
+    setup = audit_setup(15, [0.0] * 6, 420.0, 16.0, 45.0, 22.0, 900.0, 50.0, 22.0)
+    phi_in = torch.tensor([420.0, 0.008, 16.0])
+    phi0 = torch.tensor([[900.0, 0.010, 22.0]])
+    pred = torch.tensor([[[409.0, 0.010, 22.0], [900.0, 0.010, 22.0]]])  # (1, 2, 3)
+    shut = extremum_principle_penalty(
+        pred, phi0, phi_in, setup.t_room_c[0], 15.0, windows_open=False
+    )
+    opened = extremum_principle_penalty(
+        pred, phi0, phi_in, setup.t_room_c[0], 15.0, windows_open=True
+    )
+    assert shut.shape == (3,)
+    # shut room: the floor is phi0_min = 900 ppm, so 409 is a 491 ppm violation on 1 of 2 points
+    assert abs(float(shut[0]) - ((900.0 - 409.0) / 1000.0) ** 2 / 2.0) < 1e-9
+    # open room: the floor is min(900, 420) = 420 ppm, an 11 ppm violation on 1 of 2 points
+    assert abs(float(opened[0]) - ((420.0 - 409.0) / 1000.0) ** 2 / 2.0) < 1e-9
+    assert float(opened[1]) == 0.0 and float(opened[2]) == 0.0
+    assert float(shut[1]) == 0.0 and float(shut[2]) == 0.0

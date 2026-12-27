@@ -1717,6 +1717,10 @@ def mean_square(values: torch.Tensor) -> torch.Tensor:
 
 
 EXTREMUM_PENALTY_WEIGHT = 1.0
+# Measured on outputs/2026-12-26/scalars_pinn at 25 000 steps: the S7 CO2 trough (20 of 256
+# points, 10.94 ppm under 420) is 9.5e-6 of the term; x20 = 1.9e-4 against pde_co2 0.127
+# (670x below). The weight is not the lever - the pooled guard is a correctness fix, and
+# raising the weight needs a measured budget first.
 
 
 def extremum_principle_penalty(
@@ -1725,33 +1729,44 @@ def extremum_principle_penalty(
     phi_in: torch.Tensor,
     t_room_c: torch.Tensor,
     n_people: float,
+    *,
+    windows_open: bool = True,
 ) -> torch.Tensor:
-    """(N, 3) predictions -> (3,) squared pointwise extremum-principle violation per field.
+    """(N, 3) or (..., 3) predictions -> (3,) squared pointwise extremum-principle violation.
 
-    With non-negative occupant sources, the inflow at ``phi_in`` and a Robin wall at
-    ``t_room_c`` no point may fall below ``min(phi0_min, phi_in)`` (temperature:
-    ``min(phi0_min, T_in, T_room)``); a room with ``n_people == 0`` may not exceed the matching
-    maximum either. ``phi0_samples`` must hold Phi_0 at *every* point set the penalty is
-    applied to, so a spatial pocket of the initial field is never scored as a violation.
-    Scaled by FIELD_DELTAS, i.e. the same units as the normalised residuals it is added to.
+    With non-negative occupant sources, the inflow at ``phi_in`` (only when a window is open,
+    ``windows_open``) and a Robin wall at ``t_room_c`` no point may fall below
+    ``min(phi0_min, phi_in)`` (temperature: ``min(phi0_min, T_in, T_room)``); a room with
+    ``n_people == 0`` may not exceed the matching maximum either. ``phi0_samples`` must hold
+    Phi_0 at *every* point the penalty scores. Any leading shape is flattened, so a door patch
+    ``(2, Gp, 3)`` is scored pointwise. Scaled by FIELD_DELTAS.
     """
-    dtype, device = pred.dtype, pred.device
-    samples = phi0_samples.detach().to(device=device, dtype=dtype)
+    flat_pred = pred.reshape(-1, 3)
+    dtype, device = flat_pred.dtype, flat_pred.device
+    samples = phi0_samples.detach().reshape(-1, 3).to(device=device, dtype=dtype)
     p0_min = samples.amin(dim=0)
     p0_max = samples.amax(dim=0)
     phi_in_vec = phi_in.detach().to(device=device, dtype=dtype).reshape(3)
     t_room_val = t_room_c.detach().to(device=device, dtype=dtype).reshape(())
 
-    floor = torch.minimum(p0_min, phi_in_vec)
-    floor = torch.stack([floor[0], floor[1], torch.minimum(floor[2], t_room_val)])
+    base_floor = torch.minimum(p0_min, phi_in_vec) if windows_open else p0_min
+    floor = torch.stack(
+        [base_floor[0], base_floor[1], torch.minimum(base_floor[2], t_room_val)]
+    )
     scale = torch.as_tensor(FIELD_DELTAS, dtype=dtype, device=device)
-    under = (F.relu(floor.unsqueeze(0) - pred) / scale.unsqueeze(0)).pow(2).mean(dim=0)
+    under = (
+        (F.relu(floor.unsqueeze(0) - flat_pred) / scale.unsqueeze(0)).pow(2).mean(dim=0)
+    )
 
     if float(n_people) == 0.0:
-        ceil = torch.maximum(p0_max, phi_in_vec)
-        ceil = torch.stack([ceil[0], ceil[1], torch.maximum(ceil[2], t_room_val)])
+        base_ceil = torch.maximum(p0_max, phi_in_vec) if windows_open else p0_max
+        ceil = torch.stack(
+            [base_ceil[0], base_ceil[1], torch.maximum(base_ceil[2], t_room_val)]
+        )
         over = (
-            (F.relu(pred - ceil.unsqueeze(0)) / scale.unsqueeze(0)).pow(2).mean(dim=0)
+            (F.relu(flat_pred - ceil.unsqueeze(0)) / scale.unsqueeze(0))
+            .pow(2)
+            .mean(dim=0)
         )
         return under + over
     return under
@@ -2010,26 +2025,18 @@ def compute_loss_terms(
         blobs_c = setup.blob_centres_m[index]
         blobs_a = setup.blob_amplitudes[index]
         phi_in_vec = scenario_phi_in(setup, index).detach()
-        # Phi_0 at every point set the extremum bound scores, so a legitimate spatial pocket of
-        # the initial field can never be mistaken for a violation at tau = 0.
-        phi0_samples = torch.cat(
-            [
-                evaluate_initial_field(
-                    (batch.interior[index] - centre) / l_ref,
-                    coefficients,
-                    basis,
-                    blobs_c,
-                    blobs_a,
-                ),
-                evaluate_initial_field(
-                    (batch.bulk_points[index] - centre) / l_ref,
-                    coefficients,
-                    basis,
-                    blobs_c,
-                    blobs_a,
-                ),
-            ],
-            dim=0,
+        # Phi_0 at every point the pooled extremum bound scores (interior, bulk and the door
+        # patch), so a legitimate spatial pocket of the initial field is never a violation.
+        door_g = batch.door_global_points[index].reshape(-1, 3)
+        all_sample_pts = torch.cat(
+            [batch.interior[index], batch.bulk_points[index], door_g], dim=0
+        )
+        phi0_samples = evaluate_initial_field(
+            (all_sample_pts - centre) / l_ref,
+            coefficients,
+            basis,
+            blobs_c,
+            blobs_a,
         ).detach()
         # ---- interior PDE
         pred_int, residuals = interior_residuals_for_scenario(
@@ -2044,21 +2051,13 @@ def compute_loss_terms(
             cond_vec,
             coupling,
         )
-        ext_int = extremum_principle_penalty(
-            pred_int,
-            phi0_samples,
-            phi_in_vec,
-            setup.t_room_c[index],
-            float(setup.n_people[index]),
-        )
         psych_int = psychrometric_penalty(pred_int).mean()
+        pde_terms: list[torch.Tensor] = []
         for field in range(3):
             term = mean_square(residuals[:, field])
             if field == 1:
                 term = term + psych_int
-            collected[f"pde_{FIELD_NAMES[field]}"].append(
-                term + EXTREMUM_PENALTY_WEIGHT * ext_int[field]
-            )
+            pde_terms.append(term)
         # ---- window inflow BC
         w_points = batch.window_points[index].reshape(-1, 3)
         w_tau = batch.window_tau[index].reshape(-1, 1)
@@ -2192,7 +2191,6 @@ def compute_loss_terms(
             .reshape(6, cfg.global_patch_points, 1)
             .mean(dim=1)
         )
-        # ---- door outflow: the concentration that actually leaves the room
         door_g = batch.door_global_points[index].reshape(-1, 3)
         n_dg = door_g.shape[0]
         x_dg = (door_g - centre) / l_ref
@@ -2243,13 +2241,19 @@ def compute_loss_terms(
         )[0][:, 2].mean()
         wall_loss_t = total_wall_area * GAMMA_WALL * (t_wall - setup.t_room_c[index])
         q_in_g = (window_areas_t * u_in_g[:, 0]).sum().reshape(1)
-        ext_bulk = extremum_principle_penalty(
-            pred_bulk,
+        pooled_pred = torch.cat([pred_int, pred_bulk, pred_dg.reshape(-1, 3)], dim=0)
+        ext_pooled = extremum_principle_penalty(
+            pooled_pred,
             phi0_samples,
             phi_in_vec,
             setup.t_room_c[index],
             float(setup.n_people[index]),
+            windows_open=bool(setup.window_mus[index].amax() > 0.0),
         )
+        for field in range(3):
+            collected[f"pde_{FIELD_NAMES[field]}"].append(
+                pde_terms[field] + EXTREMUM_PENALTY_WEIGHT * ext_pooled[field]
+            )
         psych_bulk = psychrometric_penalty(pred_bulk).mean()
         for field in range(3):
             wall_loss = wall_loss_t if field == 2 else torch.zeros_like(wall_loss_t)
@@ -2270,9 +2274,7 @@ def compute_loss_terms(
                 if field == 1
                 else "energy_glob"
             )
-            penalty = (
-                mean_square(residual_glob) + EXTREMUM_PENALTY_WEIGHT * ext_bulk[field]
-            )
+            penalty = mean_square(residual_glob)
             if field == 1:
                 penalty = penalty + psych_bulk
             collected[key].append(penalty)
