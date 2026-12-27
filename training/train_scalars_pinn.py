@@ -3077,6 +3077,55 @@ def closed_room_expected_delta_robin(
     return base
 
 
+S1_SLAB_CELLS = 200
+S1_SLAB_STEPS = 600
+
+
+def closed_room_expected_delta_slab_robin(
+    n_people: int,
+    seconds: float,
+    volume_m3: float,
+    wall_area_m2: float,
+    alpha_eff_m2_s: float,
+) -> float:
+    """Closed-room temperature rise of the trainer's own PDE in a slab of thickness V/A.
+
+    ``dT/dt = T'' * alpha + q`` on ``[0, L]`` with ``L = volume / wall_area``, zero flux at
+    ``0`` and ``alpha * T'(L) = -GAMMA_WALL * (T - T_room)`` at the wall, uniform source
+    ``q = n_people * SOURCE_HEAT / volume``. Backward Euler on ``S1_SLAB_CELLS`` cells over
+    ``S1_SLAB_STEPS`` steps; returns the volume-mean rise above the initial temperature.
+    Deterministic: constants only, never the network. At 30 people with
+    ``alpha_eff = ALPHA_M + d_occ(30) = 7.29e-3 m^2/s`` (Bi = 0.385, Fo = 3.03) it reads
+    0.7813 K (refined grid 0.7826 K) against the well-mixed 0-D 0.7430 K and the adiabatic
+    1.2593 K.
+    """
+    n = int(S1_SLAB_CELLS)
+    steps = int(S1_SLAB_STEPS)
+    length = float(volume_m3) / float(wall_area_m2)
+    dx = length / n
+    dt = float(seconds) / steps
+    alpha = float(alpha_eff_m2_s)
+    r = alpha * dt / dx**2
+    matrix = np.zeros((n + 1, n + 1), dtype=np.float64)
+    matrix[0, 0] = 1.0
+    matrix[0, 1] = -1.0
+    for i in range(1, n):
+        matrix[i, i - 1] = -r
+        matrix[i, i] = 1.0 + 2.0 * r
+        matrix[i, i + 1] = -r
+    matrix[n, n - 1] = -1.0
+    matrix[n, n] = 1.0 + GAMMA_WALL * dx / alpha
+    source = float(n_people) * SOURCE_HEAT / float(volume_m3)
+    theta = np.zeros(n + 1, dtype=np.float64)
+    for _ in range(steps):
+        rhs = theta.copy()
+        rhs[0] = 0.0
+        rhs[n] = 0.0
+        rhs[1:n] += dt * source
+        theta = np.linalg.solve(matrix, rhs)
+    return float(np.trapezoid(theta, dx=dx) / length)
+
+
 def move_scenario_setup(
     setup: ScenarioSetup, device: torch.device | str, dtype: torch.dtype
 ) -> ScenarioSetup:
@@ -3364,6 +3413,11 @@ def audit_scalars_field(
     expected = closed_room_expected_delta_robin(
         30, HORIZON_S, volume, fluid_wall_area_m2(geometry)
     )
+    adiabatic = closed_room_expected_delta(30, HORIZON_S, volume)
+    alpha_eff = ALPHA_M + float(d_occ(torch.tensor([30.0])))
+    expected_temp = closed_room_expected_delta_slab_robin(
+        30, HORIZON_S, volume, fluid_wall_area_m2(geometry), alpha_eff
+    )
     delta_co2 = float(after[0] - before[0])
     delta_x = float(after[1] - before[1])
     delta_temp = float(after[2] - before[2])
@@ -3373,11 +3427,13 @@ def audit_scalars_field(
         S1_delta_x_h2o=delta_x,
         S1_expected_x_h2o=expected["x_h2o"],
         S1_delta_temp_c=delta_temp,
-        S1_expected_temp_c=expected["temp_c"],
+        S1_expected_temp_c=expected_temp,
+        S1_expected_temp_0d_c=expected["temp_c"],
+        S1_expected_temp_adiab_c=adiabatic["temp_c"],
     )
     err_co2 = abs(delta_co2 - expected["co2_ppm"]) / expected["co2_ppm"]
     err_x = abs(delta_x - expected["x_h2o"]) / expected["x_h2o"]
-    err_temp = abs(delta_temp - expected["temp_c"]) / expected["temp_c"]
+    err_temp = abs(delta_temp - expected_temp) / expected_temp
     numbers["S1_co2_rel_err"] = err_co2
     numbers["S1_x_rel_err"] = err_x
     numbers["S1_temp_rel_err"] = err_temp

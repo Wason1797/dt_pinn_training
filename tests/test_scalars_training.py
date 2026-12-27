@@ -450,6 +450,13 @@ def test_audit_reports_all_six_gates(tmp_path):
         assert isinstance(values, list) and len(values) == 4
     assert result["S6_pass"] is True
     assert isinstance(result["all_passed"], bool)
+    for key in (
+        "S1_expected_temp_c",
+        "S1_expected_temp_0d_c",
+        "S1_expected_temp_adiab_c",
+    ):
+        assert isinstance(result[key], float), key
+    assert result["S1_expected_temp_c"] > result["S1_expected_temp_0d_c"]
 
 
 def test_install_stop_handlers_sets_the_stop_flag_for_sigint_and_sigterm():

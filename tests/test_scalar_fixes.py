@@ -112,6 +112,23 @@ def test_robin_closed_room_temperature_matches_analytic_solution():
     assert 0.70 < exp["temp_c"] < 0.78
 
 
+def test_closed_room_slab_robin_expectation_matches_the_slab_and_0d_limits():
+    from training.train_scalars_pinn import (
+        ALPHA_M,
+        closed_room_expected_delta_robin,
+        closed_room_expected_delta_slab_robin,
+        d_occ,
+    )
+
+    volume, area = 413.4378, 486.80
+    alpha_eff = ALPHA_M + float(d_occ(torch.tensor([30.0])))
+    slab = closed_room_expected_delta_slab_robin(30, HORIZON_S, volume, area, alpha_eff)
+    assert abs(slab - 0.7813) < 3e-3
+    fast = closed_room_expected_delta_slab_robin(30, HORIZON_S, volume, area, 1.0)
+    lumped = closed_room_expected_delta_robin(30, HORIZON_S, volume, area)["temp_c"]
+    assert abs(fast - lumped) < 4e-3
+
+
 def test_progress_panels_use_a_fixed_width_window_centred_on_the_mean():
     from training.train_scalars_pinn import (
         PROGRESS_CO2_HALF_RANGE,
