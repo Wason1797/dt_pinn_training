@@ -343,7 +343,7 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
     broken["model_arch"] = "other"
     bad_path = tmp_path / "bad.pth"
     torch.save(broken, bad_path)
-    with pytest.raises(ValueError, match="scalars_rff_mlp_v3"):
+    with pytest.raises(ValueError, match="scalars_rff_mlp_v4"):
         load_scalar_checkpoint(bad_path)
 
 
@@ -635,6 +635,7 @@ def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
     assert loaded.vent_prior.has_prior.item() is True
     assert loaded.vent_prior.frequencies.shape == (3, 8)
     assert payload["model_shape"]["has_vent_prior"] is True
+    assert payload["prior_handoff_gain"] == 3.0
     after = predict_at_points(loaded, basis, setup, 0, SENSOR_COORDS_M, 1.0, areas)
     assert np.allclose(before, after, atol=1e-6)
     # the 4-argument branch still works on the reloaded model

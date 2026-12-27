@@ -44,6 +44,7 @@ from training.train_scalars_pinn import (
     build_conditioning_vectors,
     co2_wet_from_dry,
     load_scalar_checkpoint,
+    prior_delta_vent,
     rh_to_xh2o_np,
     scalar_field_with_prior,
     xh2o_to_rh,
@@ -158,7 +159,9 @@ def predict_room_horizon(
             phi0_a.unsqueeze(0),
             areas,
         )[0]
-        delta_vent = (phi_in - phi0_a.mean(dim=0)).reshape(1, 3)
+        delta_vent = prior_delta_vent(
+            phi_in, torch.as_tensor(coeffs, dtype=dtype, device=dev)
+        )
         theta_room = (float(phi0_a[:, 2].mean()) - T_MIN_C) / DELTA_T_C
         n_q = query_coords_m.shape[0]
         tau_one_q = torch.ones((n_q, 1), dtype=dtype, device=dev)

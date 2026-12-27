@@ -627,10 +627,9 @@ def test_scalar_field_with_prior_derivatives_match_live_autograd(tmp_path):
     from training.train_rans_temperature import reference_scales
     from training.train_scalars_pinn import (
         QUIESCENT_DELTA,
-        TIME_GATE_BASE_RATE,
-        TIME_GATE_FLOW_GAIN,
         evaluate_initial_field,
         field_derivatives,
+        prior_time_gate,
         scalar_field_with_prior,
     )
 
@@ -667,8 +666,7 @@ def test_scalar_field_with_prior_derivatives_match_live_autograd(tmp_path):
     # live reference: the prior term stays in the graph, all derivatives by autograd
     x_l = x.detach().clone().requires_grad_(True)
     tau_l = tau.detach().clone().requires_grad_(True)
-    rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * cond[:, 7:8]
-    g = 1.0 - torch.exp(-rate * tau_l)
+    g = prior_time_gate(tau_l, cond[:, 7:8])
     mu_gate = torch.tanh(mu / float(QUIESCENT_DELTA))
     q_gate = torch.tanh(mu.sum(dim=1, keepdim=True) / float(QUIESCENT_DELTA))
     m_live = model.vent_prior._mixing_fraction(
@@ -804,3 +802,49 @@ def test_reconstructor_default_layout_is_unchanged():
     module = ModuleAReconstructor(basis)
     assert module.sensor_names == SENSOR_NAMES
     assert module.sensor_coords_m.shape == (9, 3)
+
+
+def test_prior_time_gate_is_zero_at_t0_and_matches_the_hand_curve():
+    from training.train_scalars_pinn import (
+        PRIOR_HANDOFF_GAIN,
+        TIME_GATE_BASE_RATE,
+        TIME_GATE_FLOW_GAIN,
+        prior_time_gate,
+    )
+
+    assert PRIOR_HANDOFF_GAIN == 3.0
+    for q_val in (0.0, 0.133, 0.5):
+        q_star = torch.tensor([[q_val]], dtype=torch.float64)
+        rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_val
+        decay = PRIOR_HANDOFF_GAIN * q_val
+        for tau_val in (0.0, 10.0 / 300.0, 0.5, 1.0):
+            tau = torch.tensor([[tau_val]], dtype=torch.float64)
+            expected = math.exp(-decay * tau_val) - math.exp(-(rate + decay) * tau_val)
+            assert abs(float(prior_time_gate(tau, q_star)) - expected) < 1e-12
+        # exactly zero at tau = 0, so the hard t = 0 constraint (S6) stays exact at any Q*
+        assert (
+            float(prior_time_gate(torch.zeros((1, 1), dtype=torch.float64), q_star))
+            == 0.0
+        )
+        # the slope the assembled field's d/dtau will carry is this gate's own autograd slope
+        tau = torch.tensor([[0.5]], dtype=torch.float64, requires_grad=True)
+        slope = torch.autograd.grad(prior_time_gate(tau, q_star).sum(), tau)[0]
+        h = 1e-6
+        fd = (
+            prior_time_gate(tau.detach() + h, q_star)
+            - prior_time_gate(tau.detach() - h, q_star)
+        ) / (2.0 * h)
+        assert torch.allclose(slope, fd, atol=1e-6, rtol=1e-5)
+
+
+def test_prior_delta_vent_is_temperature_only():
+    from training.train_scalars_pinn import audit_setup, scenario_prior_inputs
+
+    setup = audit_setup(15, [0.5] * 6, 420.0, 16.0, 45.0, 22.0, 900.0, 50.0, 22.0)
+    delta, mu, theta_in, theta_room = scenario_prior_inputs(setup, 0, 7)
+    assert delta.shape == (1, 3)
+    assert float(delta[0, 0]) == 0.0
+    assert float(delta[0, 1]) == 0.0
+    assert abs(float(delta[0, 2]) - (16.0 - 22.0)) < 1e-6
+    assert mu.shape == (7, 6)
+    assert theta_in.shape == (7, 1) and theta_room.shape == (7, 1)

@@ -598,6 +598,30 @@ SCALAR_LAYERS = 4
 SCALAR_SEED = 0
 TIME_GATE_BASE_RATE = 2.0
 TIME_GATE_FLOW_GAIN = 30.0
+# The frozen v12 prior decays out of the late-time field after its early-transient handoff:
+# g_prior(tau) = g(tau) * exp(-k_h Q* tau). 3.0 gives 0.95 g at t = 10 s (Q* = 0.5), 0.67 at
+# t = 300 s for one open window (Q* = 0.133) and 0.22 at t = 300 s for a six-window flush
+# (Q* = 0.5), so the prior carries the first tens of seconds and the trained branch owns the rest.
+PRIOR_HANDOFF_GAIN = 3.0
+
+
+def prior_time_gate(
+    tau: torch.Tensor,
+    q_star: torch.Tensor,
+    handoff_gain: float = PRIOR_HANDOFF_GAIN,
+) -> torch.Tensor:
+    """(N, 1) tau, (N, 1) Q* -> (N, 1) early-transient prior gate g_prior(tau).
+
+    ``g_prior(tau) = exp(-k_h Q* tau) - exp(-(r + k_h Q*) tau)`` with ``r = 2 + 30 Q*``.
+    Exactly 0 at tau = 0 (so the hard t = 0 field is unchanged at any Q*). Differentiable in
+    tau: ``scalar_field_with_prior`` leaves the gate in the tau graph, so ``d_tau`` picks up
+    the prior's tau derivative by autograd — there is no analytic ``g'`` to keep in sync.
+    """
+    rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_star
+    decay = float(handoff_gain) * q_star
+    return torch.exp(-decay * tau) - torch.exp(-(rate + decay) * tau)
+
+
 # The progress figure draws each field on a colour window of fixed WIDTH centred on that field's
 # mean. Fixed absolute ranges (2026-12-18 P4: 380-1500 ppm, 10-35 C) are 7-8x wider than the
 # flushed field (dry CO2 389-538 ppm, T 14.8-18.0 C at step 1000), so the plume used only 13 % of
@@ -1834,20 +1858,36 @@ def field_derivatives(
     )
 
 
+def scenario_phi_in(setup: ScenarioSetup, index: int) -> torch.Tensor:
+    """(3,) outdoor [dry CO2 ppm, x_H2O, T C] for scenario ``index``."""
+    return torch.stack([setup.c_amb_ppm[index], setup.x_in[index], setup.t_in_c[index]])
+
+
+def prior_delta_vent(phi_in: torch.Tensor, coefficients: torch.Tensor) -> torch.Tensor:
+    """(1, 3) ventilation gap of the frozen prior: temperature only.
+
+    ``phi_in`` is (3,) outdoor values and ``coefficients`` is (3, 12), whose column 0 is the
+    initial field's constant beta_0. The frozen prior is a *thermal* mixing fraction, so its
+    CO2 and H2O amplitudes are exactly zero; the CO2 gap it used to carry was -480 ppm at
+    m = 1 (the whole flush on one rigid field; measured -330 ppm at the worst point of the
+    11000 iteration). Training, ``predict_at_points`` and
+    ``inference/14_inference_scalars.py`` all call this, so the three cannot drift apart.
+    """
+    zero = torch.zeros_like(phi_in[2])
+    return torch.stack([zero, zero, phi_in[2] - coefficients[2, 0]]).reshape(1, 3)
+
+
 def scenario_prior_inputs(
     setup: ScenarioSetup, index: int, n: int
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """(delta_vent (1,3), mu (N,6), theta_in (N,1), theta_room (N,1)) for scenario ``index``.
 
-    ``delta_vent = phi_in - phi0_mean`` is the physical ventilation amplitude the prior
-    multiplies; ``phi0_mean`` is the spatial constant of the 12-term initial field (basis
-    column 0 is 1), so it is readable from ``coefficients[:, 0]`` at any set of points.
+    ``delta_vent`` is the physical ventilation amplitude the prior multiplies, temperature
+    only (see ``prior_delta_vent``).
     """
     coefficients = setup.coefficients[index]
-    phi_in = torch.stack(
-        [setup.c_amb_ppm[index], setup.x_in[index], setup.t_in_c[index]]
-    )
-    delta_vent = (phi_in - coefficients[:, 0]).reshape(1, 3)
+    phi_in = scenario_phi_in(setup, index)
+    delta_vent = prior_delta_vent(phi_in, coefficients)
     mu = setup.window_mus[index].unsqueeze(0).expand(n, -1)
     theta_in = setup.theta_in[index].expand(n, 1)
     theta_room = setup.theta_room[index].expand(n, 1)
@@ -1873,13 +1913,13 @@ def scalar_field_with_prior(
 ]:
     """phi_hat = phi_train + g(tau) m_v12(x) (phi_in - phi0_mean) and its derivatives.
 
-    ``g(tau) = 1 - exp(-(2 + 30 Q*) tau)`` is the model's own time gate and stays in the tau
-    graph, so ``d_tau`` carries the prior's tau derivative automatically. ``m_v12`` is
-    detached, so the prior's *spatial* derivatives are added analytically from
-    ``FrozenVentilationPrior.query``. Returns ``(pred, d_tau, grad, hess_diag)`` with the
-    shapes ``field_derivatives`` returns: d_tau (N, 3, 1) — the axis ``cdr_residual`` slices
-    as ``d_tau[:, field, :]`` — grad (N, 3, 3), hess (N, 3, 3), indexed [point, field, axis];
-    entries the order did not ask for are None.
+    ``g_prior(tau) = prior_time_gate(tau, Q*)`` is the model's own time gate with the
+    early-transient handoff decay and stays in the tau graph, so ``d_tau`` carries the prior's
+    tau derivative automatically. ``m_v12`` is detached, so the prior's *spatial* derivatives
+    are added analytically from ``FrozenVentilationPrior.query``. Returns ``(pred, d_tau, grad,
+    hess_diag)`` with the shapes ``field_derivatives`` returns: d_tau (N, 3, 1) — the axis
+    ``cdr_residual`` slices as ``d_tau[:, field, :]`` — grad (N, 3, 3), hess (N, 3, 3), indexed
+    [point, field, axis]; entries the order did not ask for are None.
     """
     if deriv_order not in (0, 1, "tau", 2):
         raise ValueError(f"deriv_order must be 0, 1, 'tau' or 2, got {deriv_order!r}")
@@ -1890,9 +1930,8 @@ def scalar_field_with_prior(
         x_tilde, mu, theta_in, theta_room, order=prior_order
     )
     q_star = cond[:, 7:8].to(dtype=dtype).clamp(min=0.0)
-    rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_star
     tau = tau_tilde.to(dtype=dtype)
-    g = 1.0 - torch.exp(-rate * tau)
+    g = prior_time_gate(tau, q_star)
     delta = delta_vent.to(device=x_tilde.device, dtype=dtype)
     pred = pred_train + (g * m) * delta
     if deriv_order == 0:
@@ -2519,7 +2558,7 @@ def refresh_rar_bank(
     return select_top_pool(pool, scores, keep)
 
 
-SCALAR_MODEL_ARCH = "scalars_rff_mlp_v3"
+SCALAR_MODEL_ARCH = "scalars_rff_mlp_v4"
 
 
 def make_scalar_scales(geometry: Geometry, cfg: ScalarConfig) -> Scales:
@@ -2606,6 +2645,7 @@ def save_scalar_checkpoint(
     torch.save(
         {
             "model_arch": SCALAR_MODEL_ARCH,
+            "prior_handoff_gain": float(PRIOR_HANDOFF_GAIN),
             "model": model.state_dict(),
             "model_shape": {
                 "cond_dim": model.cond_dim,
