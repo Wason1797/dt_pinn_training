@@ -489,3 +489,49 @@ def test_closed_room_expected_delta_matches_measured_accumulation():
     assert abs(expected["co2_ppm"] - 119.7278) < 1e-3
     assert abs(expected["x_h2o"] - 4.10599e-4) < 1e-8
     assert abs(expected["temp_c"] - 1.25933) < 1e-4
+
+
+def test_cdr_residual_includes_grad_d_conservative_drift():
+    from training.train_scalars_pinn import cdr_residual
+
+    l_ref = 7.735878
+    t_ref, delta = 300.0, 1000.0
+    # phi = x, D_par = D_z = 0.1 + 0.2 x  =>  dD/dx = 0.2, hess = 0
+    grad = torch.tensor([[1.0, 0.0, 0.0]], dtype=torch.float64)
+    hess = torch.zeros((1, 3), dtype=torch.float64)
+    u = torch.zeros((1, 3), dtype=torch.float64)
+    d = torch.tensor([[0.1]], dtype=torch.float64)
+    grad_d = torch.tensor([[0.2, 0.0, 0.3]], dtype=torch.float64)
+    flat = cdr_residual(
+        torch.zeros((1, 1), dtype=torch.float64),
+        grad,
+        hess,
+        u,
+        d,
+        d,
+        torch.zeros((1, 1), dtype=torch.float64),
+        delta,
+        l_ref,
+        t_ref=t_ref,
+        grad_d_parallel=grad_d,
+    )
+    expected = -(t_ref / l_ref**2) * (l_ref * 0.2 * 1.0) / delta
+    assert abs(float(flat) - expected) < 1e-12
+    # grad_d_z overrides the z component: 0.3 -> 0.9 changes the residual
+    gz = torch.tensor([[0.2, 0.0, 0.9]], dtype=torch.float64)
+    steep = cdr_residual(
+        torch.zeros((1, 1), dtype=torch.float64),
+        torch.tensor([[0.0, 0.0, 1.0]], dtype=torch.float64),
+        hess,
+        u,
+        d,
+        d,
+        torch.zeros((1, 1), dtype=torch.float64),
+        delta,
+        l_ref,
+        t_ref=t_ref,
+        grad_d_parallel=grad_d,
+        grad_d_z=gz[:, 2:3],
+    )
+    expected_z = -(t_ref / l_ref**2) * (l_ref * 0.9 * 1.0) / delta
+    assert abs(float(steep) - expected_z) < 1e-12

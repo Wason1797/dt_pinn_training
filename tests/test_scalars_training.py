@@ -538,3 +538,53 @@ def test_backbone_query_returns_one_steady_field_detached(tmp_path):
 
     with pytest.raises(TypeError):
         flow.query(x, mu, theta_in, theta_room, tau_tilde=torch.zeros(1))
+
+
+def test_flow_query_without_shear_returns_zero_shear_and_skips_autograd(tmp_path):
+    path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(path, device="cpu")
+    n = 5
+    torch.manual_seed(0)
+    x = torch.rand((n, 3))
+    mu = torch.full((n, 6), 0.4)
+    theta_in = torch.full((n, 1), 0.2)
+    theta_room = torch.full((n, 1), 0.4)
+    u_full, nu_full, shear_full = flow.query(x, mu, theta_in, theta_room)
+    u_bare, nu_bare, shear_bare = flow.query(
+        x, mu, theta_in, theta_room, need_shear=False
+    )
+    assert torch.allclose(u_full, u_bare, atol=1e-5)
+    assert torch.allclose(nu_full, nu_bare, atol=1e-6)
+    assert float(shear_bare.abs().max()) == 0.0
+    assert float(shear_full.abs().max()) > 0.0
+    # clamping: an input outside the v12 box behaves exactly like the clamped one
+    u_hi, _, _ = flow.query(
+        x, mu, torch.full((n, 1), 4.0), torch.full((n, 1), -3.0), need_shear=False
+    )
+    u_cl, _, _ = flow.query(
+        x, mu, torch.ones((n, 1)), torch.zeros((n, 1)), need_shear=False
+    )
+    assert torch.allclose(u_hi, u_cl, atol=1e-6)
+
+
+def test_flow_query_interior_matches_the_jacobian_path(tmp_path):
+    path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(path, device="cpu")
+    n = 4
+    torch.manual_seed(1)
+    x = torch.rand((n, 3))
+    mu = torch.full((n, 6), 0.35)
+    mu[:, 2] = 0.6
+    theta_in = torch.full((n, 1), 0.2)
+    theta_room = torch.full((n, 1), 0.4)
+    u, nu, shear, grad_nu = flow.query_interior(x, mu, theta_in, theta_room)
+    u_ref, nu_ref, shear_ref = flow.query(x, mu, theta_in, theta_room)
+    assert u.shape == (n, 3) and nu.shape == (n, 1)
+    assert shear.shape == (n, 1) and grad_nu.shape == (n, 3)
+    for tensor in (u, nu, shear, grad_nu):
+        assert not tensor.requires_grad
+        assert bool(torch.isfinite(tensor).all())
+    assert torch.allclose(u, u_ref, atol=1e-5)
+    assert torch.allclose(nu, nu_ref, atol=1e-6)
+    assert torch.allclose(shear, shear_ref, atol=1e-5)
+    assert float(grad_nu.abs().max()) > 0.0

@@ -752,17 +752,42 @@ class FrozenFlowBackbone:
         mu: torch.Tensor,
         theta_in: torch.Tensor,
         theta_room: torch.Tensor,
+        *,
+        need_shear: bool = True,
     ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """(N,3) x-tilde + (N,6) mu + (N,1) theta_in + (N,1) theta_room ->
 
         detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1))``. The flow model is steady:
         the scalar model alone owns time.
+
+        The thermal inputs are clamped to [0, 1] (= the v12 10-40 C training box) before the
+        flow features are built, so neither the temperature head nor the buoyancy branch can
+        extrapolate on a winter or summer extreme. ``need_shear=False`` skips every backward
+        pass (boundary and global-conservation sites) and returns a zero shear.
         """
         dtype, device = x_tilde.dtype, x_tilde.device
         mu = mu.to(device=device, dtype=dtype)
-        theta_in = theta_in.to(device=device, dtype=dtype)
-        theta_room = theta_room.to(device=device, dtype=dtype)
+        theta_in = theta_in.to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        theta_room = theta_room.to(device=device, dtype=dtype).clamp(0.0, 1.0)
         features = torch.cat([x_tilde.detach(), mu, theta_in, theta_room], dim=-1)
+        if not need_shear:
+            with torch.no_grad():
+                field = evaluate_flow(
+                    self.model,
+                    self.mask_module,
+                    features,
+                    self.scales,
+                    need_jacobian=False,
+                    need_laplacian=False,
+                )
+                u_flow_ms = field.uvw * float(self.scales.u_ref)
+                nu_t = eddy_viscosity(
+                    field.uvw,
+                    field.wall_distance,
+                    self.scales.h_room,
+                    self.scales.l_ref,
+                ) * float(self.scales.u_ref * self.scales.l_ref)
+            return u_flow_ms.detach(), nu_t.detach(), torch.zeros_like(nu_t)
         with torch.enable_grad():
             field = evaluate_flow(
                 self.model,
@@ -784,6 +809,66 @@ class FrozenFlowBackbone:
             dv_dz = field.jacobian[:, 1, 2:3] * scale_uz
             shear_z2 = du_dz**2 + dv_dz**2
         return u_flow_ms.detach(), nu_t.detach(), shear_z2.detach()
+
+    def query_interior(
+        self,
+        x_tilde: torch.Tensor,
+        mu: torch.Tensor,
+        theta_in: torch.Tensor,
+        theta_room: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """Detached ``(u_flow_ms (N,3), nu_t_m2s (N,1), shear_z2 (N,1), grad_nu_t (N,3))``.
+
+        Three first-order ``create_graph=False`` passes on ``field.coords`` (the leaf
+        ``evaluate`` makes; a caller-created leaf is not an ancestor of ``field.uvw``) replace
+        ``evaluate_flow(need_jacobian=True)``'s retained second-order graph and its unused
+        ``grad_theta`` pass. ``grad_nu_t`` is the physical gradient d nu_t / d x in m/s.
+        """
+        dtype, device = x_tilde.dtype, x_tilde.device
+        mu = mu.to(device=device, dtype=dtype)
+        theta_in = theta_in.to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        theta_room = theta_room.to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        features = torch.cat([x_tilde.detach(), mu, theta_in, theta_room], dim=-1)
+        with torch.enable_grad():
+            field = evaluate_flow(
+                self.model,
+                self.mask_module,
+                features,
+                self.scales,
+                need_jacobian=False,
+                need_laplacian=False,
+            )
+            coords = field.coords
+            u_flow_ms = field.uvw * float(self.scales.u_ref)
+            nu_t = eddy_viscosity(
+                field.uvw,
+                field.wall_distance,
+                self.scales.h_room,
+                self.scales.l_ref,
+            ) * float(self.scales.u_ref * self.scales.l_ref)
+            scale_uz = float(self.scales.u_ref / self.scales.l_ref)
+            du_dz = (
+                torch.autograd.grad(
+                    field.uvw[:, 0].sum(), coords, create_graph=False, retain_graph=True
+                )[0][:, 2:3]
+                * scale_uz
+            )
+            dv_dz = (
+                torch.autograd.grad(
+                    field.uvw[:, 1].sum(), coords, create_graph=False, retain_graph=True
+                )[0][:, 2:3]
+                * scale_uz
+            )
+            grad_nu_t = torch.autograd.grad(
+                nu_t.sum(), coords, create_graph=False, retain_graph=False
+            )[0] / float(self.scales.l_ref)
+            shear_z2 = du_dz**2 + dv_dz**2
+        return (
+            u_flow_ms.detach(),
+            nu_t.detach(),
+            shear_z2.detach(),
+            grad_nu_t.detach(),
+        )
 
 
 def d_occ(n_people: torch.Tensor) -> torch.Tensor:
@@ -853,16 +938,20 @@ def cdr_residual(
     delta_phi: float,
     l_ref: float,
     t_ref: float = HORIZON_S,
+    grad_d_parallel: torch.Tensor | None = None,
+    grad_d_z: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """(N, 1) dimensionless CDR residual of Step 6.1.
 
     All derivative arguments are w.r.t. x_tilde (and tau_tilde for ``dphi_dtau``),
     in physical units of phi_hat. ``d_parallel``/``d_z`` are evaluated locally; the
-    spatial gradient of D_eff is not differentiated (the frozen backbone detaches
-    nu_t), which is recorded as an approximation in the plan's Risks. The residual is
-    normalised by the detached local advection scale ``max(1, (t_ref/l_ref)|u|)`` so it
-    is O(1) at rest and in a fast jet; this is a loss scaling only, the operator is
-    unchanged.
+    conservative cross term ``nabla_tilde . (D nabla_tilde phi)`` is completed by the
+    optional ``grad_d_parallel`` (N, 3) and ``grad_d_z`` (N, 1), the *physical* gradients
+    dD/dx in m/s (so the code multiplies by ``l_ref`` to convert to x_tilde). The local
+    Richardson factor inside ``d_z`` is treated as frozen, so no second derivative of the
+    flow speed is needed. The residual is normalised by the detached local advection scale
+    ``max(1, (t_ref/l_ref)|u|)`` so it is O(1) at rest and in a fast jet; this is a loss
+    scaling only, the operator is unchanged.
     """
     advection = (
         u_total[:, 0:1] * grad_phi[:, 0:1]
@@ -872,6 +961,13 @@ def cdr_residual(
     diffusion = (
         d_parallel * (hess_diag[:, 0:1] + hess_diag[:, 1:2]) + d_z * hess_diag[:, 2:3]
     )
+    if grad_d_parallel is not None:
+        dz_grad = grad_d_parallel[:, 2:3] if grad_d_z is None else grad_d_z
+        diffusion = diffusion + float(l_ref) * (
+            grad_d_parallel[:, 0:1] * grad_phi[:, 0:1]
+            + grad_d_parallel[:, 1:2] * grad_phi[:, 1:2]
+            + dz_grad * grad_phi[:, 2:3]
+        )
     adv_scale = torch.clamp(
         (t_ref / l_ref) * u_total.norm(dim=1, keepdim=True), min=1.0
     ).detach()
