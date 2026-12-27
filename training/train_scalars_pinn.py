@@ -1699,11 +1699,15 @@ def mean_square(values: torch.Tensor) -> torch.Tensor:
     return values.pow(2).mean()
 
 
-EXTREMUM_PENALTY_WEIGHT = 1.0
-# Measured on outputs/2026-12-26/scalars_pinn at 25 000 steps: the S7 CO2 trough (20 of 256
-# points, 10.94 ppm under 420) is 9.5e-6 of the term; x20 = 1.9e-4 against pde_co2 0.127
-# (670x below). The weight is not the lever - the pooled guard is a correctness fix, and
-# raising the weight needs a measured budget first.
+EXTREMUM_PENALTY_WEIGHT = 5.0
+# The penalty is a linear + quadratic hinge, mean(u + u^2) with u = relu(floor - pred) / span,
+# so the restoring gradient stays constant down to zero violation instead of vanishing as 2u.
+# Measured on outputs/2026-12-26/scalars_v5_screen at 5 000 steps (progress scenario, audit
+# sample; 24 % of points below the CO2 floor, 53 % below the H2O floor, 29 % below the T floor):
+# the pooled hinge at 5.0 reads 8.98e-3 CO2, 2.96e-2 H2O, 1.31e-2 T against pde_co2 0.159,
+# pde_h2o 0.073, pde_temp 0.024 (medians, steps 4 501-5 000); the pure square it replaces read
+# 2.09e-5 / 8.33e-5 / 3.43e-5 (0.01 % - 0.14 % of the same terms). At step 1 the field is
+# exactly phi0, so the hinge is 0 at initialisation.
 
 
 def extremum_principle_penalty(
@@ -1715,14 +1719,15 @@ def extremum_principle_penalty(
     *,
     windows_open: bool = True,
 ) -> torch.Tensor:
-    """(N, 3) or (..., 3) predictions -> (3,) squared pointwise extremum-principle violation.
+    """(N, 3) or (..., 3) predictions -> (3,) hinge extremum-principle violation, mean(u + u^2).
 
     With non-negative occupant sources, the inflow at ``phi_in`` (only when a window is open,
     ``windows_open``) and a Robin wall at ``t_room_c`` no point may fall below
     ``min(phi0_min, phi_in)`` (temperature: ``min(phi0_min, T_in, T_room)``); a room with
-    ``n_people == 0`` may not exceed the matching maximum either. ``phi0_samples`` must hold
-    Phi_0 at *every* point the penalty scores. Any leading shape is flattened, so a door patch
-    ``(2, Gp, 3)`` is scored pointwise. Scaled by FIELD_DELTAS.
+    ``n_people == 0`` may not exceed the matching maximum either. ``u`` is the violation
+    divided by FIELD_DELTAS; the linear part keeps a constant restoring gradient as the
+    violation shrinks to zero. ``phi0_samples`` must hold Phi_0 at *every* point the penalty
+    scores. Any leading shape is flattened, so a door patch ``(2, Gp, 3)`` is scored pointwise.
     """
     flat_pred = pred.reshape(-1, 3)
     dtype, device = flat_pred.dtype, flat_pred.device
@@ -1737,20 +1742,16 @@ def extremum_principle_penalty(
         [base_floor[0], base_floor[1], torch.minimum(base_floor[2], t_room_val)]
     )
     scale = torch.as_tensor(FIELD_DELTAS, dtype=dtype, device=device)
-    under = (
-        (F.relu(floor.unsqueeze(0) - flat_pred) / scale.unsqueeze(0)).pow(2).mean(dim=0)
-    )
+    under_u = F.relu(floor.unsqueeze(0) - flat_pred) / scale.unsqueeze(0)
+    under = (under_u + under_u.pow(2)).mean(dim=0)
 
     if float(n_people) == 0.0:
         base_ceil = torch.maximum(p0_max, phi_in_vec) if windows_open else p0_max
         ceil = torch.stack(
             [base_ceil[0], base_ceil[1], torch.maximum(base_ceil[2], t_room_val)]
         )
-        over = (
-            (F.relu(flat_pred - ceil.unsqueeze(0)) / scale.unsqueeze(0))
-            .pow(2)
-            .mean(dim=0)
-        )
+        over_u = F.relu(flat_pred - ceil.unsqueeze(0)) / scale.unsqueeze(0)
+        over = (over_u + over_u.pow(2)).mean(dim=0)
         return under + over
     return under
 

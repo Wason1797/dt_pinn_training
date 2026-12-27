@@ -781,7 +781,7 @@ def test_extremum_principle_penalty_is_zero_at_tau0_and_flags_a_trough():
         extremum_principle_penalty,
     )
 
-    assert EXTREMUM_PENALTY_WEIGHT == 1.0
+    assert EXTREMUM_PENALTY_WEIGHT == 5.0
     phi0 = torch.tensor(
         [[850.0, 0.008, 21.0], [950.0, 0.012, 23.0]], dtype=torch.float64
     )
@@ -795,13 +795,17 @@ def test_extremum_principle_penalty_is_zero_at_tau0_and_flags_a_trough():
     trough = phi0.clone()
     trough[1, 0] = 419.0  # 1 ppm below the 420 floor on one of the two points
     penalty = extremum_principle_penalty(trough, phi0, phi_in, t_room, 15)
-    assert abs(float(penalty[0]) - (1.0 / 1000.0) ** 2 / 2.0) < 1e-15
+    u = (
+        1.0 / 1000.0
+    )  # the hinge is the mean of u + u^2 over the points, 1 violation of 2
+    assert abs(float(penalty[0]) - (u + u**2) / 2.0) < 1e-15
     assert float(penalty[1]) == 0.0 and float(penalty[2]) == 0.0
 
     cold = phi0.clone()
     cold[0, 2] = 15.0  # 1 C below the 16 C floor
     cold_penalty = extremum_principle_penalty(cold, phi0, phi_in, t_room, 15)
-    assert abs(float(cold_penalty[2]) - (1.0 / 30.0) ** 2 / 2.0) < 1e-15
+    u = 1.0 / 30.0
+    assert abs(float(cold_penalty[2]) - (u + u**2) / 2.0) < 1e-15
 
 
 def test_extremum_principle_penalty_bounds_the_upper_end_only_for_an_empty_room():
@@ -816,7 +820,8 @@ def test_extremum_principle_penalty_bounds_the_upper_end_only_for_an_empty_room(
     warm[0, 2] = 24.0  # above max(phi0, T_in, T_room) = 23 C
 
     empty = extremum_principle_penalty(warm, phi0, phi_in, t_room, 0)
-    assert abs(float(empty[2]) - (1.0 / 30.0) ** 2 / 2.0) < 1e-15
+    u = 1.0 / 30.0
+    assert abs(float(empty[2]) - (u + u**2) / 2.0) < 1e-15
     occupied = extremum_principle_penalty(warm, phi0, phi_in, t_room, 5)
     assert float(occupied.abs().max()) == 0.0  # sources may raise the ceiling
 
@@ -825,9 +830,11 @@ def test_extremum_principle_penalty_flattens_3d_input_and_gates_windows_open():
     from training.train_scalars_pinn import audit_setup, extremum_principle_penalty
 
     setup = audit_setup(15, [0.0] * 6, 420.0, 16.0, 45.0, 22.0, 900.0, 50.0, 22.0)
-    phi_in = torch.tensor([420.0, 0.008, 16.0])
-    phi0 = torch.tensor([[900.0, 0.010, 22.0]])
-    pred = torch.tensor([[[409.0, 0.010, 22.0], [900.0, 0.010, 22.0]]])  # (1, 2, 3)
+    phi_in = torch.tensor([420.0, 0.008, 16.0], dtype=torch.float64)
+    phi0 = torch.tensor([[900.0, 0.010, 22.0]], dtype=torch.float64)
+    pred = torch.tensor(
+        [[[409.0, 0.010, 22.0], [900.0, 0.010, 22.0]]], dtype=torch.float64
+    )
     shut = extremum_principle_penalty(
         pred, phi0, phi_in, setup.t_room_c[0], 15.0, windows_open=False
     )
@@ -836,8 +843,31 @@ def test_extremum_principle_penalty_flattens_3d_input_and_gates_windows_open():
     )
     assert shut.shape == (3,)
     # shut room: the floor is phi0_min = 900 ppm, so 409 is a 491 ppm violation on 1 of 2 points
-    assert abs(float(shut[0]) - ((900.0 - 409.0) / 1000.0) ** 2 / 2.0) < 1e-9
+    u = (900.0 - 409.0) / 1000.0
+    assert abs(float(shut[0]) - (u + u**2) / 2.0) < 1e-9
     # open room: the floor is min(900, 420) = 420 ppm, an 11 ppm violation on 1 of 2 points
-    assert abs(float(opened[0]) - ((420.0 - 409.0) / 1000.0) ** 2 / 2.0) < 1e-9
+    u = (420.0 - 409.0) / 1000.0
+    assert abs(float(opened[0]) - (u + u**2) / 2.0) < 1e-9
     assert float(opened[1]) == 0.0 and float(opened[2]) == 0.0
     assert float(shut[1]) == 0.0 and float(shut[2]) == 0.0
+
+
+def test_extremum_principle_penalty_is_linear_at_small_violations():
+    from training.train_scalars_pinn import extremum_principle_penalty
+
+    phi0 = torch.tensor(
+        [[900.0, 0.010, 22.0], [900.0, 0.010, 22.0]], dtype=torch.float64
+    )
+    phi_in = torch.tensor([420.0, 0.008, 16.0], dtype=torch.float64)
+    t_room = torch.tensor(22.0, dtype=torch.float64)
+    shallow = phi0.clone()
+    shallow[0, 0] = 419.9  # 0.1 ppm under the 420 floor on 1 of 2 points: u = 1e-4
+    penalty = extremum_principle_penalty(shallow, phi0, phi_in, t_room, 15)
+    linear = 1e-4 / 2.0
+    quadratic = 1e-8 / 2.0
+    assert abs(float(penalty[0]) - (linear + quadratic)) < 1e-15
+    assert float(penalty[0]) > 0.99 * linear  # the hinge carries it, not the square
+    deep = phi0.clone()
+    deep[0, 0] = 419.8  # twice the violation -> ~2x the hinge, not 4x the square
+    twice = extremum_principle_penalty(deep, phi0, phi_in, t_room, 15)
+    assert 1.95 < float(twice[0]) / float(penalty[0]) < 2.05
