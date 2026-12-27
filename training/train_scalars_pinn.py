@@ -3604,7 +3604,9 @@ def audit_scalars_field(
         and bool((cooling > raw_rh).all())
     )
 
-    # S6 hard t=0 constraint at the 25 anchors
+    # S6 hard t=0 constraint at the 25 anchors, through the prior-corrected field: the
+    # prior's time gate is g(0) = 0, so the audit checks that the prior path itself is
+    # exactly phi0 at tau = 0 rather than only the prior-free 4-argument branch.
     anchor_setup = put_device(base)
     anchors = torch.as_tensor(
         (ANCHOR_COORDS_M - basis.centre) / basis.l_ref, dtype=dtype, device=device
@@ -3618,9 +3620,25 @@ def audit_scalars_field(
         anchor_setup.blob_amplitudes[0],
     )
     tau_zero = torch.zeros((anchors.shape[0], 1), dtype=dtype, device=device)
-    cond_anchor = cond.unsqueeze(0).expand(anchors.shape[0], -1)
+    delta_s6, mu_s6, theta_in_s6, theta_room_s6 = scenario_prior_inputs(
+        anchor_setup, 0, anchors.shape[0]
+    )
     with torch.no_grad():
-        pred0 = model(anchors, tau_zero, cond_anchor, phi0)
+        pred0 = evaluate_scalar_model(
+            model,
+            basis,
+            anchors,
+            tau_zero,
+            cond,
+            anchor_setup.coefficients[0],
+            anchor_setup.blob_centres_m[0],
+            anchor_setup.blob_amplitudes[0],
+            delta_s6,
+            mu_s6,
+            theta_in_s6,
+            theta_room_s6,
+            deriv_order=0,
+        )[0]
     error = float((pred0 - phi0).abs().max())
     numbers["S6_t0_max_error"] = error
     numbers["S6_pass"] = bool(error < 1e-6)

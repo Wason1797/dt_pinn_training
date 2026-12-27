@@ -719,3 +719,6 @@ def test_audit_s3_reports_all_three_scalars_and_the_shut_window_probes(tmp_path)
     ):
         assert key in result, key
         assert isinstance(result[key], float), key
+    # S6 runs through the prior-corrected field: g(0) = 0 must keep tau = 0 exact even with
+    # an attached prior (this model has one).
+    assert result["S6_t0_max_error"] == 0.0
