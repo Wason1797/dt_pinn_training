@@ -343,7 +343,7 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
     broken["model_arch"] = "other"
     bad_path = tmp_path / "bad.pth"
     torch.save(broken, bad_path)
-    with pytest.raises(ValueError, match="scalars_rff_mlp_v2"):
+    with pytest.raises(ValueError, match="scalars_rff_mlp_v3"):
         load_scalar_checkpoint(bad_path)
 
 
@@ -588,3 +588,60 @@ def test_flow_query_interior_matches_the_jacobian_path(tmp_path):
     assert torch.allclose(nu, nu_ref, atol=1e-6)
     assert torch.allclose(shear, shear_ref, atol=1e-5)
     assert float(grad_nu.abs().max()) > 0.0
+
+
+def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
+    import os
+
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        SENSOR_COORDS_M,
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        audit_setup,
+        load_scalar_checkpoint,
+        make_scalar_scales,
+        parse_args,
+        predict_at_points,
+        save_scalar_checkpoint,
+    )
+
+    geometry, _, _ = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    model = ConditionedScalarsRFFMLP(n_rff=8, width=16, layers=2)
+    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
+    path = save_scalar_checkpoint(
+        tmp_path / "scalars_v3.pth",
+        model,
+        cfg,
+        basis,
+        flow,
+        make_scalar_scales(geometry, cfg),
+        [],
+        0,
+        1,
+    )
+    setup = audit_setup(15, [0.5] * 6, 420.0, 16.0, 40.0, 22.0, 900.0, 50.0, 22.0)
+    areas = torch.tensor([p.area for p in geometry.inlets], dtype=torch.float32)
+    before = predict_at_points(model, basis, setup, 0, SENSOR_COORDS_M, 1.0, areas)
+    os.remove(flow_path)
+    loaded, _, _, payload = load_scalar_checkpoint(path)
+    assert loaded.vent_prior.has_prior.item() is True
+    assert loaded.vent_prior.frequencies.shape == (3, 8)
+    assert payload["model_shape"]["has_vent_prior"] is True
+    after = predict_at_points(loaded, basis, setup, 0, SENSOR_COORDS_M, 1.0, areas)
+    assert np.allclose(before, after, atol=1e-6)
+    # the 4-argument branch still works on the reloaded model
+    pred_direct = loaded(
+        torch.zeros((2, 3)),
+        torch.ones((2, 1)),
+        torch.zeros((2, 89)),
+        torch.zeros((2, 3)),
+    )
+    assert pred_direct.shape == (2, 3)

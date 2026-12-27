@@ -31,7 +31,9 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from training.train_rans_temperature import (
+    AIRFLOW_PARAM_DIMS,
     GEOMETRY_DIR,
+    MU_GATE_DIMS,
     OUTPUT_ROOT,
     QUIESCENT_DELTA,
     DistanceGrid,
@@ -57,6 +59,7 @@ from training.train_rans_temperature import (
     sample_patch,
     save_grids,
     show_image,
+    thermal_mixing_fraction,
     wall_surface_pool,
 )
 from training.train_rans_temperature import evaluate as evaluate_flow
@@ -532,6 +535,119 @@ PROGRESS_RH_HALF_RANGE = 10.0
 PROGRESS_TEMP_HALF_RANGE = 2.5
 
 
+VENT_PRIOR_N_F = 128
+VENT_PRIOR_HEAD_WIDTH = 128
+
+
+class FrozenVentilationPrior(nn.Module):
+    """The frozen v12 thermal mixing fraction ``m_v12(x_tilde)``, detached.
+
+    Holds the v12 Fourier lift and the decoupled six-channel ``temperature`` head copied from
+    the frozen flow model. ``has_prior`` is a bool buffer: an unattached model answers zeros,
+    so the prior contributes exactly nothing until ``attach_flow_prior`` fills it.
+
+    m = q_gate(mu) * (1 - prod_k (1 - mu_gate_k * sigmoid(z_k))) in [0, 1], the same
+    ``thermal_mixing_fraction`` the v12 flow uses; a shut window (mu_k = 0) contributes 0 and
+    a shut room sits at m = 0.
+    """
+
+    def __init__(
+        self, n_f: int = VENT_PRIOR_N_F, head_width: int = VENT_PRIOR_HEAD_WIDTH
+    ):
+        super().__init__()
+        self.n_f = int(n_f)
+        self.head_width = int(head_width)
+        self.register_buffer(
+            "frequencies", torch.zeros((3, self.n_f), dtype=torch.float32)
+        )
+        self.temperature = nn.Sequential(
+            nn.Linear(
+                2 * self.n_f + AIRFLOW_PARAM_DIMS + 2 + MU_GATE_DIMS, self.head_width
+            ),
+            nn.SiLU(),
+            nn.Linear(self.head_width, self.head_width),
+            nn.SiLU(),
+            nn.Linear(self.head_width, MU_GATE_DIMS),
+        )
+        for parameter in self.parameters():
+            parameter.requires_grad_(False)
+        self.register_buffer("has_prior", torch.zeros(1, dtype=torch.bool))
+
+    def _mixing_fraction(
+        self,
+        x_tilde: torch.Tensor,
+        mu: torch.Tensor,
+        mu_gate: torch.Tensor,
+        q_gate: torch.Tensor,
+        theta_in: torch.Tensor,
+        theta_room: torch.Tensor,
+    ) -> torch.Tensor:
+        angle = 2.0 * math.pi * (x_tilde @ self.frequencies.to(dtype=x_tilde.dtype))
+        encoded = torch.cat([torch.sin(angle), torch.cos(angle), mu], dim=-1)
+        thermal_input = torch.cat([encoded, theta_in, theta_room, mu_gate], dim=-1)
+        logits = self.temperature(thermal_input)
+        return thermal_mixing_fraction(logits, mu_gate, q_gate)
+
+    def query(
+        self,
+        x_tilde: torch.Tensor,
+        mu: torch.Tensor,
+        theta_in: torch.Tensor,
+        theta_room: torch.Tensor,
+        order: int = 0,
+    ) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+        """(N, 1) mixing fraction and its detached spatial derivatives.
+
+        order 0 -> (m, None, None); 1 -> (m, grad_m (N, 3), None);
+        2 -> (m, grad_m (N, 3), hess_diag_m (N, 3)). All returns are detached.
+        ``theta_in``/``theta_room`` are clamped to [0, 1] (= the v12 10-40 C box).
+        """
+        dtype, device = x_tilde.dtype, x_tilde.device
+        n = x_tilde.shape[0]
+        if not bool(self.has_prior.item()):
+            zeros = torch.zeros((n, 1), dtype=dtype, device=device)
+            if order == 0:
+                return zeros, None, None
+            grad = torch.zeros((n, 3), dtype=dtype, device=device)
+            if order == 1:
+                return zeros, grad, None
+            return zeros, grad, torch.zeros((n, 3), dtype=dtype, device=device)
+        mu = mu.to(device=device, dtype=dtype)
+        theta_in = theta_in.to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        theta_room = theta_room.to(device=device, dtype=dtype).clamp(0.0, 1.0)
+        mu_gate = torch.tanh(mu / float(QUIESCENT_DELTA))
+        q_gate = torch.tanh(mu.sum(dim=1, keepdim=True) / float(QUIESCENT_DELTA))
+        if order == 0:
+            with torch.no_grad():
+                m = self._mixing_fraction(
+                    x_tilde.detach(), mu, mu_gate, q_gate, theta_in, theta_room
+                )
+            return m.detach(), None, None
+        with torch.enable_grad():
+            x_leaf = x_tilde.detach().clone().requires_grad_(True)
+            m = self._mixing_fraction(x_leaf, mu, mu_gate, q_gate, theta_in, theta_room)
+            grad_m = torch.autograd.grad(
+                m.sum(), x_leaf, create_graph=order >= 2, retain_graph=order >= 2
+            )[0]
+            if order == 1:
+                return m.detach(), grad_m.detach(), None
+            # torch.cat, not torch.stack: each slice is (N, 1), so stack(dim=1) would give
+            # (N, 3, 1) and break the (N, 3) contract the assembly and the tests rely on.
+            hess = torch.cat(
+                [
+                    torch.autograd.grad(
+                        grad_m[:, axis].sum(),
+                        x_leaf,
+                        create_graph=False,
+                        retain_graph=True,
+                    )[0][:, axis : axis + 1]
+                    for axis in range(3)
+                ],
+                dim=1,
+            )
+        return m.detach(), grad_m.detach(), hess.detach()
+
+
 class ConditionedScalarsRFFMLP(nn.Module):
     """Modified MLP with anisotropic RFF and three hard-constrained scalar heads.
 
@@ -540,6 +656,8 @@ class ConditionedScalarsRFFMLP(nn.Module):
     output identically ``phi0`` at tau=0 and opens at the room's flush rate when windows
     are open (rate 2 in a shut room, 17.0 at Q* = 0.5, matching 300 s / (V/Q_in) = 16.7).
     The skip gate is ``sigmoid`` so it interpolates inside [u_gate, v_gate].
+    ``vent_prior`` is the frozen v12 ventilation prior; ``attach_flow_prior`` fills it and
+    ``forward`` stays prior-free (the prior is added by ``scalar_field_with_prior``).
     """
 
     def __init__(
@@ -549,9 +667,14 @@ class ConditionedScalarsRFFMLP(nn.Module):
         width: int = SCALAR_WIDTH,
         layers: int = SCALAR_LAYERS,
         seed: int = SCALAR_SEED,
+        vent_prior_n_f: int = VENT_PRIOR_N_F,
+        vent_prior_head_width: int = VENT_PRIOR_HEAD_WIDTH,
     ) -> None:
         super().__init__()
         self.cond_dim = int(cond_dim)
+        self.vent_prior = FrozenVentilationPrior(
+            n_f=vent_prior_n_f, head_width=vent_prior_head_width
+        )
         self.n_rff = int(n_rff)
         self.width = int(width)
         self.layers = int(layers)
@@ -616,6 +739,37 @@ class ConditionedScalarsRFFMLP(nn.Module):
         time_gate = 1.0 - torch.exp(-decay_rate * tau_tilde.to(dtype=x_tilde.dtype))
         scale = self.phi_scale.to(device=x_tilde.device, dtype=x_tilde.dtype)
         return phi0_phys + time_gate * scale * delta_net
+
+    def attach_flow_prior(self, flow_model: nn.Module, flow_arch: str) -> bool:
+        """Copy the frozen v12 temperature head into ``self.vent_prior``.
+
+        Only ``fourier_mlp_v12_steady_msrff`` carries the decoupled six-channel thermal head.
+        Derived dimensions come from the flow model itself, so a tiny test flow works too.
+        The three trainable heads are zero-initialised so step 0 starts on ``phi0 + prior``
+        instead of on a random residual on top of it.
+        """
+        if flow_arch != "fourier_mlp_v12_steady_msrff" or not hasattr(
+            flow_model, "temperature"
+        ):
+            return False
+        prior = FrozenVentilationPrior(
+            n_f=int(flow_model.frequencies.shape[1]),
+            head_width=int(flow_model.temperature[0].out_features),
+        ).to(device=self.frequencies.device, dtype=self.frequencies.dtype)
+        with torch.no_grad():
+            prior.frequencies.copy_(flow_model.frequencies)
+        prior.temperature.load_state_dict(flow_model.temperature.state_dict())
+        for parameter in prior.parameters():
+            parameter.requires_grad_(False)
+        prior.has_prior.fill_(True)
+        self.vent_prior = prior
+        with torch.no_grad():
+            for head in (self.head_co2, self.head_h2o, self.head_temp):
+                last = head[-1]
+                if isinstance(last, nn.Linear):
+                    nn.init.zeros_(last.weight)
+                    nn.init.zeros_(last.bias)
+        return True
 
 
 ANCHOR_TOP_INDEX = np.where(ANCHOR_COORDS_M[:, 2] > 2.5)[0]
@@ -1585,6 +1739,104 @@ def field_derivatives(
     )
 
 
+def scenario_prior_inputs(
+    setup: ScenarioSetup, index: int, n: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """(delta_vent (1,3), mu (N,6), theta_in (N,1), theta_room (N,1)) for scenario ``index``.
+
+    ``delta_vent = phi_in - phi0_mean`` is the physical ventilation amplitude the prior
+    multiplies; ``phi0_mean`` is the spatial constant of the 12-term initial field (basis
+    column 0 is 1), so it is readable from ``coefficients[:, 0]`` at any set of points.
+    """
+    coefficients = setup.coefficients[index]
+    phi_in = torch.stack(
+        [setup.c_amb_ppm[index], setup.x_in[index], setup.t_in_c[index]]
+    )
+    delta_vent = (phi_in - coefficients[:, 0]).reshape(1, 3)
+    mu = setup.window_mus[index].unsqueeze(0).expand(n, -1)
+    theta_in = setup.theta_in[index].expand(n, 1)
+    theta_room = setup.theta_room[index].expand(n, 1)
+    return delta_vent, mu, theta_in, theta_room
+
+
+def scalar_field_with_prior(
+    model: ConditionedScalarsRFFMLP,
+    x_tilde: torch.Tensor,
+    tau_tilde: torch.Tensor,
+    cond: torch.Tensor,
+    phi0_phys: torch.Tensor,
+    delta_vent: torch.Tensor,
+    mu: torch.Tensor,
+    theta_in: torch.Tensor,
+    theta_room: torch.Tensor,
+    deriv_order: int | str = 0,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """phi_hat = phi_train + g(tau) m_v12(x) (phi_in - phi0_mean) and its derivatives.
+
+    ``g(tau) = 1 - exp(-(2 + 30 Q*) tau)`` is the model's own time gate and stays in the tau
+    graph, so ``d_tau`` carries the prior's tau derivative automatically. ``m_v12`` is
+    detached, so the prior's *spatial* derivatives are added analytically from
+    ``FrozenVentilationPrior.query``. Returns ``(pred, d_tau, grad, hess_diag)`` with the
+    shapes ``field_derivatives`` returns: d_tau (N, 3, 1) — the axis ``cdr_residual`` slices
+    as ``d_tau[:, field, :]`` — grad (N, 3, 3), hess (N, 3, 3), indexed [point, field, axis];
+    entries the order did not ask for are None.
+    """
+    if deriv_order not in (0, 1, "tau", 2):
+        raise ValueError(f"deriv_order must be 0, 1, 'tau' or 2, got {deriv_order!r}")
+    dtype = x_tilde.dtype
+    pred_train = model(x_tilde, tau_tilde, cond, phi0_phys)
+    prior_order = {0: 0, "tau": 0, 1: 1, 2: 2}[deriv_order]
+    m, grad_m, hess_m = model.vent_prior.query(
+        x_tilde, mu, theta_in, theta_room, order=prior_order
+    )
+    q_star = cond[:, 7:8].to(dtype=dtype).clamp(min=0.0)
+    rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_star
+    tau = tau_tilde.to(dtype=dtype)
+    g = 1.0 - torch.exp(-rate * tau)
+    delta = delta_vent.to(device=x_tilde.device, dtype=dtype)
+    pred = pred_train + (g * m) * delta
+    if deriv_order == 0:
+        return pred, None, None, None
+    if deriv_order == "tau":
+        d_tau = torch.stack(
+            [
+                torch.autograd.grad(
+                    pred[:, field].sum(),
+                    tau_tilde,
+                    create_graph=True,
+                    retain_graph=True,
+                )[0]
+                for field in range(3)
+            ],
+            dim=1,
+        )
+        return pred, d_tau, None, None
+    if deriv_order == 1:
+        grad_train = torch.stack(
+            [
+                torch.autograd.grad(
+                    pred[:, field].sum(),
+                    x_tilde,
+                    create_graph=True,
+                    retain_graph=True,
+                )[0]
+                for field in range(3)
+            ],
+            dim=1,
+        )
+        grad = grad_train + (g * grad_m).unsqueeze(1) * delta.unsqueeze(-1)
+        return pred, None, grad, None
+    d_tau, grad_train, hess_train = field_derivatives(pred, x_tilde, tau_tilde)
+    grad = grad_train + (g * grad_m).unsqueeze(1) * delta.unsqueeze(-1)
+    hess = hess_train + (g * hess_m).unsqueeze(1) * delta.unsqueeze(-1)
+    return pred, d_tau, grad, hess
+
+
 def evaluate_scalar_model(
     model: ConditionedScalarsRFFMLP,
     basis: InitialFieldBasis,
@@ -1594,13 +1846,39 @@ def evaluate_scalar_model(
     coefficients: torch.Tensor,
     blob_centres_m: torch.Tensor,
     blob_amplitudes: torch.Tensor,
-) -> torch.Tensor:
-    """One scenario's (N,3) physical prediction at x_tilde/tau_tilde."""
+    delta_vent: torch.Tensor,
+    mu: torch.Tensor,
+    theta_in: torch.Tensor,
+    theta_room: torch.Tensor,
+    deriv_order: int | str = 0,
+) -> tuple[
+    torch.Tensor,
+    torch.Tensor | None,
+    torch.Tensor | None,
+    torch.Tensor | None,
+]:
+    """One scenario's prior-corrected (N,3) field and the asked-for derivatives.
+
+    Thin wrapper: build phi0 from the 12-term basis, expand the conditioning vector, then
+    delegate to ``scalar_field_with_prior``. Every training site, ``predict_at_points`` and
+    the inference rollout call this, so the prior can never be applied at one site only.
+    """
     phi0 = evaluate_initial_field(
         x_tilde, coefficients, basis, blob_centres_m, blob_amplitudes
     )
     cond = cond_vec.unsqueeze(0).expand(x_tilde.shape[0], -1)
-    return model(x_tilde, tau_tilde, cond, phi0)
+    return scalar_field_with_prior(
+        model,
+        x_tilde,
+        tau_tilde,
+        cond,
+        phi0,
+        delta_vent,
+        mu,
+        theta_in,
+        theta_room,
+        deriv_order=deriv_order,
+    )
 
 
 def scenario_conditioning(
@@ -1654,7 +1932,8 @@ def interior_residuals_for_scenario(
     x_tilde = ((points_m - centre) / l_ref).detach().clone().requires_grad_(True)
     tau_leaf = tau.detach().clone().requires_grad_(True)
     coefficients = setup.coefficients[index]
-    pred = evaluate_scalar_model(
+    delta_vent, mu, theta_in, theta_room = scenario_prior_inputs(setup, index, n)
+    pred, d_tau, grad, hess = evaluate_scalar_model(
         model,
         basis,
         x_tilde,
@@ -1663,18 +1942,23 @@ def interior_residuals_for_scenario(
         coefficients,
         setup.blob_centres_m[index],
         setup.blob_amplitudes[index],
+        delta_vent,
+        mu,
+        theta_in,
+        theta_room,
+        deriv_order=2,
     )
-    d_tau, grad, hess = field_derivatives(pred, x_tilde, tau_leaf)
-    mu = setup.window_mus[index].unsqueeze(0).expand(n, -1)
-    theta_in = setup.theta_in[index].expand(n, 1)
-    theta_room = setup.theta_room[index].expand(n, 1)
-    u_flow, nu_t, shear = flow.query(x_tilde, mu, theta_in, theta_room)
+    u_flow, nu_t, shear, grad_nu_t = flow.query_interior(
+        x_tilde, mu, theta_in, theta_room
+    )
     n_people = setup.n_people[index].expand(n, 1)
     d_parallel = effective_diffusivity_parallel(nu_t, n_people)
     tv = virtual_temp_kelvin(pred[:, 2:3], pred[:, 1:2])
     tv_mean = tv.detach().mean(dim=0, keepdim=True)
-    grad_tv = torch.autograd.grad(tv.sum(), x_tilde, retain_graph=True)[0]
-    dtv_dz_physical = grad_tv[:, 2:3] / l_ref
+    dtv_dz_tilde = (1.0 + 0.378 * pred[:, 1:2]) * grad[:, 2, 2:3] + 0.378 * (
+        pred[:, 2:3] + 273.15
+    ) * grad[:, 1, 2:3]
+    dtv_dz_physical = dtv_dz_tilde / l_ref
     ri = richardson_number(dtv_dz_physical, tv_mean, shear)
     d_z_factor = damping_factor(ri, coupling)
     w_buoy = buoyancy_velocity(
@@ -1693,6 +1977,7 @@ def interior_residuals_for_scenario(
     )
     residuals = []
     for field in range(3):
+        grad_d_par = grad_nu_t / (SC_TURBULENT if field < 2 else PR_TURBULENT)
         residuals.append(
             cdr_residual(
                 d_tau[:, field, :],
@@ -1704,6 +1989,8 @@ def interior_residuals_for_scenario(
                 sources[field],
                 FIELD_DELTAS[field],
                 l_ref,
+                grad_d_parallel=grad_d_par,
+                grad_d_z=grad_d_par[:, 2:3] * d_z_factor.detach(),
             )
         )
     return pred, torch.cat(residuals, dim=1)
@@ -1762,22 +2049,25 @@ def compute_loss_terms(
         n_w = w_points.shape[0]
         x_w = ((w_points - centre) / l_ref).detach().clone().requires_grad_(True)
         tau_w = w_tau.detach().clone().requires_grad_(True)
-        pred_w = evaluate_scalar_model(
-            model, basis, x_w, tau_w, cond_vec, coefficients, blobs_c, blobs_a
+        delta_w, mu_w, theta_in_w, theta_room_w = scenario_prior_inputs(
+            setup, index, n_w
         )
-        grad_w = [
-            torch.autograd.grad(
-                pred_w[:, field].sum(), x_w, create_graph=True, retain_graph=True
-            )[0]
-            for field in range(3)
-        ]
-        mu_w = setup.window_mus[index].unsqueeze(0).expand(n_w, -1)
-        u_w, nu_w, _ = flow.query(
+        pred_w, _, grad_w, _ = evaluate_scalar_model(
+            model,
+            basis,
             x_w,
+            tau_w,
+            cond_vec,
+            coefficients,
+            blobs_c,
+            blobs_a,
+            delta_w,
             mu_w,
-            setup.theta_in[index].expand(n_w, 1),
-            setup.theta_room[index].expand(n_w, 1),
+            theta_in_w,
+            theta_room_w,
+            deriv_order=1,
         )
+        u_w, nu_w, _ = flow.query(x_w, mu_w, theta_in_w, theta_room_w, need_shear=False)
         inlet_normals = batch.inlet_normals.to(dtype=dtype, device=device)
         normals_w = inlet_normals.repeat_interleave(cfg.points_per_window, dim=0)
         u_in = (u_w * normals_w).sum(dim=1, keepdim=True).clamp(min=0.0)
@@ -1785,7 +2075,7 @@ def compute_loss_terms(
             nu_w, setup.n_people[index].expand(n_w, 1)
         )
         for field in range(3):
-            normal_grad = (grad_w[field] * normals_w).sum(dim=1, keepdim=True)
+            normal_grad = (grad_w[:, field, :] * normals_w).sum(dim=1, keepdim=True)
             residual_w = window_scalar_residual(
                 pred_w[:, field : field + 1],
                 phi_in_all[field][index].expand(n_w, 1),
@@ -1800,19 +2090,32 @@ def compute_loss_terms(
         # ---- doors: zero normal flux for all three fields
         d_points = batch.door_points[index].reshape(-1, 3)
         d_tau = batch.door_tau[index].reshape(-1, 1)
+        n_d = d_points.shape[0]
         x_d = ((d_points - centre) / l_ref).detach().clone().requires_grad_(True)
         tau_d = d_tau.detach().clone().requires_grad_(True)
-        pred_d = evaluate_scalar_model(
-            model, basis, x_d, tau_d, cond_vec, coefficients, blobs_c, blobs_a
+        delta_d, mu_d, theta_in_d, theta_room_d = scenario_prior_inputs(
+            setup, index, n_d
+        )
+        pred_d, _, grad_d, _ = evaluate_scalar_model(
+            model,
+            basis,
+            x_d,
+            tau_d,
+            cond_vec,
+            coefficients,
+            blobs_c,
+            blobs_a,
+            delta_d,
+            mu_d,
+            theta_in_d,
+            theta_room_d,
+            deriv_order=1,
         )
         door_normals = batch.door_normals.to(dtype=dtype, device=device)
         normals_d = door_normals.repeat_interleave(cfg.points_per_door, dim=0)
         door_residuals = []
         for field in range(3):
-            grad_d = torch.autograd.grad(
-                pred_d[:, field].sum(), x_d, create_graph=True, retain_graph=True
-            )[0]
-            normal_grad = (grad_d * normals_d).sum(dim=1, keepdim=True)
+            normal_grad = (grad_d[:, field, :] * normals_d).sum(dim=1, keepdim=True)
             door_residuals.append(
                 neumann_residual(normal_grad, FIELD_DELTAS[field]).abs()
             )
@@ -1823,23 +2126,34 @@ def compute_loss_terms(
         n_wall = wall_points.shape[0]
         x_wall = ((wall_points - centre) / l_ref).detach().clone().requires_grad_(True)
         tau_wall = wall_tau.detach().clone().requires_grad_(True)
-        pred_wall = evaluate_scalar_model(
-            model, basis, x_wall, tau_wall, cond_vec, coefficients, blobs_c, blobs_a
+        delta_wall, mu_wall, theta_in_wall, theta_room_wall = scenario_prior_inputs(
+            setup, index, n_wall
+        )
+        pred_wall, _, grad_wall, _ = evaluate_scalar_model(
+            model,
+            basis,
+            x_wall,
+            tau_wall,
+            cond_vec,
+            coefficients,
+            blobs_c,
+            blobs_a,
+            delta_wall,
+            mu_wall,
+            theta_in_wall,
+            theta_room_wall,
+            deriv_order=1,
         )
         _, nu_wall, _ = flow.query(
-            x_wall,
-            setup.window_mus[index].unsqueeze(0).expand(n_wall, -1),
-            setup.theta_in[index].expand(n_wall, 1),
-            setup.theta_room[index].expand(n_wall, 1),
+            x_wall, mu_wall, theta_in_wall, theta_room_wall, need_shear=False
         )
         d_par_wall = effective_diffusivity_parallel(
             nu_wall, setup.n_people[index].expand(n_wall, 1)
         )
         for field in range(3):
-            grad_wall = torch.autograd.grad(
-                pred_wall[:, field].sum(), x_wall, create_graph=True, retain_graph=True
-            )[0]
-            normal_grad = (grad_wall * wall_normals_t).sum(dim=1, keepdim=True)
+            normal_grad = (grad_wall[:, field, :] * wall_normals_t).sum(
+                dim=1, keepdim=True
+            )
             if field < 2:
                 residual_wall = neumann_residual(normal_grad, FIELD_DELTAS[field]).abs()
             else:
@@ -1857,31 +2171,30 @@ def compute_loss_terms(
         n_bulk = bulk_points.shape[0]
         tau_b = batch.bulk_tau[index].expand(n_bulk, 1).clone().requires_grad_(True)
         x_bulk = ((bulk_points - centre) / l_ref).detach().clone().requires_grad_(True)
-        pred_bulk = evaluate_scalar_model(
-            model, basis, x_bulk, tau_b, cond_vec, coefficients, blobs_c, blobs_a
+        delta_b, mu_b, theta_in_b, theta_room_b = scenario_prior_inputs(
+            setup, index, n_bulk
         )
-        d_tau_bulk = [
-            torch.autograd.grad(
-                pred_bulk[:, field].sum(),
-                tau_b,
-                create_graph=True,
-                retain_graph=True,
-            )[0]
-            for field in range(3)
-        ]
-        mean_dphi_dt = (
-            torch.stack([value.mean(dim=0) for value in d_tau_bulk], dim=0) / HORIZON_S
+        pred_bulk, d_tau_bulk, _, _ = evaluate_scalar_model(
+            model,
+            basis,
+            x_bulk,
+            tau_b,
+            cond_vec,
+            coefficients,
+            blobs_c,
+            blobs_a,
+            delta_b,
+            mu_b,
+            theta_in_b,
+            theta_room_b,
+            deriv_order="tau",
         )
+        mean_dphi_dt = d_tau_bulk.mean(dim=0).reshape(3, 1) / HORIZON_S
         wg_points = batch.window_global_points[index].reshape(-1, 3)
         n_wg = wg_points.shape[0]
         x_g = (wg_points - centre) / l_ref
-        mu_g = setup.window_mus[index].unsqueeze(0).expand(n_wg, -1)
-        u_g, _, _ = flow.query(
-            x_g,
-            mu_g,
-            setup.theta_in[index].expand(n_wg, 1),
-            setup.theta_room[index].expand(n_wg, 1),
-        )
+        _, mu_g, theta_in_g, theta_room_g = scenario_prior_inputs(setup, index, n_wg)
+        u_g, _, _ = flow.query(x_g, mu_g, theta_in_g, theta_room_g, need_shear=False)
         normals_g = inlet_normals.repeat_interleave(cfg.global_patch_points, dim=0)
         u_in_g = (
             (u_g * normals_g)
@@ -1901,6 +2214,9 @@ def compute_loss_terms(
             window_exchange.append(contribution)
         wall_g = batch.wall_global_points[index]
         n_wall_g = wall_g.shape[0]
+        delta_wg, mu_wg, theta_in_wg, theta_room_wg = scenario_prior_inputs(
+            setup, index, n_wall_g
+        )
         t_wall = evaluate_scalar_model(
             model,
             basis,
@@ -1910,7 +2226,12 @@ def compute_loss_terms(
             coefficients,
             blobs_c,
             blobs_a,
-        )[:, 2].mean()
+            delta_wg,
+            mu_wg,
+            theta_in_wg,
+            theta_room_wg,
+            deriv_order=0,
+        )[0][:, 2].mean()
         wall_loss_t = total_wall_area * GAMMA_WALL * (t_wall - setup.t_room_c[index])
         q_in_g = (window_areas_t * u_in_g[:, 0]).sum().reshape(1)
         for field in range(3):
@@ -2097,7 +2418,7 @@ def refresh_rar_bank(
     return select_top_pool(pool, scores, keep)
 
 
-SCALAR_MODEL_ARCH = "scalars_rff_mlp_v2"
+SCALAR_MODEL_ARCH = "scalars_rff_mlp_v3"
 
 
 def make_scalar_scales(geometry: Geometry, cfg: ScalarConfig) -> Scales:
@@ -2191,6 +2512,9 @@ def save_scalar_checkpoint(
                 "width": model.width,
                 "layers": model.layers,
                 "seed": SCALAR_SEED,
+                "vent_prior_n_f": model.vent_prior.n_f,
+                "vent_prior_head_width": model.vent_prior.head_width,
+                "has_vent_prior": bool(model.vent_prior.has_prior.item()),
             },
             "config": config_values,
             "basis": basis_dict(basis),
@@ -2237,6 +2561,10 @@ def load_scalar_checkpoint(
         width=int(shape["width"]),
         layers=int(shape["layers"]),
         seed=int(shape["seed"]),
+        vent_prior_n_f=int(shape.get("vent_prior_n_f", VENT_PRIOR_N_F)),
+        vent_prior_head_width=int(
+            shape.get("vent_prior_head_width", VENT_PRIOR_HEAD_WIDTH)
+        ),
     ).to(device=device, dtype=dtype_for(device))
     model.load_state_dict(payload["model"])
     model.eval()
@@ -2401,6 +2729,16 @@ def main(argv: Sequence[str] | None = None) -> int:
         device=device, dtype=dtype
     )
     model = ConditionedScalarsRFFMLP().to(device=device, dtype=dtype)
+    attached = model.attach_flow_prior(
+        flow.model, str(flow.payload.get("model_arch", ""))
+    )
+    model.vent_prior.to(device=device, dtype=dtype)
+    log.info(
+        "ventilation prior %s (n_f=%d, has_prior=%s)",
+        "attached" if attached else "unavailable",
+        model.vent_prior.n_f,
+        bool(model.vent_prior.has_prior.item()),
+    )
     window_areas_t = torch.as_tensor(
         [patch.area for patch in geometry.inlets], dtype=dtype, device=device
     )
@@ -2411,7 +2749,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     progress_dir = run_dir / "progress"
     rng = np.random.default_rng(cfg.seed)
     optimiser = torch.optim.Adam(
-        model.parameters(), lr=cfg.stage1_lr_start, betas=(0.9, 0.999)
+        [p for p in model.parameters() if p.requires_grad],
+        lr=cfg.stage1_lr_start,
+        betas=(0.9, 0.999),
     )
     balancer = LossBalancer(
         SCALAR_LOSS_KEYS,
@@ -2829,6 +3169,9 @@ def predict_at_points(
     tau = torch.full((points.shape[0], 1), float(tau_value), dtype=dtype, device=device)
     cond = scenario_conditioning(setup, index, basis, window_areas_t)
     with torch.no_grad():
+        delta_vent, mu, theta_in, theta_room = scenario_prior_inputs(
+            setup, index, points.shape[0]
+        )
         pred = evaluate_scalar_model(
             model,
             basis,
@@ -2838,7 +3181,12 @@ def predict_at_points(
             setup.coefficients[index],
             setup.blob_centres_m[index],
             setup.blob_amplitudes[index],
-        )
+            delta_vent,
+            mu,
+            theta_in,
+            theta_room,
+            deriv_order=0,
+        )[0]
     return pred.detach().cpu().numpy()
 
 
