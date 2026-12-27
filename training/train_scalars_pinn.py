@@ -421,51 +421,103 @@ def evaluate_initial_field(
 
 
 class ModuleAReconstructor:
-    """Fit the 12-term Phi_0 family to the nine station readings by ridge regression.
+    """Fit the 12-term Phi_0 family to M station readings by ridge regression.
 
-    Nine readings give nine equations for twelve coefficients; the ridge term selects the
-    minimum-norm interpolant. The fit is exact at the nine sensors (measured residual
-    6.7e-6 for unit-scale coefficients) and smooth everywhere else.
+    M readings give M equations for twelve coefficients; the ridge term selects the
+    minimum-norm interpolant when M < 12 and a smoothed fit when M > 12. The sensor layout
+    is arbitrary (M >= 1): add breathing-height probes and the fit recovers the vertical
+    stratification coefficient alpha_z the nine ceiling probes cannot see at t = 0.
     """
 
     def __init__(
         self,
         basis: InitialFieldBasis,
         sensor_coords_m: np.ndarray = SENSOR_COORDS_M,
+        sensor_names: Sequence[str] | None = None,
     ) -> None:
         self.basis = basis
         self.sensor_coords_m = np.asarray(sensor_coords_m, dtype=np.float64)
-        if self.sensor_coords_m.shape != (len(SENSOR_NAMES), 3):
+        if self.sensor_coords_m.ndim != 2 or self.sensor_coords_m.shape[1] != 3:
             raise ValueError(
-                f"expected ({len(SENSOR_NAMES)}, 3) sensor coordinates, "
-                f"got {self.sensor_coords_m.shape}"
+                f"sensor_coords_m must be (M, 3), got {self.sensor_coords_m.shape}"
+            )
+        if self.sensor_coords_m.shape[0] < 1:
+            raise ValueError("sensor_coords_m needs at least one sensor")
+        if sensor_names is not None:
+            names = tuple(str(name) for name in sensor_names)
+            if len(names) != self.sensor_coords_m.shape[0]:
+                raise ValueError(
+                    f"expected {self.sensor_coords_m.shape[0]} sensor_names, got {len(names)}"
+                )
+            self.sensor_names: tuple[str, ...] = names
+        elif self.sensor_coords_m.shape[0] == len(SENSOR_NAMES):
+            self.sensor_names = SENSOR_NAMES
+        else:
+            self.sensor_names = tuple(
+                f"probe_{i}" for i in range(self.sensor_coords_m.shape[0])
             )
         self._a = basis_matrix_np(self.sensor_coords_m, basis)
         gram = self._a.T @ self._a
         lam = RIDGE_LAMBDA * float(np.trace(gram)) / gram.shape[0]
         self._solver = gram + lam * np.eye(gram.shape[0])
 
+    def _solve(self, targets: np.ndarray, weights: np.ndarray | None) -> np.ndarray:
+        """(M, 3) targets -> (3, 12) coefficients; optional (M,) or (M, 3) inverse variances."""
+        if weights is None:
+            return np.linalg.solve(self._solver, self._a.T @ targets).T
+        w = np.asarray(weights, dtype=np.float64)
+        if w.ndim == 1:
+            w = np.repeat(w[:, None], 3, axis=1)
+        if w.shape != targets.shape:
+            raise ValueError(
+                f"weights must be (M,) or (M, 3) matching {targets.shape}, got {w.shape}"
+            )
+        if np.any(w <= 0.0):
+            raise ValueError("weights must be positive inverse variances")
+        theta = np.empty((self._a.shape[1], 3), dtype=np.float64)
+        for field in range(3):
+            # unit-mean per field, so a field's weight scale cannot bias the ridge term
+            wf = w[:, field] / float(w[:, field].mean())
+            weighted = self._a * wf[:, None]
+            gram = self._a.T @ weighted
+            lam = RIDGE_LAMBDA * float(np.trace(gram)) / gram.shape[0]
+            theta[:, field] = np.linalg.solve(
+                gram + lam * np.eye(gram.shape[0]), weighted.T @ targets[:, field]
+            )
+        return theta.T
+
     def fit_arrays(
         self,
         co2_wet_ppm: np.ndarray,
         temp_c: np.ndarray,
         rh_pct: np.ndarray,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
         co2 = np.asarray(co2_wet_ppm, dtype=np.float64)
         temp = np.asarray(temp_c, dtype=np.float64)
         rh = np.asarray(rh_pct, dtype=np.float64)
+        expected = self.sensor_coords_m.shape[0]
+        if not (len(co2) == len(temp) == len(rh) == expected):
+            raise ValueError(
+                f"expected {expected} readings per field, got "
+                f"{(len(co2), len(temp), len(rh))}"
+            )
         x_h2o = rh_to_xh2o_np(temp, rh)
         co2_dry = co2 / (1.0 - x_h2o)
-        targets = np.stack([co2_dry, x_h2o, temp], axis=1)  # (9, 3)
-        theta = np.linalg.solve(self._solver, self._a.T @ targets)  # (12, 3)
-        return theta.T  # (3, 12)
+        targets = np.stack([co2_dry, x_h2o, temp], axis=1)  # (M, 3)
+        return self._solve(targets, weights)
 
-    def fit(self, readings: Mapping[str, Mapping[str, float]]) -> np.ndarray:
-        rows = [readings[name] for name in SENSOR_NAMES]
+    def fit(
+        self,
+        readings: Mapping[str, Mapping[str, float]],
+        weights: np.ndarray | None = None,
+    ) -> np.ndarray:
+        rows = [readings[name] for name in self.sensor_names]
         return self.fit_arrays(
             np.array([row["co2_ppm"] for row in rows], dtype=np.float64),
             np.array([row["temp_c"] for row in rows], dtype=np.float64),
             np.array([row["rh_pct"] for row in rows], dtype=np.float64),
+            weights=weights,
         )
 
     def evaluate(
@@ -478,8 +530,29 @@ class ModuleAReconstructor:
         self,
         readings: Mapping[str, Mapping[str, float]],
         query_coords_m: np.ndarray,
+        weights: np.ndarray | None = None,
     ) -> np.ndarray:
-        return self.evaluate(self.fit(readings), query_coords_m)
+        return self.evaluate(self.fit(readings, weights=weights), query_coords_m)
+
+
+def filter_sensor_outliers(values: np.ndarray, z_thresh: float = 3.5) -> np.ndarray:
+    """(M, F) raw sensor readings -> (M, F) boolean inlier mask.
+
+    Tukey IQR fence (1.5 IQR) intersected with a MAD Z-score (|z| <= z_thresh, 1.4826
+    scaling). A column with zero spread has no outliers by this test and stays all-True.
+    """
+    array = np.asarray(values, dtype=np.float64)
+    if array.ndim != 2:
+        raise ValueError(f"values must be (M, F), got {array.shape}")
+    q1, q3 = np.percentile(array, [25.0, 75.0], axis=0)
+    iqr = q3 - q1
+    spread = np.where(iqr > 0.0, 1.5 * iqr, np.inf)
+    tukey = (array >= q1 - spread) & (array <= q3 + spread)
+    median = np.median(array, axis=0)
+    mad = np.median(np.abs(array - median), axis=0)
+    scale = np.where(mad > 0.0, 1.4826 * mad, np.inf)
+    z = np.abs(array - median) / scale
+    return tukey & (z <= float(z_thresh))
 
 
 SCENARIO_CO2_WET_PPM_RANGE = (400.0, 2000.0)

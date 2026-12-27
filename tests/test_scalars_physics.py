@@ -750,3 +750,57 @@ def test_psychrometric_guard_penalises_supersaturated_moisture():
     # descent subtracts it and pushes x_H2O down. The in-bounds row has no slope at all.
     assert float(grad[1, 1]) > 0.0
     assert float(grad[0, 1]) == 0.0
+
+
+def test_reconstructor_supports_extended_vertical_sensors_and_weights():
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import filter_sensor_outliers
+
+    geometry, _, _ = _smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    extra = np.array(
+        [[5.0, 4.5, 0.4], [9.0, 5.5, 0.4], [12.0, 3.5, 1.2]], dtype=np.float64
+    )
+    coords = np.vstack([SENSOR_COORDS_M, extra])
+    names = tuple(SENSOR_NAMES) + ("probe_low_1", "probe_low_2", "probe_low_3")
+    coeffs = sample_scenario_coefficients(np.random.default_rng(11), 1)[0]
+    truth = basis_matrix_np(coords, basis) @ coeffs.T
+    readings = {
+        name: {
+            "co2_ppm": float(truth[i, 0] * (1.0 - truth[i, 1])),
+            "temp_c": float(truth[i, 2]),
+            "rh_pct": float(xh2o_to_rh_np(truth[i, 2], truth[i, 1])),
+        }
+        for i, name in enumerate(names)
+    }
+    module = ModuleAReconstructor(basis, coords, names)
+    assert module.sensor_names == names
+    fitted = module.fit(readings)
+    assert fitted.shape == (3, 12)
+    # the vertical stratification coefficient (last basis column) is now identifiable
+    assert float(np.abs(fitted[:, 11]).max()) > 1e-6
+    at_anchors = module.reconstruct(readings, ANCHOR_COORDS_M)
+    assert at_anchors.shape == (25, 3)
+    assert abs(module.evaluate(fitted, coords)[:, 2] - truth[:, 2]).max() < 0.05
+    # scale-invariant weights: a uniform sigma per field reproduces the unweighted fit
+    uniform = np.tile(np.array([4.0, 1e-8, 0.25])[None, :], (len(names), 1))
+    weighted = module.fit(readings, weights=uniform)
+    assert np.allclose(weighted, fitted, atol=1e-12)
+    mask = filter_sensor_outliers(
+        np.array([[400.0, 22.0, 50.0], [410.0, 22.1, 51.0], [3000.0, 22.0, 50.0]])
+    )
+    assert mask.shape == (3, 3)
+    assert not bool(mask[2, 0])
+
+
+def test_reconstructor_default_layout_is_unchanged():
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import ModuleAReconstructor
+
+    geometry, _, _ = _smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    module = ModuleAReconstructor(basis)
+    assert module.sensor_names == SENSOR_NAMES
+    assert module.sensor_coords_m.shape == (9, 3)
