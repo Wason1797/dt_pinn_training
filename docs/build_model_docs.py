@@ -1734,10 +1734,12 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "temperature ranges); values outside it are extrapolation."
             ),
             (
-                "The extremum bound (no point below the inflow or the initial minimum) and "
-                "the psychrometric condition are squared soft penalties, not hard clamps. One "
-                "pooled extremum penalty is added to the interior PDE terms (weight 1.0) for "
-                "interior, bulk and door-patch points."
+                "The extremum bound (no point below the inflow or the initial minimum) is a "
+                "soft hinge, not a hard clamp: one pooled penalty, the mean of u + u&sup2; with "
+                "u the floor violation divided by the field span (linear, so the restoring "
+                "gradient does not vanish at small violations), added to the interior PDE "
+                "terms at weight 5.0 for interior, bulk and door-patch points. The "
+                "psychrometric condition is a squared soft penalty."
             ),
             (
                 "The S1 temperature gate compares with a 1-D Robin slab (0.7813 K at 30 "
