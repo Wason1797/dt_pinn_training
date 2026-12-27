@@ -630,7 +630,7 @@ class ConditionedScalarsRFFMLP(nn.Module):
         self.width = int(width)
         self.layers = int(layers)
         gen = torch.Generator().manual_seed(int(seed))
-        stds = torch.tensor([[1.5], [1.5], [0.5]], dtype=torch.float32)
+        stds = torch.tensor([[1.5], [1.5], [1.5]], dtype=torch.float32)
         self.register_buffer(
             "frequencies", torch.randn((3, self.n_rff), generator=gen) * stds
         )

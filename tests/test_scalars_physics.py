@@ -277,6 +277,14 @@ def test_conditioned_network_starts_at_phi0_with_zero_initialised_heads():
     assert torch.equal(net(x, tau, cond, phi0), phi0)
 
 
+def test_rff_frequencies_are_isotropic_in_the_three_axes():
+    from training.train_scalars_pinn import ConditionedScalarsRFFMLP
+
+    net = ConditionedScalarsRFFMLP()
+    std = net.frequencies.std(dim=1)
+    assert float(std.min() / std.max()) > 0.6
+
+
 def test_conditioning_vector_has_the_documented_89_columns():
     from training.train_scalars_pinn import build_conditioning_vectors
 
