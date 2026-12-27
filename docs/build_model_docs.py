@@ -1353,18 +1353,20 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "inputs, not outputs, so the scalar field cannot invent air). Conditions: nine "
             "probe values at t = 0, an occupancy count 0-40 that drives the spot sources, and "
             "six window inlet speeds. The model is trained against physics, not measurements; "
-            "its gates S1-S6 compare it with a well-mixed box model, and the audit's S7 block "
-            "records the progress scenario's outdoor bounds at t = 300 s.</p>"
-            "<p>The trained field is <code>phi0 + g(tau) * scale * delta_net + "
-            "g_prior(tau) * m_v12(x) * (T_in - phi0_mean_T)</code>: the second term is the "
-            "decoupled six-channel thermal head of the frozen flow model, which supplies the "
-            "ventilation plume shape <code>m_v12</code> (a mixing fraction in [0, 1] built "
-            "from one logit per window). It multiplies the temperature gap only; the CO2 and "
-            "H2O prior amplitudes are zero. Its spatial derivatives are evaluated "
-            "analytically and detached. <code>g(tau) = 1 - exp(-(2 + 30 Q*) tau)</code> is "
-            "the trained branch's gate and <code>g_prior(tau) = exp(-3 Q* tau) - "
-            "exp(-(2 + 33 Q*) tau)</code> adds the early-transient handoff decay (0.95 g at "
-            "t = 10 s, 0.67 at t = 300 s for one open window, 0.22 for a six-window flush).</p>"
+            "its gates S1-S6 compare it with closed-form expectations (S1 temperature against "
+            "a 1-D Robin slab), and the audit's S7 block records the progress scenario's "
+            "outdoor bounds at t = 300 s.</p>"
+            "<p>The trained field is <code>phi0 + g(tau) * scale * delta_net</code>: one "
+            "network, no frozen ventilation prior. The three head last layers are "
+            "zero-initialised, so a fresh checkpoint returns the nine-sensor initial field "
+            "<code>phi0</code> exactly at every <code>tau</code> and the field leaves it under "
+            "the PDE loss. The network input is <code>[2 * 48 RFF features, tau, 89 "
+            "conditioning features]</code> (186 columns); the random Fourier lift has the same "
+            "1.5 frequency scale on x, y and z, feeds a modified MLP (width 256, 4 blocks), "
+            "and the output adds the scaled deltas (1000 ppm, 0.015, 30 K) to phi0. All "
+            "390 531 parameters are trainable. <code>g(tau) = 1 - exp(-(2 + 30 Q*) tau)</code> "
+            "is the time gate: 0.065 at t = 10 s and 0.865 at t = 300 s in a shut room, 0.433 "
+            "and 1.0 for one open window (Q* = 0.5).</p>"
         ),
         commands=(
             Command(
@@ -1408,20 +1410,17 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_scalar_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>scalars_rff_mlp_v4</code>. Keys: <code>model_arch</code>, "
-            "<code>prior_handoff_gain</code>, "
-            "<code>model</code> (the trained network plus the frozen "
-            "<code>vent_prior</code> submodule: the flow's Fourier lift and its six-channel "
-            "temperature head, with a bool buffer <code>has_prior</code>), "
-            "<code>model_shape</code> (cond_dim, n_rff, width, layers, seed, "
-            "vent_prior_n_f, vent_prior_head_width, has_vent_prior), <code>config</code>, "
+            "<code>scalars_rff_mlp_v5</code>. Keys: <code>model_arch</code>, "
+            "<code>model</code> (the single network: 390 531 parameters, all trainable, the "
+            "three head last layers zero-initialised), "
+            "<code>model_shape</code> (cond_dim, n_rff, width, layers, seed), <code>config</code>, "
             "<code>basis</code> (initial-field basis), <code>scales</code> (the three field "
             "scales), <code>flow</code> (path, sha256, "
             "model_arch, scales of the frozen backbone), <code>spots</code>, "
             "<code>anchor_coords</code>, <code>sensor_coords</code>, <code>iteration</code>, "
             "<code>stage_index</code>, <code>stage_step</code>, <code>optimiser</code> state, "
             "<code>balancer_weights</code>, <code>history</code>, <code>data_free</code>. "
-            "Because the prior lives inside the state dict, a scalar checkpoint predicts "
+            "The state dict holds only the trained network, so a scalar checkpoint predicts "
             "without the flow file. "
             "<code>--resume</code> restores all of it and refuses a checkpoint whose flow sha256 "
             "or room basis differs."
@@ -1475,7 +1474,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "7 &middot; room-mean conservation (global budget, per scenario)",
                 r"t_{\mathrm{ref}} \frac{d\langle \phi \rangle}{dt} = "
                 r"\frac{t_{\mathrm{ref}}}{V} \left( n_{\mathrm{people}} S_{\mathrm{person}} + "
-                r"Q_{\mathrm{in}} (\phi_{\mathrm{in}} - \phi_{\mathrm{door}}) - "
+                r"Q_{\mathrm{in}} (\phi_{\mathrm{in}} - \langle \phi \rangle) - "
                 r"\mathrm{loss}_{\mathrm{wall}} \right), \quad V = 413.44\,\mathrm{m^3}",
             ),
             Equation(
@@ -1484,6 +1483,18 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 r"\mathrm{heat}:\ 70\,\mathrm{W}, \quad "
                 r"\mathrm{H_2O}:\ 50\,\mathrm{g/h}, \quad "
                 r"0 \le n_{\mathrm{people}} \le 40",
+            ),
+            Equation(
+                "9 &middot; time gate, shut-room source parity and the global residual",
+                r"g(\tau) = 1 - \exp(-(2 + 30 Q^*) \tau), \quad "
+                r"E = \frac{t_{\mathrm{ref}}}{V} \frac{n_{\mathrm{people}} S_{\mathrm{person}}}"
+                r"{\Delta \phi}, \quad "
+                r"\kappa = \min\left(1, \max\left(0.22, \frac{E}{0.12}\right)\right), \quad "
+                r"R = \frac{1}{\kappa \max\left(1, t_{\mathrm{ref}} Q_{\mathrm{in}} / V\right)}"
+                r"\left( t_{\mathrm{ref}} \frac{d\langle \phi \rangle}{dt} - "
+                r"\frac{t_{\mathrm{ref}}}{V} \left( n_{\mathrm{people}} S_{\mathrm{person}} + "
+                r"Q_{\mathrm{in}} (\phi_{\mathrm{in}} - \langle \phi \rangle) - "
+                r"\mathrm{loss}_{\mathrm{wall}} \right) \right) / \Delta \phi",
             ),
         ),
         symbols=(
@@ -1620,15 +1631,36 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             ),
             (
                 "&phi;<sub>door</sub>",
-                "Scalar mean on the door patches, weighted by the outward normal speed "
-                "(area-weighted when <code>Q<sub>out</sub> &le; 1e-4 m&sup3;/s</code>).",
+                "Scalar mean on the door patches. <b>Not used</b>: the global budget is closed "
+                "with the room mean &lang;&phi;&rang; of the bulk sample, so the outflow "
+                "leaves at the mean the room is at.",
             ),
             (
-                "g<sub>prior</sub>",
-                "Prior time gate <code>exp(-k<sub>h</sub> Q* &tau;) - "
-                "exp(-(2 + 30 Q* + k<sub>h</sub> Q*) &tau;)</code>, with "
-                "<code>k<sub>h</sub> = 3</code>: the early-transient handoff decay on the "
-                "frozen prior.",
+                "Q*, g(&tau;)",
+                (
+                    "Dimensionless window flow <code>Q* = Q<sub>in</sub> / Q<sub>ref</sub></code> "
+                    "and the time gate <code>g(&tau;) = 1 &minus; exp(&minus;(2 + 30 Q*) "
+                    "&tau;)</code>: zero at t = 0, 0.865 at t = 300 s in a shut room, 1.0 for "
+                    "one open window."
+                ),
+            ),
+            (
+                "E, &kappa;",
+                (
+                    "Shut-room source-parity divisor. <code>E = (t<sub>ref</sub>/V) "
+                    "n<sub>people</sub> S<sub>person</sub> / &Delta;&phi;</code> is 0.1197 "
+                    "(CO&#8322;), 0.0274 (H&#8322;O) and 0.0420 (T) at 30 people; "
+                    "<code>&kappa; = min(1, max(0.22, E / 0.12))</code> divides the global "
+                    "residual in a shut occupied room (q<sub>in</sub> &le; 1e-6 m&sup3;/s) so "
+                    "all three budgets normalise to 0.12."
+                ),
+            ),
+            (
+                "&sigma;<sub>RFF</sub>",
+                (
+                    "Random Fourier feature scale: 1.5 on x, y and z (48 features per axis pair), "
+                    "fixed at construction from seed 0."
+                ),
             ),
             (
                 "V",
@@ -1678,8 +1710,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             ),
             (
                 "room-mean budget",
-                "Global conservation term per scenario; the exchange is the door-outflow "
-                "form Q<sub>in</sub> (&phi;<sub>in</sub> &minus; &phi;<sub>door</sub>).",
+                "Global conservation term per scenario; the exchange is the room-mean "
+                "form Q<sub>in</sub> (&phi;<sub>in</sub> &minus; &lang;&phi;&rang;), normalised "
+                "by max(1, t<sub>ref</sub> Q<sub>in</sub> / V) and, in a shut occupied room, "
+                "divided by &kappa;.",
             ),
         ),
         limits=(
@@ -1700,9 +1734,16 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "temperature ranges); values outside it are extrapolation."
             ),
             (
-                "The extremum bound (no point below outdoor air) and the psychrometric "
-                "condition are squared soft penalties inside the interior and bulk loss "
-                "terms, not hard clamps."
+                "The extremum bound (no point below the inflow or the initial minimum) and "
+                "the psychrometric condition are squared soft penalties, not hard clamps. One "
+                "pooled extremum penalty is added to the interior PDE terms (weight 1.0) for "
+                "interior, bulk and door-patch points."
+            ),
+            (
+                "The S1 temperature gate compares with a 1-D Robin slab (0.7813 K at 30 "
+                "people, alpha_eff = 7.29e-3 m&sup2;/s, Bi = 0.385, Fo = 3.03), against the "
+                "0-D well-mixed 0.7430 K and adiabatic 1.2593 K; the three values are logged "
+                "in the audit."
             ),
         ),
     ),
