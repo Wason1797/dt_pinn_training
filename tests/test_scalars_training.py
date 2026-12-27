@@ -724,3 +724,56 @@ def test_audit_s3_reports_all_three_scalars_and_the_shut_window_probes(tmp_path)
     # S6 runs through the prior-corrected field: g(0) = 0 must keep tau = 0 exact even with
     # an attached prior (this model has one).
     assert result["S6_t0_max_error"] == 0.0
+
+
+def test_all_twelve_loss_terms_use_mean_square(tmp_path, monkeypatch):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        SCALAR_LOSS_KEYS,
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        OccupancySpotField,
+        compute_loss_terms,
+        make_scalar_batch,
+        parse_args,
+        spot_coords_m,
+        wall_normals,
+        wall_surface_pool,
+    )
+    from training import train_scalars_pinn as module
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    occupancy = OccupancySpotField(spot_coords_m(), grids.domain, fluid)
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    pool = wall_surface_pool(grids.mask, fluid, geometry, band=0.04)
+    batch = make_scalar_batch(
+        cfg,
+        geometry,
+        grids,
+        fluid,
+        pool,
+        wall_normals(pool, grids.mask),
+        np.random.default_rng(5),
+    )
+    torch.manual_seed(0)
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    calls: list[torch.Size] = []
+    original = module.mean_square
+
+    def spy(values):
+        calls.append(values.shape)
+        return original(values)
+
+    monkeypatch.setattr(module, "mean_square", spy)
+    losses = compute_loss_terms(
+        model, basis, occupancy, flow, batch, cfg, 1.0, batch.window_areas
+    )
+    expected_calls = int(batch.setup.n_people.shape[0]) * len(SCALAR_LOSS_KEYS)
+    assert len(calls) == expected_calls
+    assert len(losses) == len(SCALAR_LOSS_KEYS)

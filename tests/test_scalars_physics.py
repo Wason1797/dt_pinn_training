@@ -748,6 +748,11 @@ def test_psychrometric_guard_penalises_supersaturated_moisture():
     # descent subtracts it and pushes x_H2O down. The in-bounds row has no slope at all.
     assert float(grad[1, 1]) > 0.0
     assert float(grad[0, 1]) == 0.0
+    # squared like every other term: violation = (x - x_sat(T)) / DELTA_X = 1.0405815
+    x_sat = float(magnus_psat_hpa(torch.tensor([24.0], dtype=torch.float64)) / 1013.25)
+    expected = ((0.045 - x_sat) / 0.015) ** 2
+    assert abs(float(penalty[1]) - expected) < 1e-12
+    assert abs(float(penalty[1]) - 1.0828098980474286) < 1e-12
 
 
 def test_reconstructor_supports_extended_vertical_sensors_and_weights():
@@ -910,3 +915,62 @@ def test_door_outflow_net_vent_flux_is_zero_on_uniform_field_and_safe_at_zero_fl
     door_mean = (a * door0_flux + a * 2.0 * 420.0) / (a * door0_q + a * 2.0)
     q_in = float((areas_win * u_in).sum())
     assert abs(float(pointwise[0]) - q_in * (420.0 - door_mean)) < 1e-9
+
+
+def test_mean_square_is_the_shared_reduction():
+    from training.train_scalars_pinn import mean_square
+
+    values = torch.tensor([[1.0], [-2.0], [0.0], [3.0]], dtype=torch.float64)
+    # (1 + 4 + 0 + 9) / 4 = 3.5, and doubling every residual quadruples the term
+    assert abs(float(mean_square(values)) - 3.5) < 1e-12
+    assert (
+        abs(float(mean_square(2.0 * values)) - 4.0 * float(mean_square(values))) < 1e-12
+    )
+    # the L1 and L2 reductions of the same residuals differ: 1.5 against 3.5
+    assert abs(float(values.abs().mean()) - 1.5) < 1e-12
+
+
+def test_extremum_principle_penalty_is_zero_at_tau0_and_flags_a_trough():
+    from training.train_scalars_pinn import (
+        EXTREMUM_PENALTY_WEIGHT,
+        extremum_principle_penalty,
+    )
+
+    assert EXTREMUM_PENALTY_WEIGHT == 1.0
+    phi0 = torch.tensor(
+        [[850.0, 0.008, 21.0], [950.0, 0.012, 23.0]], dtype=torch.float64
+    )
+    phi_in = torch.tensor([420.0, 0.007, 16.0], dtype=torch.float64)
+    t_room = torch.tensor(22.0, dtype=torch.float64)
+
+    at_t0 = extremum_principle_penalty(phi0.clone(), phi0, phi_in, t_room, 15)
+    assert at_t0.shape == (3,)
+    assert float(at_t0.abs().max()) == 0.0
+
+    trough = phi0.clone()
+    trough[1, 0] = 419.0  # 1 ppm below the 420 floor on one of the two points
+    penalty = extremum_principle_penalty(trough, phi0, phi_in, t_room, 15)
+    assert abs(float(penalty[0]) - (1.0 / 1000.0) ** 2 / 2.0) < 1e-15
+    assert float(penalty[1]) == 0.0 and float(penalty[2]) == 0.0
+
+    cold = phi0.clone()
+    cold[0, 2] = 15.0  # 1 C below the 16 C floor
+    cold_penalty = extremum_principle_penalty(cold, phi0, phi_in, t_room, 15)
+    assert abs(float(cold_penalty[2]) - (1.0 / 30.0) ** 2 / 2.0) < 1e-15
+
+
+def test_extremum_principle_penalty_bounds_the_upper_end_only_for_an_empty_room():
+    from training.train_scalars_pinn import extremum_principle_penalty
+
+    phi0 = torch.tensor(
+        [[850.0, 0.008, 21.0], [950.0, 0.012, 23.0]], dtype=torch.float64
+    )
+    phi_in = torch.tensor([420.0, 0.007, 16.0], dtype=torch.float64)
+    t_room = torch.tensor(22.0, dtype=torch.float64)
+    warm = phi0.clone()
+    warm[0, 2] = 24.0  # above max(phi0, T_in, T_room) = 23 C
+
+    empty = extremum_principle_penalty(warm, phi0, phi_in, t_room, 0)
+    assert abs(float(empty[2]) - (1.0 / 30.0) ** 2 / 2.0) < 1e-15
+    occupied = extremum_principle_penalty(warm, phi0, phi_in, t_room, 5)
+    assert float(occupied.abs().max()) == 0.0  # sources may raise the ceiling

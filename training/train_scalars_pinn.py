@@ -1285,20 +1285,19 @@ def robin_temp_residual(
 
 
 GLOBAL_CONSERVATION_SCALE_FLOOR = 1.0
-EMPTY_ROOM_PEOPLE = 0.0
-OPEN_WINDOW_MIN_INFLOW_M3_S = 0.0
 
 
 def psychrometric_penalty(pred: torch.Tensor) -> torch.Tensor:
-    """(N, 3) physical predictions -> (N, 1) moisture bound violation in DELTA_X units.
+    """(N, 3) physical predictions -> (N, 1) squared moisture bound violation.
 
     ``x_H2O`` must lie in [0, x_sat(T)]. The saturation value is computed from a *detached*
     temperature, so ``pde_h2o`` can never lower its residual by pushing T upward to hide
-    excess moisture.
+    excess moisture. The violation is squared, like every other loss term.
     """
     temp = pred[:, 2:3].detach().clamp(-20.0, 60.0)
     x_sat = (magnus_psat_hpa(temp) / float(P_ATM_HPA)).detach()
-    return (F.relu(-pred[:, 1:2]) + F.relu(pred[:, 1:2] - x_sat)) / float(DELTA_X)
+    violation = (F.relu(-pred[:, 1:2]) + F.relu(pred[:, 1:2] - x_sat)) / float(DELTA_X)
+    return violation.pow(2)
 
 
 def global_conservation_residual(
@@ -1878,6 +1877,58 @@ def balancer_floors(cfg: ScalarConfig) -> dict[str, float]:
     return floors
 
 
+def mean_square(values: torch.Tensor) -> torch.Tensor:
+    """Mean of squares: the single reduction behind every one of the 12 loss keys.
+
+    L1 (``.abs().mean()``) gives a bounded gradient to a large residual and so under-weights
+    the extreme undershoots; ReLoBraLo's balancing is defined on squared terms. Every append
+    in ``compute_loss_terms`` passes its residual through here, which
+    ``tests/test_scalars_training.py::test_all_twelve_loss_terms_use_mean_square`` pins.
+    """
+    return values.pow(2).mean()
+
+
+EXTREMUM_PENALTY_WEIGHT = 1.0
+
+
+def extremum_principle_penalty(
+    pred: torch.Tensor,
+    phi0_samples: torch.Tensor,
+    phi_in: torch.Tensor,
+    t_room_c: torch.Tensor,
+    n_people: float,
+) -> torch.Tensor:
+    """(N, 3) predictions -> (3,) squared pointwise extremum-principle violation per field.
+
+    With non-negative occupant sources, the inflow at ``phi_in`` and a Robin wall at
+    ``t_room_c`` no point may fall below ``min(phi0_min, phi_in)`` (temperature:
+    ``min(phi0_min, T_in, T_room)``); a room with ``n_people == 0`` may not exceed the matching
+    maximum either. ``phi0_samples`` must hold Phi_0 at *every* point set the penalty is
+    applied to, so a spatial pocket of the initial field is never scored as a violation.
+    Scaled by FIELD_DELTAS, i.e. the same units as the normalised residuals it is added to.
+    """
+    dtype, device = pred.dtype, pred.device
+    samples = phi0_samples.detach().to(device=device, dtype=dtype)
+    p0_min = samples.amin(dim=0)
+    p0_max = samples.amax(dim=0)
+    phi_in_vec = phi_in.detach().to(device=device, dtype=dtype).reshape(3)
+    t_room_val = t_room_c.detach().to(device=device, dtype=dtype).reshape(())
+
+    floor = torch.minimum(p0_min, phi_in_vec)
+    floor = torch.stack([floor[0], floor[1], torch.minimum(floor[2], t_room_val)])
+    scale = torch.as_tensor(FIELD_DELTAS, dtype=dtype, device=device)
+    under = (F.relu(floor.unsqueeze(0) - pred) / scale.unsqueeze(0)).pow(2).mean(dim=0)
+
+    if float(n_people) == 0.0:
+        ceil = torch.maximum(p0_max, phi_in_vec)
+        ceil = torch.stack([ceil[0], ceil[1], torch.maximum(ceil[2], t_room_val)])
+        over = (
+            (F.relu(pred - ceil.unsqueeze(0)) / scale.unsqueeze(0)).pow(2).mean(dim=0)
+        )
+        return under + over
+    return under
+
+
 def field_derivatives(
     pred: torch.Tensor, x_tilde: torch.Tensor, tau_tilde: torch.Tensor
 ):
@@ -2193,7 +2244,7 @@ def compute_loss_terms(
     coupling: float,
     window_areas_t: torch.Tensor,
 ) -> dict[str, torch.Tensor]:
-    """All 12 scalar loss terms, each the mean |residual| over its sampled points."""
+    """All 12 scalar loss terms, each a mean square of its residual (``mean_square``)."""
     setup = batch.setup
     batch_size = int(setup.n_people.shape[0])
     dtype, device = batch.interior.dtype, batch.interior.device
@@ -2213,6 +2264,28 @@ def compute_loss_terms(
         coefficients = setup.coefficients[index]
         blobs_c = setup.blob_centres_m[index]
         blobs_a = setup.blob_amplitudes[index]
+        phi_in_vec = scenario_phi_in(setup, index).detach()
+        # Phi_0 at every point set the extremum bound scores, so a legitimate spatial pocket of
+        # the initial field can never be mistaken for a violation at tau = 0.
+        phi0_samples = torch.cat(
+            [
+                evaluate_initial_field(
+                    (batch.interior[index] - centre) / l_ref,
+                    coefficients,
+                    basis,
+                    blobs_c,
+                    blobs_a,
+                ),
+                evaluate_initial_field(
+                    (batch.bulk_points[index] - centre) / l_ref,
+                    coefficients,
+                    basis,
+                    blobs_c,
+                    blobs_a,
+                ),
+            ],
+            dim=0,
+        ).detach()
         # ---- interior PDE
         pred_int, residuals = interior_residuals_for_scenario(
             model,
@@ -2226,11 +2299,21 @@ def compute_loss_terms(
             cond_vec,
             coupling,
         )
+        ext_int = extremum_principle_penalty(
+            pred_int,
+            phi0_samples,
+            phi_in_vec,
+            setup.t_room_c[index],
+            float(setup.n_people[index]),
+        )
+        psych_int = psychrometric_penalty(pred_int).mean()
         for field in range(3):
-            term = residuals[:, field].abs().mean()
+            term = mean_square(residuals[:, field])
             if field == 1:
-                term = term + psychrometric_penalty(pred_int).mean()
-            collected[f"pde_{FIELD_NAMES[field]}"].append(term)
+                term = term + psych_int
+            collected[f"pde_{FIELD_NAMES[field]}"].append(
+                term + EXTREMUM_PENALTY_WEIGHT * ext_int[field]
+            )
         # ---- window inflow BC
         w_points = batch.window_points[index].reshape(-1, 3)
         w_tau = batch.window_tau[index].reshape(-1, 1)
@@ -2274,7 +2357,7 @@ def compute_loss_terms(
                 l_ref,
                 tau_tilde=tau_w,
             )
-            collected[f"win_{FIELD_NAMES[field]}"].append(residual_w.abs().mean())
+            collected[f"win_{FIELD_NAMES[field]}"].append(mean_square(residual_w))
         # ---- doors: zero normal flux for all three fields
         d_points = batch.door_points[index].reshape(-1, 3)
         d_tau = batch.door_tau[index].reshape(-1, 1)
@@ -2304,9 +2387,7 @@ def compute_loss_terms(
         door_residuals = []
         for field in range(3):
             normal_grad = (grad_d[:, field, :] * normals_d).sum(dim=1, keepdim=True)
-            door_residuals.append(
-                neumann_residual(normal_grad, FIELD_DELTAS[field]).abs()
-            )
+            door_residuals.append(neumann_residual(normal_grad, FIELD_DELTAS[field]))
         # ---- walls + sealed panes: Neumann for CO2/H2O, Robin for T
         wall_points = batch.wall_points[index]
         wall_normals_t = batch.wall_normals[index]
@@ -2343,7 +2424,7 @@ def compute_loss_terms(
                 dim=1, keepdim=True
             )
             if field < 2:
-                residual_wall = neumann_residual(normal_grad, FIELD_DELTAS[field]).abs()
+                residual_wall = neumann_residual(normal_grad, FIELD_DELTAS[field])
             else:
                 residual_wall = robin_temp_residual(
                     pred_wall[:, 2:3],
@@ -2351,9 +2432,9 @@ def compute_loss_terms(
                     normal_grad,
                     d_par_wall[:, 2:3],
                     l_ref=l_ref,
-                ).abs()
+                )
             combined = torch.cat([residual_wall, door_residuals[field]], dim=0)
-            collected[f"bc_{FIELD_NAMES[field]}"].append(combined.mean())
+            collected[f"bc_{FIELD_NAMES[field]}"].append(mean_square(combined))
         # ---- global conservation
         bulk_points = batch.bulk_points[index]
         n_bulk = bulk_points.shape[0]
@@ -2391,7 +2472,6 @@ def compute_loss_terms(
             .reshape(6, cfg.global_patch_points, 1)
             .mean(dim=1)
         )
-        room_mean_phi = pred_bulk.mean(dim=0)  # (3,) room-mean physical field
         # ---- door outflow: the concentration that actually leaves the room
         door_g = batch.door_global_points[index].reshape(-1, 3)
         n_dg = door_g.shape[0]
@@ -2456,6 +2536,14 @@ def compute_loss_terms(
         )[0][:, 2].mean()
         wall_loss_t = total_wall_area * GAMMA_WALL * (t_wall - setup.t_room_c[index])
         q_in_g = (window_areas_t * u_in_g[:, 0]).sum().reshape(1)
+        ext_bulk = extremum_principle_penalty(
+            pred_bulk,
+            phi0_samples,
+            phi_in_vec,
+            setup.t_room_c[index],
+            float(setup.n_people[index]),
+        )
+        psych_bulk = psychrometric_penalty(pred_bulk).mean()
         for field in range(3):
             wall_loss = wall_loss_t if field == 2 else torch.zeros_like(wall_loss_t)
             residual_glob = global_conservation_residual(
@@ -2475,23 +2563,11 @@ def compute_loss_terms(
                 if field == 1
                 else "energy_glob"
             )
-            penalty = residual_glob.abs().mean()
-            if (
-                float(setup.n_people[index]) == EMPTY_ROOM_PEOPLE
-                and float(q_in_g) > OPEN_WINDOW_MIN_INFLOW_M3_S
-            ):
-                phi0_mean = setup.coefficients[index, field, 0]
-                phi_lo = torch.minimum(phi0_mean, phi_in_all[field][index])
-                phi_hi = torch.maximum(phi0_mean, phi_in_all[field][index])
-                penalty = penalty + (
-                    F.relu(phi_lo - room_mean_phi[field])
-                    + F.relu(room_mean_phi[field] - phi_hi)
-                ) / float(FIELD_DELTAS[field])
+            penalty = (
+                mean_square(residual_glob) + EXTREMUM_PENALTY_WEIGHT * ext_bulk[field]
+            )
             if field == 1:
-                penalty = (
-                    penalty
-                    + psychrometric_penalty(pred_bulk.mean(dim=0, keepdim=True)).mean()
-                )
+                penalty = penalty + psych_bulk
             collected[key].append(penalty)
     return {key: torch.stack(values).mean() for key, values in collected.items()}
 
