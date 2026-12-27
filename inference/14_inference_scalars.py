@@ -44,9 +44,7 @@ from training.train_scalars_pinn import (
     build_conditioning_vectors,
     co2_wet_from_dry,
     load_scalar_checkpoint,
-    prior_delta_vent,
     rh_to_xh2o_np,
-    scalar_field_with_prior,
     xh2o_to_rh,
 )
 
@@ -138,11 +136,6 @@ def predict_room_horizon(
         .unsqueeze(0)
         .expand(query_coords_m.shape[0], -1)
     )
-    phi_in = torch.as_tensor(
-        [float(outdoor["co2_ppm"]), x_in_np, float(outdoor["temp_c"])],
-        dtype=dtype,
-        device=dev,
-    )
     results: list[dict[str, object]] = []
     for step_index, n_people in enumerate(people_schedule):
         n_tensor = torch.tensor([float(n_people)], dtype=dtype, device=dev)
@@ -159,40 +152,22 @@ def predict_room_horizon(
             phi0_a.unsqueeze(0),
             areas,
         )[0]
-        delta_vent = prior_delta_vent(
-            phi_in, torch.as_tensor(coeffs, dtype=dtype, device=dev)
-        )
         theta_room = (float(phi0_a[:, 2].mean()) - T_MIN_C) / DELTA_T_C
         n_q = query_coords_m.shape[0]
         tau_one_q = torch.ones((n_q, 1), dtype=dtype, device=dev)
-        pred_q, _, _, _ = scalar_field_with_prior(
-            scalar_model,
+        pred_q = scalar_model(
             x_tilde_q,
             tau_one_q,
             cond.unsqueeze(0).expand(n_q, -1),
             phi0_q,
-            delta_vent,
-            mu_t,
-            torch.full((n_q, 1), theta_in, dtype=dtype, device=dev),
-            torch.full((n_q, 1), theta_room, dtype=dtype, device=dev),
-            deriv_order=0,
         )
         n_a = ANCHOR_COORDS_M.shape[0]
-        mu_t_a = (
-            torch.as_tensor(mu, dtype=dtype, device=dev).unsqueeze(0).expand(n_a, -1)
-        )
         tau_one_a = torch.ones((n_a, 1), dtype=dtype, device=dev)
-        next_phi0_a, _, _, _ = scalar_field_with_prior(
-            scalar_model,
+        next_phi0_a = scalar_model(
             x_tilde_a,
             tau_one_a,
             cond.unsqueeze(0).expand(n_a, -1),
             phi0_a,
-            delta_vent,
-            mu_t_a,
-            torch.full((n_a, 1), theta_in, dtype=dtype, device=dev),
-            torch.full((n_a, 1), theta_room, dtype=dtype, device=dev),
-            deriv_order=0,
         )
         u_flow, _, _ = flow.query(
             x_tilde_q,

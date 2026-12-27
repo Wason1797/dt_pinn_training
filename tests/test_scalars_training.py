@@ -344,7 +344,7 @@ def test_scalar_checkpoint_round_trip_and_arch_guard(tmp_path):
     broken["model_arch"] = "other"
     bad_path = tmp_path / "bad.pth"
     torch.save(broken, bad_path)
-    with pytest.raises(ValueError, match="scalars_rff_mlp_v4"):
+    with pytest.raises(ValueError, match="scalars_rff_mlp_v5"):
         load_scalar_checkpoint(bad_path)
 
 
@@ -591,10 +591,10 @@ def test_flow_query_interior_matches_the_jacobian_path(tmp_path):
     assert float(grad_nu.abs().max()) > 0.0
 
 
-def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
+def test_scalar_checkpoint_roundtrip_is_standalone(tmp_path):
     import os
 
-    from tests.scalars_support import smoke_room
+    from tests.scalars_support import randomise_scalar_heads, smoke_room
     from training.train_rans_temperature import reference_scales
     from training.train_scalars_pinn import (
         SENSOR_COORDS_M,
@@ -616,9 +616,9 @@ def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
     flow = FrozenFlowBackbone(flow_path, device="cpu")
     cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
     model = ConditionedScalarsRFFMLP(n_rff=8, width=16, layers=2)
-    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
+    randomise_scalar_heads(model, seed=0)
     path = save_scalar_checkpoint(
-        tmp_path / "scalars_v3.pth",
+        tmp_path / "scalars_v5.pth",
         model,
         cfg,
         basis,
@@ -633,13 +633,15 @@ def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
     before = predict_at_points(model, basis, setup, 0, SENSOR_COORDS_M, 1.0, areas)
     os.remove(flow_path)
     loaded, _, _, payload = load_scalar_checkpoint(path)
-    assert loaded.vent_prior.has_prior.item() is True
-    assert loaded.vent_prior.frequencies.shape == (3, 8)
-    assert payload["model_shape"]["has_vent_prior"] is True
-    assert payload["prior_handoff_gain"] == 3.0
+    assert sorted(payload["model_shape"]) == [
+        "cond_dim",
+        "layers",
+        "n_rff",
+        "seed",
+        "width",
+    ]
     after = predict_at_points(loaded, basis, setup, 0, SENSOR_COORDS_M, 1.0, areas)
     assert np.allclose(before, after, atol=1e-6)
-    # the 4-argument branch still works on the reloaded model
     pred_direct = loaded(
         torch.zeros((2, 3)),
         torch.ones((2, 1)),
@@ -702,7 +704,6 @@ def test_audit_s3_reports_all_three_scalars_and_the_shut_window_probes(tmp_path)
     flow = FrozenFlowBackbone(flow_path, device="cpu")
     cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
     model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
-    model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
     areas = torch.tensor([p.area for p in geometry.inlets], dtype=torch.float32)
     result = audit_scalars_field(
         model, basis, flow, cfg, geometry, grids, fluid, areas, samples=24
@@ -721,8 +722,7 @@ def test_audit_s3_reports_all_three_scalars_and_the_shut_window_probes(tmp_path)
     ):
         assert key in result, key
         assert isinstance(result[key], float), key
-    # S6 runs through the prior-corrected field: g(0) = 0 must keep tau = 0 exact even with
-    # an attached prior (this model has one).
+    # S6: the time gate is identically 0 at tau = 0, so the field is phi0 exactly.
     assert result["S6_t0_max_error"] == 0.0
 
 

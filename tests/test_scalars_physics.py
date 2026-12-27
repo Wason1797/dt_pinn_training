@@ -250,11 +250,9 @@ def test_conditioned_network_has_186_inputs_and_exact_t0_constraint():
     assert net.cond_dim == 89
     assert net.in_dim == 186
     assert net.first.in_features == 186
-    # trainable parameters unchanged; the frozen v12 ventilation prior rides alongside
-    assert sum(p.numel() for p in net.parameters() if p.requires_grad) == 390_531
-    assert sum(p.numel() for p in net.vent_prior.parameters()) == 51_974
-    assert not any(p.requires_grad for p in net.vent_prior.parameters())
-    assert bool(net.vent_prior.has_prior.item()) is False
+    # every parameter is trainable; there is no frozen prior riding alongside
+    assert sum(p.numel() for p in net.parameters()) == 390_531
+    assert not hasattr(net, "vent_prior")
     n = 7
     x = torch.randn(n, 3, dtype=torch.float64)
     tau0 = torch.zeros(n, 1, dtype=torch.float64)
@@ -266,6 +264,17 @@ def test_conditioned_network_has_186_inputs_and_exact_t0_constraint():
     out = net64(x, tau1, cond, phi0)
     assert out.shape == (n, 3)
     assert torch.isfinite(out).all()
+
+
+def test_conditioned_network_starts_at_phi0_with_zero_initialised_heads():
+    from training.train_scalars_pinn import ConditionedScalarsRFFMLP
+
+    net = ConditionedScalarsRFFMLP()
+    x = torch.zeros((4, 3))
+    tau = torch.ones((4, 1))
+    cond = torch.zeros((4, 89))
+    phi0 = torch.tensor([[420.0, 0.010, 20.0]] * 4)
+    assert torch.equal(net(x, tau, cond, phi0), phi0)
 
 
 def test_conditioning_vector_has_the_documented_89_columns():
@@ -541,193 +550,45 @@ def test_cdr_residual_includes_grad_d_conservative_drift():
     assert abs(float(steep) - expected_z) < 1e-12
 
 
-def _tiny_prior_pair(tmp_path):
-    """(model with an attached tiny v12 prior, flow backbone) in float64."""
-    from tests.scalars_support import tiny_flow_checkpoint
-    from training.train_scalars_pinn import ConditionedScalarsRFFMLP, FrozenFlowBackbone
-
-    path, _ = tiny_flow_checkpoint(tmp_path)
-    flow = FrozenFlowBackbone(path, device="cpu")
-    flow.model = flow.model.double()
-    model = ConditionedScalarsRFFMLP(n_rff=8, width=16, layers=2).double()
-    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
-    return model, flow
-
-
-def test_frozen_vent_prior_reproduces_the_flow_mixing_fraction(tmp_path):
-    model, flow = _tiny_prior_pair(tmp_path)
-    n = 5
-    torch.manual_seed(0)
-    x = torch.rand((n, 3), dtype=torch.float64)
-    mu = torch.full((n, 6), 0.35, dtype=torch.float64)
-    mu[:, 4] = 0.7
-    theta_in = torch.full((n, 1), 0.25, dtype=torch.float64)
-    theta_room = torch.full((n, 1), 0.45, dtype=torch.float64)
-    m, grad_m, hess_m = model.vent_prior.query(x, mu, theta_in, theta_room, order=2)
-    # the flow's own temperature head: theta = theta_room + (theta_in - theta_room) * mix
-    with torch.no_grad():
-        features = torch.cat([x, mu, theta_in, theta_room], dim=-1)
-        _, _, theta = flow.model.forward_fields(features)
-        mix = (theta - theta_room) / (theta_in - theta_room)
-    assert torch.allclose(m, mix, rtol=1e-10, atol=1e-12)
-    assert float(m.min()) >= 0.0 and float(m.max()) <= 1.0
-    assert grad_m.shape == (n, 3) and hess_m.shape == (n, 3)
-    shut = torch.zeros((n, 6), dtype=torch.float64)
-    m_shut, _, _ = model.vent_prior.query(x, shut, theta_in, theta_room, order=0)
-    assert float(m_shut.abs().max()) == 0.0
-
-
-def test_vent_prior_query_spatial_derivatives_match_live_autograd(tmp_path):
-    from training.train_scalars_pinn import QUIESCENT_DELTA
-
-    model, _ = _tiny_prior_pair(tmp_path)
-    n = 4
-    torch.manual_seed(3)
-    x = torch.rand((n, 3), dtype=torch.float64)
-    mu = torch.full((n, 6), 0.3, dtype=torch.float64)
-    theta_in = torch.full((n, 1), 0.3, dtype=torch.float64)
-    theta_room = torch.full((n, 1), 0.5, dtype=torch.float64)
-    _, grad_m, hess_m = model.vent_prior.query(x, mu, theta_in, theta_room, order=2)
-    x_leaf = x.clone().requires_grad_(True)
-    mu_gate = torch.tanh(mu / float(QUIESCENT_DELTA))
-    q_gate = torch.tanh(mu.sum(dim=1, keepdim=True) / float(QUIESCENT_DELTA))
-    live = model.vent_prior._mixing_fraction(
-        x_leaf, mu, mu_gate, q_gate, theta_in, theta_room
-    )
-    grad_live = torch.autograd.grad(live.sum(), x_leaf, create_graph=True)[0]
-    hess_live = torch.cat(
-        [
-            torch.autograd.grad(grad_live[:, axis].sum(), x_leaf, retain_graph=True)[0][
-                :, axis : axis + 1
-            ]
-            for axis in range(3)
-        ],
-        dim=1,
-    )
-    assert torch.allclose(grad_m, grad_live.detach(), rtol=1e-9, atol=1e-10)
-    assert torch.allclose(hess_m, hess_live.detach(), rtol=1e-9, atol=1e-10)
-
-
-def test_vent_prior_clamps_out_of_range_thermal_inputs(tmp_path):
-    model, _ = _tiny_prior_pair(tmp_path)
-    n = 3
-    torch.manual_seed(4)
-    x = torch.rand((n, 3), dtype=torch.float64)
-    mu = torch.full((n, 6), 0.5, dtype=torch.float64)
-    hot, _, _ = model.vent_prior.query(
-        x, mu, torch.full((n, 1), 2.0), torch.full((n, 1), 1.5), order=0
-    )
-    clamped, _, _ = model.vent_prior.query(
-        x, mu, torch.ones((n, 1)), torch.ones((n, 1)), order=0
-    )
-    assert torch.allclose(hot, clamped, rtol=1e-12, atol=1e-14)
-
-
-def test_scalar_field_with_prior_derivatives_match_live_autograd(tmp_path):
+def test_evaluate_scalar_model_derivatives_match_live_autograd():
+    from tests.scalars_support import randomise_scalar_heads
     from training.train_rans_temperature import reference_scales
     from training.train_scalars_pinn import (
-        QUIESCENT_DELTA,
-        evaluate_initial_field,
+        ConditionedScalarsRFFMLP,
+        evaluate_scalar_model,
         field_derivatives,
-        prior_time_gate,
-        scalar_field_with_prior,
     )
 
     geometry, _, _ = _smoke_room()
     scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
     basis = InitialFieldBasis.from_geometry(geometry, scales)
-    model, _ = _tiny_prior_pair(tmp_path)
+    torch.manual_seed(4)
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2).double()
+    randomise_scalar_heads(model, seed=4)
     n = 4
-    torch.manual_seed(5)
     x = torch.rand((n, 3), dtype=torch.float64) * 0.4
     tau = torch.rand((n, 1), dtype=torch.float64) * 0.5
     cond = torch.zeros((n, 89), dtype=torch.float64)
-    cond[:, 7] = 0.3  # Q*
-    mu = torch.full((n, 6), 0.4, dtype=torch.float64)
-    theta_in = torch.full((n, 1), 0.25, dtype=torch.float64)
-    theta_room = torch.full((n, 1), 0.45, dtype=torch.float64)
+    cond[:, 7] = 0.3
     coeffs = torch.zeros((3, 12), dtype=torch.float64)
     coeffs[:, 0] = torch.tensor([900.0, 0.012, 23.0], dtype=torch.float64)
-    # Build phi0 from the requires_grad=False x FIRST, then flag x and tau as leaves.
-    # Attaching phi0 to x instead would put dphi0/dx into the analytic path only (the live
-    # reference below differentiates its own clone), and the two paths could never agree.
-    phi0 = evaluate_initial_field(x, coeffs, basis)
+    blobs_c = torch.zeros((2, 3), dtype=torch.float64)
+    blobs_a = torch.zeros((3, 2), dtype=torch.float64)
+    phi0 = evaluate_initial_field(x, coeffs, basis, blobs_c, blobs_a)
     x = x.detach().requires_grad_(True)
     tau = tau.detach().requires_grad_(True)
-    delta_vent = torch.tensor(
-        [[420.0 - 900.0, 0.007 - 0.012, 16.0 - 23.0]], dtype=torch.float64
+    pred, d_tau, grad, hess = evaluate_scalar_model(
+        model, basis, x, tau, cond[0], coeffs, blobs_c, blobs_a, deriv_order=2
     )
-
-    # analytic path under test
-    pred, d_tau, grad, hess = scalar_field_with_prior(
-        model, x, tau, cond, phi0, delta_vent, mu, theta_in, theta_room, deriv_order=2
-    )
-
-    # live reference: the prior term stays in the graph, all derivatives by autograd
     x_l = x.detach().clone().requires_grad_(True)
     tau_l = tau.detach().clone().requires_grad_(True)
-    g = prior_time_gate(tau_l, cond[:, 7:8])
-    mu_gate = torch.tanh(mu / float(QUIESCENT_DELTA))
-    q_gate = torch.tanh(mu.sum(dim=1, keepdim=True) / float(QUIESCENT_DELTA))
-    m_live = model.vent_prior._mixing_fraction(
-        x_l, mu, mu_gate, q_gate, theta_in, theta_room
-    )
-    pred_ref = model(x_l, tau_l, cond, phi0) + g * m_live * delta_vent
+    pred_ref = model(x_l, tau_l, cond, phi0)
     d_tau_ref, grad_ref, hess_ref = field_derivatives(pred_ref, x_l, tau_l)
-
+    assert not torch.allclose(pred, phi0)
     assert torch.allclose(pred, pred_ref.detach(), rtol=1e-10, atol=1e-12)
     assert torch.allclose(d_tau, d_tau_ref.detach(), rtol=1e-8, atol=1e-9)
     assert torch.allclose(grad, grad_ref.detach(), rtol=1e-8, atol=1e-9)
     assert torch.allclose(hess, hess_ref.detach(), rtol=1e-8, atol=1e-9)
-
-    pred0, d0, g0, h0 = scalar_field_with_prior(
-        model, x, tau, cond, phi0, delta_vent, mu, theta_in, theta_room, deriv_order=0
-    )
-    assert d0 is None and g0 is None and h0 is None
-    assert torch.allclose(pred0, pred_ref.detach(), rtol=1e-10, atol=1e-12)
-    _, d1, g1, h1 = scalar_field_with_prior(
-        model,
-        x,
-        tau,
-        cond,
-        phi0,
-        delta_vent,
-        mu,
-        theta_in,
-        theta_room,
-        deriv_order="tau",
-    )
-    assert torch.allclose(d1, d_tau_ref.detach(), rtol=1e-8, atol=1e-9)
-    assert g1 is None and h1 is None
-    _, d2, g2, h2 = scalar_field_with_prior(
-        model, x, tau, cond, phi0, delta_vent, mu, theta_in, theta_room, deriv_order=1
-    )
-    assert d2 is None and h2 is None
-    assert torch.allclose(g2, grad_ref.detach(), rtol=1e-8, atol=1e-9)
-
-
-def test_anonymous_model_has_no_prior_and_equals_the_four_arg_forward():
-    from training.train_scalars_pinn import (
-        ConditionedScalarsRFFMLP,
-        scalar_field_with_prior,
-    )
-
-    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2).double()
-    assert bool(model.vent_prior.has_prior.item()) is False
-    n = 3
-    torch.manual_seed(6)
-    x = torch.rand((n, 3), dtype=torch.float64)
-    tau = torch.rand((n, 1), dtype=torch.float64)
-    cond = torch.zeros((n, 89), dtype=torch.float64)
-    phi0 = torch.tensor([[900.0, 0.012, 23.0]]).repeat(n, 1).double()
-    mu = torch.full((n, 6), 0.4, dtype=torch.float64)
-    theta_in = torch.full((n, 1), 0.25, dtype=torch.float64)
-    theta_room = torch.full((n, 1), 0.45, dtype=torch.float64)
-    delta = torch.tensor([[-480.0, -0.005, -7.0]], dtype=torch.float64)
-    pred, _, _, _ = scalar_field_with_prior(
-        model, x, tau, cond, phi0, delta, mu, theta_in, theta_room, deriv_order=0
-    )
-    assert torch.allclose(pred, model(x, tau, cond, phi0), atol=1e-12)
 
 
 def test_psychrometric_guard_penalises_supersaturated_moisture():
@@ -807,52 +668,6 @@ def test_reconstructor_default_layout_is_unchanged():
     module = ModuleAReconstructor(basis)
     assert module.sensor_names == SENSOR_NAMES
     assert module.sensor_coords_m.shape == (9, 3)
-
-
-def test_prior_time_gate_is_zero_at_t0_and_matches_the_hand_curve():
-    from training.train_scalars_pinn import (
-        PRIOR_HANDOFF_GAIN,
-        TIME_GATE_BASE_RATE,
-        TIME_GATE_FLOW_GAIN,
-        prior_time_gate,
-    )
-
-    assert PRIOR_HANDOFF_GAIN == 3.0
-    for q_val in (0.0, 0.133, 0.5):
-        q_star = torch.tensor([[q_val]], dtype=torch.float64)
-        rate = TIME_GATE_BASE_RATE + TIME_GATE_FLOW_GAIN * q_val
-        decay = PRIOR_HANDOFF_GAIN * q_val
-        for tau_val in (0.0, 10.0 / 300.0, 0.5, 1.0):
-            tau = torch.tensor([[tau_val]], dtype=torch.float64)
-            expected = math.exp(-decay * tau_val) - math.exp(-(rate + decay) * tau_val)
-            assert abs(float(prior_time_gate(tau, q_star)) - expected) < 1e-12
-        # exactly zero at tau = 0, so the hard t = 0 constraint (S6) stays exact at any Q*
-        assert (
-            float(prior_time_gate(torch.zeros((1, 1), dtype=torch.float64), q_star))
-            == 0.0
-        )
-        # the slope the assembled field's d/dtau will carry is this gate's own autograd slope
-        tau = torch.tensor([[0.5]], dtype=torch.float64, requires_grad=True)
-        slope = torch.autograd.grad(prior_time_gate(tau, q_star).sum(), tau)[0]
-        h = 1e-6
-        fd = (
-            prior_time_gate(tau.detach() + h, q_star)
-            - prior_time_gate(tau.detach() - h, q_star)
-        ) / (2.0 * h)
-        assert torch.allclose(slope, fd, atol=1e-6, rtol=1e-5)
-
-
-def test_prior_delta_vent_is_temperature_only():
-    from training.train_scalars_pinn import audit_setup, scenario_prior_inputs
-
-    setup = audit_setup(15, [0.5] * 6, 420.0, 16.0, 45.0, 22.0, 900.0, 50.0, 22.0)
-    delta, mu, theta_in, theta_room = scenario_prior_inputs(setup, 0, 7)
-    assert delta.shape == (1, 3)
-    assert float(delta[0, 0]) == 0.0
-    assert float(delta[0, 1]) == 0.0
-    assert abs(float(delta[0, 2]) - (16.0 - 22.0)) < 1e-6
-    assert mu.shape == (7, 6)
-    assert theta_in.shape == (7, 1) and theta_room.shape == (7, 1)
 
 
 def test_door_outflow_net_vent_flux_is_zero_on_uniform_field_and_safe_at_zero_flow():

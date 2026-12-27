@@ -43,3 +43,17 @@ def tiny_flow_checkpoint(tmp_path):
         [],
     )
     return path, scales
+
+
+def randomise_scalar_heads(model: torch.nn.Module, seed: int = 0) -> None:
+    """Fill the three head last layers so a fresh model's field is not identically phi0."""
+    import torch.nn as nn
+
+    gen = torch.Generator().manual_seed(int(seed))
+    with torch.no_grad():
+        for name in ("head_co2", "head_h2o", "head_temp"):
+            last = getattr(model, name)[-1]
+            assert isinstance(last, nn.Linear)
+            weight = torch.randn(last.weight.shape, generator=gen) * 0.1
+            last.weight.copy_(weight.to(dtype=last.weight.dtype))
+            last.bias.zero_()

@@ -8,7 +8,11 @@ import numpy as np
 import pytest
 import torch
 
-from tests.scalars_support import smoke_room, tiny_flow_checkpoint
+from tests.scalars_support import (
+    randomise_scalar_heads,
+    smoke_room,
+    tiny_flow_checkpoint,
+)
 from training.train_rans_temperature import reference_scales
 from training.train_scalars_pinn import (
     SENSOR_NAMES,
@@ -40,6 +44,7 @@ def _pair(tmp_path):
     cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
     torch.manual_seed(0)
     model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    randomise_scalar_heads(model, seed=0)
     scalar_path = save_scalar_checkpoint(
         tmp_path / "scalars_fixture.pth",
         model,
@@ -168,51 +173,7 @@ def test_eval_scalars_script_writes_the_audit(tmp_path):
     assert not script.flow_fingerprint_matches({"flow": {"sha256": "x"}}, "y")
 
 
-def test_inference_applies_the_ventilation_prior(tmp_path):
-    script = _load_script("inference/14_inference_scalars.py")
-    geometry, basis, flow, model, _, _ = _pair(tmp_path)
-    readings = {
-        name: {"co2_ppm": 520.0, "temp_c": 22.0, "rh_pct": 50.0}
-        for name in SENSOR_NAMES
-    }
-    coords = script.room_lattice(geometry.bounds, 3)
-    outdoor = {"co2_ppm": 420.0, "temp_c": 16.0, "rh_pct": 45.0}
-    areas = np.array([patch.area for patch in geometry.inlets])
-
-    def rollout():
-        return script.predict_room_horizon(
-            readings,
-            [0.5] * 6,
-            outdoor,
-            [0],
-            coords,
-            ModuleAReconstructor(basis),
-            flow,
-            model,
-            basis,
-            areas,
-            device="cpu",
-        )
-
-    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
-    with_prior = rollout()
-    # the same weights with the prior switched off is exactly the 4-argument branch, so this
-    # isolates the prior: if the rollout ignored it, the two runs would be identical.
-    model.vent_prior.has_prior.fill_(False)
-    without_prior = rollout()
-    # the prior is a thermal mixing fraction: it moves temperature only
-    assert not np.allclose(
-        with_prior[0]["temp_c"], without_prior[0]["temp_c"], atol=1e-6
-    )
-    assert np.allclose(
-        with_prior[0]["co2_dry_ppm"], without_prior[0]["co2_dry_ppm"], atol=1e-6
-    )
-    assert np.allclose(
-        with_prior[0]["velocity_ms"], without_prior[0]["velocity_ms"], atol=1e-6
-    )
-
-
-def test_inference_temperature_matches_predict_at_points_with_prior(tmp_path):
+def test_inference_temperature_matches_predict_at_points(tmp_path):
     from dataclasses import replace
 
     from training.train_scalars_pinn import (
@@ -232,7 +193,6 @@ def test_inference_temperature_matches_predict_at_points_with_prior(tmp_path):
     outdoor = {"co2_ppm": 420.0, "temp_c": 16.0, "rh_pct": 45.0}
     areas_np = np.array([patch.area for patch in geometry.inlets])
     areas_t = torch.as_tensor(areas_np, dtype=torch.float32)
-    assert model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
     step = script.predict_room_horizon(
         readings,
         [0.5] * 6,
@@ -261,11 +221,10 @@ def test_inference_temperature_matches_predict_at_points_with_prior(tmp_path):
         coefficients=coeffs.unsqueeze(0),
     )
     expected = predict_at_points(model, basis, setup, 0, coords, 1.0, areas_t)
-    # both paths share prior_delta_vent and scalar_field_with_prior; what is left is the
-    # float64 fit (inference) against the float32 cast of the same coefficients (measured
-    # remainder: 8.9e-2 ppm, 5.9e-7 x, 2.7e-3 C). Before the shared helper the same harness
-    # read 9.73 ppm / 6.4e-5 x / 0.100 C (inference subtracted the anchor mean of Phi_0 where
-    # training subtracts coefficients[:, 0]).
+    # both paths call the same scalar_model forward (inference directly, predict_at_points
+    # through evaluate_scalar_model); what is left is the float64 fit (inference) against the
+    # float32 cast of the same coefficients (measured remainder: 8.9e-2 ppm, 5.9e-7 x,
+    # 2.7e-3 C).
     assert np.allclose(step["temp_c"], expected[:, 2], atol=2e-2)
     assert np.allclose(step["co2_dry_ppm"], expected[:, 0], atol=5e-1)
     assert np.allclose(step["x_h2o"], expected[:, 1], atol=1e-5)
