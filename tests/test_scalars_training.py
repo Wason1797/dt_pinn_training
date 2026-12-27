@@ -777,3 +777,47 @@ def test_all_twelve_loss_terms_use_mean_square(tmp_path, monkeypatch):
     expected_calls = int(batch.setup.n_people.shape[0]) * len(SCALAR_LOSS_KEYS)
     assert len(calls) == expected_calls
     assert len(losses) == len(SCALAR_LOSS_KEYS)
+
+
+def test_audit_reports_the_progress_scenario_bounds(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        audit_scalars_field,
+        parse_args,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    areas = torch.tensor([p.area for p in geometry.inlets], dtype=torch.float32)
+    result = audit_scalars_field(
+        model, basis, flow, cfg, geometry, grids, fluid, areas, samples=24
+    )
+    for key in (
+        "S7_co2_min_ppm",
+        "S7_temp_min_c",
+        "S7_rh_min_pct",
+        "S7_rh_max_pct",
+        "max_under_co2_ppm",
+        "max_under_temp_c",
+        "max_rh_violation_pct",
+        "S7_pass",
+    ):
+        assert key in result, key
+    assert isinstance(result["S7_pass"], bool)
+    # the progress scenario's floors are its own outdoor values: 420 ppm and 16 C
+    assert result["max_under_co2_ppm"] == max(0.0, 420.0 - result["S7_co2_min_ppm"])
+    assert result["max_under_temp_c"] == max(0.0, 16.0 - result["S7_temp_min_c"])
+    assert result["S7_pass"] is (
+        result["max_under_co2_ppm"] == 0.0
+        and result["max_under_temp_c"] == 0.0
+        and result["max_rh_violation_pct"] == 0.0
+    )

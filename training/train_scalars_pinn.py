@@ -3811,6 +3811,56 @@ def audit_scalars_field(
         and bool((cooling > raw_rh).all())
     )
 
+    # S7 progress-scenario bounds at t = 300 s (the figure's scenario): with non-negative
+    # sources the minimum principle keeps every point above min(phi0_min, phi_in) for CO2 and
+    # min(phi0_min, T_in, T_room) for temperature, and RH must stay inside [0, 100] %.
+    progress_setup = scalar_progress_scenario()
+    progress_pred = value(progress_setup, 1.0)
+    x_progress = torch.as_tensor(
+        (points - basis.centre) / basis.l_ref, dtype=progress_setup.coefficients.dtype
+    )
+    phi0_progress = (
+        evaluate_initial_field(
+            x_progress,
+            progress_setup.coefficients[0],
+            basis,
+            progress_setup.blob_centres_m[0],
+            progress_setup.blob_amplitudes[0],
+        )
+        .detach()
+        .cpu()
+        .numpy()
+    )
+    co2_floor = float(
+        min(phi0_progress[:, 0].min(), float(progress_setup.c_amb_ppm[0]))
+    )
+    temp_floor = float(
+        min(
+            phi0_progress[:, 2].min(),
+            float(progress_setup.t_in_c[0]),
+            float(progress_setup.t_room_c[0]),
+        )
+    )
+    progress_rh = xh2o_to_rh_np(progress_pred[:, 2], progress_pred[:, 1])
+    co2_min = float(progress_pred[:, 0].min())
+    temp_min = float(progress_pred[:, 2].min())
+    numbers.update(
+        S7_co2_min_ppm=co2_min,
+        S7_temp_min_c=temp_min,
+        S7_rh_min_pct=float(progress_rh.min()),
+        S7_rh_max_pct=float(progress_rh.max()),
+        max_under_co2_ppm=max(0.0, co2_floor - co2_min),
+        max_under_temp_c=max(0.0, temp_floor - temp_min),
+        max_rh_violation_pct=float(
+            max(0.0, float(np.maximum(-progress_rh, progress_rh - 100.0).max()))
+        ),
+    )
+    numbers["S7_pass"] = bool(
+        numbers["max_under_co2_ppm"] == 0.0
+        and numbers["max_under_temp_c"] == 0.0
+        and numbers["max_rh_violation_pct"] == 0.0
+    )
+
     # S6 hard t=0 constraint at the 25 anchors, through the prior-corrected field: the
     # prior's time gate is g(0) = 0, so the audit checks that the prior path itself is
     # exactly phi0 at tau = 0 rather than only the prior-free 4-argument branch.
