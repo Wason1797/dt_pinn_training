@@ -1353,14 +1353,18 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             "inputs, not outputs, so the scalar field cannot invent air). Conditions: nine "
             "probe values at t = 0, an occupancy count 0-40 that drives the spot sources, and "
             "six window inlet speeds. The model is trained against physics, not measurements; "
-            "its gates S1-S6 compare it with a well-mixed box model.</p>"
+            "its gates S1-S6 compare it with a well-mixed box model, and the audit's S7 block "
+            "records the progress scenario's outdoor bounds at t = 300 s.</p>"
             "<p>The trained field is <code>phi0 + g(tau) * scale * delta_net + "
-            "g(tau) * m_v12(x) * (phi_in - phi0_mean)</code>: the second term is the "
+            "g_prior(tau) * m_v12(x) * (T_in - phi0_mean_T)</code>: the second term is the "
             "decoupled six-channel thermal head of the frozen flow model, which supplies the "
             "ventilation plume shape <code>m_v12</code> (a mixing fraction in [0, 1] built "
-            "from one logit per window) from step 0. Its spatial derivatives are evaluated "
-            "analytically and detached, and <code>g(tau) = 1 - exp(-(2 + 30 Q*) tau)</code> "
-            "is the same time gate the trained branch uses.</p>"
+            "from one logit per window). It multiplies the temperature gap only; the CO2 and "
+            "H2O prior amplitudes are zero. Its spatial derivatives are evaluated "
+            "analytically and detached. <code>g(tau) = 1 - exp(-(2 + 30 Q*) tau)</code> is "
+            "the trained branch's gate and <code>g_prior(tau) = exp(-3 Q* tau) - "
+            "exp(-(2 + 33 Q*) tau)</code> adds the early-transient handoff decay (0.95 g at "
+            "t = 10 s, 0.67 at t = 300 s for one open window, 0.22 for a six-window flush).</p>"
         ),
         commands=(
             Command(
@@ -1404,7 +1408,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
         ),
         checkpoint=(
             "Written by <code>save_scalar_checkpoint</code>, key <code>model_arch</code> = "
-            "<code>scalars_rff_mlp_v3</code>. Keys: <code>model_arch</code>, "
+            "<code>scalars_rff_mlp_v4</code>. Keys: <code>model_arch</code>, "
+            "<code>prior_handoff_gain</code>, "
             "<code>model</code> (the trained network plus the frozen "
             "<code>vent_prior</code> submodule: the flow's Fourier lift and its six-channel "
             "temperature head, with a bool buffer <code>has_prior</code>), "
@@ -1470,8 +1475,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "7 &middot; room-mean conservation (global budget, per scenario)",
                 r"t_{\mathrm{ref}} \frac{d\langle \phi \rangle}{dt} = "
                 r"\frac{t_{\mathrm{ref}}}{V} \left( n_{\mathrm{people}} S_{\mathrm{person}} + "
-                r"Q_{\mathrm{win}} (\phi_{\mathrm{in}} - \langle \phi \rangle) - "
-                r"\mathrm{loss}_{\mathrm{wall}} \right), \quad V = 444.8\,\mathrm{m^3}",
+                r"Q_{\mathrm{in}} (\phi_{\mathrm{in}} - \phi_{\mathrm{door}}) - "
+                r"\mathrm{loss}_{\mathrm{wall}} \right), \quad V = 413.44\,\mathrm{m^3}",
             ),
             Equation(
                 "8 &middot; per-person sources",
@@ -1609,12 +1614,26 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "Unit normals: outward on walls and door outlets, inward at the windows.",
             ),
             (
-                "Q<sub>win</sub>, Q<sub>in</sub>",
-                "Volume flow through the windows in m&sup3;/s, used by the room-mean budget.",
+                "Q<sub>in</sub>, Q<sub>out</sub>",
+                "Volume flow into the windows and out of the two doors in m&sup3;/s, used by "
+                "the room-mean budget.",
+            ),
+            (
+                "&phi;<sub>door</sub>",
+                "Scalar mean on the door patches, weighted by the outward normal speed "
+                "(area-weighted when <code>Q<sub>out</sub> &le; 1e-4 m&sup3;/s</code>).",
+            ),
+            (
+                "g<sub>prior</sub>",
+                "Prior time gate <code>exp(-k<sub>h</sub> Q* &tau;) - "
+                "exp(-(2 + 30 Q* + k<sub>h</sub> Q*) &tau;)</code>, with "
+                "<code>k<sub>h</sub> = 3</code>: the early-transient handoff decay on the "
+                "frozen prior.",
             ),
             (
                 "V",
-                "444.8 m&sup3;, the room volume.",
+                "413.44 m&sup3;, the fluid volume (fluid voxel count &times; cell volume) used by "
+                "the room-mean budget; the bounding box is 444.8 m&sup3;.",
             ),
             (
                 "&gamma;<sub>wall</sub>",
@@ -1659,7 +1678,8 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             ),
             (
                 "room-mean budget",
-                "Global conservation term per scenario (term global_conservation).",
+                "Global conservation term per scenario; the exchange is the door-outflow "
+                "form Q<sub>in</sub> (&phi;<sub>in</sub> &minus; &phi;<sub>door</sub>).",
             ),
         ),
         limits=(
@@ -1678,6 +1698,11 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
             (
                 "Trained only over the sampled envelope (n_people 0-40, the recorded humidity and "
                 "temperature ranges); values outside it are extrapolation."
+            ),
+            (
+                "The extremum bound (no point below outdoor air) and the psychrometric "
+                "condition are squared soft penalties inside the interior and bulk loss "
+                "terms, not hard clamps."
             ),
         ),
     ),
