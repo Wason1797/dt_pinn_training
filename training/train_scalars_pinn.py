@@ -1188,6 +1188,18 @@ EMPTY_ROOM_PEOPLE = 0.0
 OPEN_WINDOW_MIN_INFLOW_M3_S = 0.0
 
 
+def psychrometric_penalty(pred: torch.Tensor) -> torch.Tensor:
+    """(N, 3) physical predictions -> (N, 1) moisture bound violation in DELTA_X units.
+
+    ``x_H2O`` must lie in [0, x_sat(T)]. The saturation value is computed from a *detached*
+    temperature, so ``pde_h2o`` can never lower its residual by pushing T upward to hide
+    excess moisture.
+    """
+    temp = pred[:, 2:3].detach().clamp(-20.0, 60.0)
+    x_sat = (magnus_psat_hpa(temp) / float(P_ATM_HPA)).detach()
+    return (F.relu(-pred[:, 1:2]) + F.relu(pred[:, 1:2] - x_sat)) / float(DELTA_X)
+
+
 def global_conservation_residual(
     mean_dphi_dt: torch.Tensor,
     n_people: torch.Tensor,
@@ -1429,7 +1441,8 @@ def wall_normals(points_m: np.ndarray, grid: DistanceGrid) -> np.ndarray:
 CROWDED_PEOPLE_MIN = 15
 FLUSH_WINDOW_MU_RANGE = (0.2, 0.8)
 FLUSH_SCENARIO_MIN_OPEN_SUM = 0.5
-SCENARIO_ANCHOR_ROWS = 3
+SCENARIO_ANCHOR_ROWS = 4
+SINGLE_WINDOW_MU_RANGE = (0.2, 0.8)
 
 
 def sample_scenario_setup(
@@ -1446,6 +1459,9 @@ def sample_scenario_setup(
         params[1, :6] = 0.0  # row 1: crowded closed-room accumulation (S1)
     if batch > 2 and params[2, :6].sum() < FLUSH_SCENARIO_MIN_OPEN_SUM:
         params[2, :6] = rng.uniform(*FLUSH_WINDOW_MU_RANGE, size=6)
+    if batch > 3:
+        params[3, :6] = 0.0
+        params[3, int(rng.integers(0, 6))] = rng.uniform(*SINGLE_WINDOW_MU_RANGE)
     mus = params[:, :6].copy()
     t_in = T_MIN_C + DELTA_T_C * params[:, 6]
     people = np.zeros(batch, dtype=np.int64)
@@ -1454,6 +1470,8 @@ def sample_scenario_setup(
         people[1] = int(rng.integers(CROWDED_PEOPLE_MIN, N_MAX + 1))
     if batch > 2:
         people[2] = 0
+    if batch > 3:
+        people[3] = int(rng.integers(0, N_MAX + 1))
     for index in range(SCENARIO_ANCHOR_ROWS, batch):
         people[index] = int(rng.integers(0, N_MAX + 1))
     masks = np.zeros((batch, N_MAX), dtype=np.float32)
@@ -2027,7 +2045,7 @@ def compute_loss_terms(
         blobs_c = setup.blob_centres_m[index]
         blobs_a = setup.blob_amplitudes[index]
         # ---- interior PDE
-        _, residuals = interior_residuals_for_scenario(
+        pred_int, residuals = interior_residuals_for_scenario(
             model,
             basis,
             occupancy,
@@ -2040,9 +2058,10 @@ def compute_loss_terms(
             coupling,
         )
         for field in range(3):
-            collected[f"pde_{FIELD_NAMES[field]}"].append(
-                residuals[:, field].abs().mean()
-            )
+            term = residuals[:, field].abs().mean()
+            if field == 1:
+                term = term + psychrometric_penalty(pred_int).mean()
+            collected[f"pde_{FIELD_NAMES[field]}"].append(term)
         # ---- window inflow BC
         w_points = batch.window_points[index].reshape(-1, 3)
         w_tau = batch.window_tau[index].reshape(-1, 1)
@@ -2265,6 +2284,11 @@ def compute_loss_terms(
                     F.relu(phi_lo - room_mean_phi[field])
                     + F.relu(room_mean_phi[field] - phi_hi)
                 ) / float(FIELD_DELTAS[field])
+            if field == 1:
+                penalty = (
+                    penalty
+                    + psychrometric_penalty(pred_bulk.mean(dim=0, keepdim=True)).mean()
+                )
             collected[key].append(penalty)
     return {key: torch.stack(values).mean() for key, values in collected.items()}
 
@@ -3430,7 +3454,7 @@ def audit_scalars_field(
         )
     )
 
-    # S3 selective window_4 (index 3 at mu = 0.8)
+    # S3 selective window_4 (index 3 at mu = 0.8), all three scalars
     mus = [0.0] * 6
     mus[3] = 0.8
     selective = audit_setup(0, mus, 420.0, 16.0, 40.0, 24.0, 1400.0, 50.0, 24.0)
@@ -3450,10 +3474,33 @@ def audit_scalars_field(
             for z in (1.0, 2.0)
         ]
     )
-    near_drop = 1400.0 - float(value(selective, 1.0, near)[:, 0].mean())
-    far_drop = 1400.0 - float(value(selective, 1.0, far)[:, 0].mean())
-    numbers.update(S3_near_drop_ppm=near_drop, S3_far_drop_ppm=far_drop)
-    numbers["S3_pass"] = bool(near_drop > far_drop and near_drop > 0.0)
+    near_before = value(selective, 0.0, near).mean(axis=0)
+    near_after = value(selective, 1.0, near).mean(axis=0)
+    far_before = value(selective, 0.0, far).mean(axis=0)
+    far_after = value(selective, 1.0, far).mean(axis=0)
+    near_drop = near_before - near_after
+    far_drop = far_before - far_after
+    numbers.update(
+        S3_near_drop_ppm=float(near_drop[0]),
+        S3_far_drop_ppm=float(far_drop[0]),
+        S3_near_drop_x=float(near_drop[1]),
+        S3_far_drop_x=float(far_drop[1]),
+        S3_near_drop_temp_c=float(near_drop[2]),
+        S3_far_drop_temp_c=float(far_drop[2]),
+    )
+    # shut-window probes: window 5 is 0.69 m from the open window 4, so only 1, 2 and 6
+    # are distant enough to be expected flat; all four are recorded, none gates S3.
+    for window in (1, 2, 5, 6):
+        probe = SENSOR_COORDS_M[window : window + 1]
+        before = value(selective, 0.0, probe).mean(axis=0)
+        after = value(selective, 1.0, probe).mean(axis=0)
+        numbers[f"S3_window_{window}_co2_drop_ppm"] = float(before[0] - after[0])
+        numbers[f"S3_window_{window}_x_drop"] = float(before[1] - after[1])
+        numbers[f"S3_window_{window}_temp_drop_c"] = float(before[2] - after[2])
+    numbers["S3_pass"] = bool(
+        all(near_drop[field] > far_drop[field] for field in range(3))
+        and all(near_drop[field] > 0.0 for field in range(3))
+    )
 
     # S4 occupancy monotonicity at tau = 1, windows shut
     means = []

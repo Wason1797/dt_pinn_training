@@ -645,3 +645,77 @@ def test_scalar_checkpoint_roundtrip_is_standalone_with_v12_prior(tmp_path):
         torch.zeros((2, 3)),
     )
     assert pred_direct.shape == (2, 3)
+
+
+def test_row3_is_a_single_open_window_with_its_own_occupancy(tmp_path):
+    from dataclasses import replace
+
+    from tests.scalars_support import smoke_room
+    from training.train_scalars_pinn import (
+        FLUSH_SCENARIO_MIN_OPEN_SUM,
+        SINGLE_WINDOW_MU_RANGE,
+        parse_args,
+        sample_scenario_setup,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    cfg_flow, _ = tiny_flow_checkpoint(tmp_path)
+    cfg = parse_args(["--flow-checkpoint", str(cfg_flow), "--smoke"])
+    cfg = replace(cfg, batch_scenarios=8)
+    occupancies = set()
+    for seed in range(12):
+        setup = sample_scenario_setup(np.random.default_rng(seed), cfg, grids, fluid)
+        row3 = setup.window_mus[3].numpy()
+        open_windows = np.flatnonzero(row3 > 0.0)
+        assert len(open_windows) == 1, row3
+        assert (
+            SINGLE_WINDOW_MU_RANGE[0] - 1e-6
+            <= float(row3[open_windows[0]])
+            <= SINGLE_WINDOW_MU_RANGE[1] + 1e-6
+        )
+        assert float(setup.window_mus[0].abs().max()) == 0.0
+        assert float(setup.window_mus[1].abs().max()) == 0.0
+        assert float(setup.window_mus[2].sum()) >= FLUSH_SCENARIO_MIN_OPEN_SUM - 1e-6
+        assert int(setup.n_people[0]) == 0
+        assert int(setup.n_people[2]) == 0
+        occupancies.add(int(setup.n_people[3]))
+    assert len(occupancies) > 1
+
+
+def test_audit_s3_reports_all_three_scalars_and_the_shut_window_probes(tmp_path):
+    from tests.scalars_support import smoke_room
+    from training.train_rans_temperature import reference_scales
+    from training.train_scalars_pinn import (
+        ConditionedScalarsRFFMLP,
+        FrozenFlowBackbone,
+        InitialFieldBasis,
+        audit_scalars_field,
+        parse_args,
+    )
+
+    geometry, grids, fluid = smoke_room()
+    scales = reference_scales(geometry, 5.0, 1.51e-5, (0.0, 300.0))
+    basis = InitialFieldBasis.from_geometry(geometry, scales)
+    flow_path, _ = tiny_flow_checkpoint(tmp_path)
+    flow = FrozenFlowBackbone(flow_path, device="cpu")
+    cfg = parse_args(["--flow-checkpoint", str(flow_path), "--smoke"])
+    model = ConditionedScalarsRFFMLP(n_rff=4, width=16, layers=2)
+    model.attach_flow_prior(flow.model, "fourier_mlp_v12_steady_msrff")
+    areas = torch.tensor([p.area for p in geometry.inlets], dtype=torch.float32)
+    result = audit_scalars_field(
+        model, basis, flow, cfg, geometry, grids, fluid, areas, samples=24
+    )
+    for key in (
+        "S3_near_drop_ppm",
+        "S3_far_drop_ppm",
+        "S3_near_drop_x",
+        "S3_far_drop_x",
+        "S3_near_drop_temp_c",
+        "S3_far_drop_temp_c",
+        "S3_window_1_co2_drop_ppm",
+        "S3_window_2_co2_drop_ppm",
+        "S3_window_5_co2_drop_ppm",
+        "S3_window_6_co2_drop_ppm",
+    ):
+        assert key in result, key
+        assert isinstance(result[key], float), key

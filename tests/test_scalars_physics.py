@@ -730,3 +730,23 @@ def test_anonymous_model_has_no_prior_and_equals_the_four_arg_forward():
         model, x, tau, cond, phi0, delta, mu, theta_in, theta_room, deriv_order=0
     )
     assert torch.allclose(pred, model(x, tau, cond, phi0), atol=1e-12)
+
+
+def test_psychrometric_guard_penalises_supersaturated_moisture():
+    from training.train_scalars_pinn import psychrometric_penalty
+
+    pred = torch.tensor(
+        [[500.0, 0.010, 24.0], [500.0, 0.045, 24.0]], dtype=torch.float64
+    )
+    pred.requires_grad_(True)
+    penalty = psychrometric_penalty(pred)
+    assert penalty.shape == (2, 1)
+    assert float(penalty[0]) == 0.0
+    assert float(penalty[1]) > 0.0
+    # the temperature column is detached: no gradient can push T to hide moisture
+    grad = torch.autograd.grad(penalty.sum(), pred)[0]
+    assert float(grad[:, 2].abs().max()) == 0.0
+    # the penalty is (x - x_sat) / DELTA_X, so its slope in x is +1/DELTA_X: gradient
+    # descent subtracts it and pushes x_H2O down. The in-bounds row has no slope at all.
+    assert float(grad[1, 1]) > 0.0
+    assert float(grad[0, 1]) == 0.0
