@@ -2174,7 +2174,6 @@ def compute_loss_terms(
             .reshape(6, cfg.global_patch_points, 1)
             .mean(dim=1)
         )
-        door_g = batch.door_global_points[index].reshape(-1, 3)
         n_dg = door_g.shape[0]
         x_dg = (door_g - centre) / l_ref
         pred_dg = evaluate_scalar_model(
