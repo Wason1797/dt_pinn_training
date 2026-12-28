@@ -173,7 +173,9 @@ def test_eval_scalars_script_writes_the_audit(tmp_path):
     assert not script.flow_fingerprint_matches({"flow": {"sha256": "x"}}, "y")
 
 
-def test_eval_geometry_falls_back_to_the_repo_when_the_recorded_dir_is_missing(tmp_path):
+def test_eval_geometry_falls_back_to_the_repo_when_the_recorded_dir_is_missing(
+    tmp_path,
+):
     from dataclasses import replace
 
     from training.train_scalars_pinn import load_scalar_checkpoint
