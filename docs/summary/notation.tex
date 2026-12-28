@@ -16,7 +16,7 @@ RANS thermal protocol writes its temperature variable $\theta = (T - T_{\mathrm{
 \subsection{Geometry and reference scales}
 
 \begin{center}
-\small
+\footnotesize
 \begin{tabular}{@{}lll@{}}
 \toprule
 Quantity & Value & Source \\
@@ -25,12 +25,10 @@ Room bounding box & 15.472 $\times$ 9.168 $\times$ 3.136\,m & \src{docs/RANS_MOD
 Room volume $V$ & 413.44\,m$^3$ (audit basis) & \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md} \\
 Six window inlets & 1.7587\,m$^2$ each, 10.5522\,m$^2$ total & \src{docs/RANS_MODEL_SUMMARY.md} \\
 Two door outlets & 2.1088\,m$^2$ each, 4.2176\,m$^2$ total & \src{docs/RANS_MODEL_SUMMARY.md} \\
-Sealed panes & \texttt{window\_0}, \texttt{window\_7} & \src{docs/RANS_MODEL_SUMMARY.md} \\
 Reference length $L_{\mathrm{ref}}$ & 7.7359\,m (half the long dimension) & \src{docs/RANS_MODEL_SUMMARY.md} \\
 Reference speed $U_{\mathrm{ref}}$ & 12.5101\,m/s ($u_{\max} A_{\mathrm{in}}/A_{\mathrm{door}}$, $u_{\max}=5.0$) & \src{docs/RANS_MODEL_SUMMARY.md} \\
 Reynolds number $\mathrm{Re}_0$ & $6.409\times 10^{6}$, $\nu = 1.51\times 10^{-5}$\,m$^2$/s & \src{docs/RANS_MODEL_SUMMARY.md} \\
 Distance grid & 192 $\times$ 128 $\times$ 64 nodes, 1\,067\,194 fluid nodes & \src{docs/RANS_MODEL_SUMMARY.md} \\
-Time horizon & $t \in [0, 300]$\,s in windows $[0,15]$, $[15,75]$, $[75,300]$ & \src{docs/RANS_MODEL_SUMMARY.md} \\
 \bottomrule
 \end{tabular}
 \end{center}

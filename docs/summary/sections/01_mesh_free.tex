@@ -4,25 +4,25 @@ Thirteen trainer families sample the room's interior (and the walls, windows and
 points and train on the residual at each point. The family, its config and its input set:
 
 \begin{center}
-\small
+\footnotesize
 \setlength{\tabcolsep}{4pt}
-\begin{tabular}{@{}clp{12.4cm}@{}}
+\begin{tabular}{@{}p{0.5cm}p{5.6cm}p{10.3cm}@{}}
 \toprule
 \# & Trainer & Inputs $\to$ outputs \\
 \midrule
-01 & \texttt{01\_train\_steady} & $x,y,z \to u,v,w,p,c$ \\
-02 & \texttt{02\_train\_time\_dependent} & $x,y,z,t \to u,v,w,p,c$ \\
-03 & \texttt{03\_finetune\_initial\_velocity} & staged 02, an initial velocity specified on the command line \\
-04 & \texttt{04\_train\_parametric} & $+$ inlet speed \\
-05 & \texttt{05\_train\_parametric\_occupancy} & $+$ inlet speed, people \\
-06 & \texttt{06\_train\_parametric\_multi\_window} & $+$ eight window speeds, people \\
-07 & \texttt{07\_train\_parametric\_multi\_window\_tanh} & $+$ tunable network \\
-08 & \texttt{08\_train\_parametric\_openings} & 39 inputs $\to$ 7 fields \\
-09 & \texttt{09\_train\_parametric\_openings\_finetune} & staged 08 \\
-10 & \texttt{10\_train\_parametric\_openings\_occupancy} & 40 inputs $\to$ 7 fields, people as a source \\
-11 & \texttt{11\_train\_parametric\_openings\_ventilation} & 40 inputs, heat lost at the air-change rate \\
-12 & \texttt{12\_train\_parametric\_openings\_ventilation\_time\_induced} & 40 inputs, time modulates the hidden layers \\
-13 & \texttt{13\_train\_decoupled} & one script, two stages: flow $+$ thermal, then scalars on the frozen flow \\
+01 & \path{01_train_steady} & $x,y,z \to u,v,w,p,c$ \\
+02 & \path{02_train_time_dependent} & $x,y,z,t \to u,v,w,p,c$ \\
+03 & \path{03_finetune_initial_velocity} & staged 02, an initial velocity specified on the command line \\
+04 & \path{04_train_parametric} & $+$ inlet speed \\
+05 & \path{05_train_parametric_occupancy} & $+$ inlet speed, people \\
+06 & \path{06_train_parametric_multi_window} & $+$ eight window speeds, people \\
+07 & \path{07_train_parametric_multi_window_tanh} & $+$ tunable network \\
+08 & \path{08_train_parametric_openings} & 39 inputs $\to$ 7 fields \\
+09 & \path{09_train_parametric_openings_finetune} & staged 08 \\
+10 & \path{10_train_parametric_openings_occupancy} & 40 inputs $\to$ 7 fields, people as a source \\
+11 & \path{11_train_parametric_openings_ventilation} & 40 inputs, heat lost at the air-change rate \\
+12 & \path{12_train_parametric_openings_ventilation_time_induced} & 40 inputs, time modulates the hidden layers \\
+13 & \path{13_train_decoupled} & one script, two stages: flow $+$ thermal, then scalars on the frozen flow \\
 \bottomrule
 \end{tabular}
 \end{center}
@@ -188,7 +188,8 @@ the competing residual and weight that term up, staying inside [1.0, 1.5].
   \item Weights expressed as \texttt{loss\_weights} plus \texttt{schedule.loss\_weights}.
 \end{itemize}
 \resid
-No new equation; the weighted objective of E5.
+No new equation: the weighted objective of E5 over \eqref{res:cont}, \eqref{res:mom},
+\eqref{res:trans}, \eqref{res:flux}.
 \figs
 \begin{itemize}
   \item \texttt{walls\_n} 258 $\to$ 231 at ten times the weight, inside the noise \src{docs/agents/TRAINING_FAILURE_MODES.md}

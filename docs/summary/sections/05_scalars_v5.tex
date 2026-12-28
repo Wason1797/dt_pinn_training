@@ -1,0 +1,91 @@
+\section{Coupled scalars v3--v5 on the frozen v12 backbone (2026-12-27 -- 2026-12-28)}
+
+CO$_2$, water vapour and temperature on a frozen steady flow, with the room-mean budget and the
+extremum bounds as gates.
+
+\begin{event}{E24}{2026-12-27}{v3: first-order flow queries, an exact ventilation prior, the M-sensor reconstructor}
+\fm Linearising the frozen backbone about the room mean lost the inlet jets; the prior's vertical
+gradient was approximated numerically; the humidity guard read $T$ from the live graph, so the
+guard could be paid for by moving temperature; one sensor's outlier dominated the
+reconstruction; the audit scored the prior field at $\tau = 0$ instead of the predicted one.
+\src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+\dec First-order flow queries with a conservative variable-diffusivity drift; a frozen v12
+ventilation prior across all seven field sites with the exact analytical $dT_v/dz$; a detached-$T$
+psychrometric guard; \texttt{ModuleAReconstructor} with M sensors, per-field weights and an
+outlier filter; a three-scalar S3 audit; S6 scores the prior-corrected field at $\tau = 0$.
+\feat
+\begin{itemize}
+  \item Prior evaluated at the flow's own time, not at $\tau = 0$.
+  \item Per-field weights and an outlier filter in the reconstruction.
+  \item Basis of the three field sites (CO$_2$, $W$, $T$) shared with the backbone.
+\end{itemize}
+\resid
+\eqref{res:trans} with the conservative variable-diffusivity drift, the Danckwerts window inlet
+\begin{equation}\tag{R-W$'$}
+\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}} u_n \left(\hat{\phi} - \hat{\phi}_{\mathrm{in}}\right)
+- \frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2} D_{\mathrm{par}}
+\frac{\partial \hat{\phi}}{\partial n} = 0, \qquad
+u_n = \max\left(0, \mathbf{u}\cdot\mathbf{n}_{\mathrm{in}}\right)
+\end{equation}
+and \eqref{res:psychro} with $T$ detached; the frozen prior enters as the source of
+\eqref{res:trans} at the seven field sites.
+\figs
+\begin{itemize}
+  \item S1 $\Delta$CO$_2$ 3.27\,\%, S1 $\Delta T$ 11.6\,\% at audit 10\,000 \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+  \item S1 $\Delta x$ 18.59\,\%, S2 flush 417.0\,ppm; all gates not passed \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E25}{2026-12-27}{v4: temperature-only prior, door-outflow budget, mean-square losses, S7}
+\fm The prior damped the ventilated exchange 7--10$\times$ below the backbone's own delivery
+(a regression against v2 and v3); the closed-room source magnitude was right to a few percent
+but not consistent across conditioning states; 20 of 256 points sat below 420\,ppm and 3 below
+16.0\,$^\circ$C at $t = 300$\,s; S1 temperature missed by 41\,\%.
+\src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+\dec A temperature-only v12 prior with an early-transient handoff gate; read the global budget
+exchange from the door-outflow flux instead of the room mean; mean-square loss terms with a
+squared psychrometric guard and a two-sided extremum bound; S7 progress-scenario bound metrics
+in the audit; progress panels on a fixed-width window around the field mean.
+\feat
+\begin{itemize}
+  \item Door-outflow flux as the exchange term of the global budget.
+  \item Mean-square residuals; squared psychrometric guard.
+  \item S7 bounds: CO$_2$ floor, temperature floor, RH in [0, 100] \%.
+\end{itemize}
+\resid
+\eqref{res:trans} with the door-outflow \eqref{res:exchange}, \eqref{res:ext},
+\eqref{res:psychro}.
+\figs
+\begin{itemize}
+  \item S1 $\Delta T$ 40.6\,\%, $\Delta x$ 1.70\,\%, S2 flush 524.6\,ppm at 25\,000 steps \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+  \item Exchange 7--10$\times$ weaker than the backbone's delivery; 20 of 256 points below 420\,ppm \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E26}{2026-12-27 -- 2026-12-28}{v5 prior-free: \texttt{scalars\_rff\_mlp\_v5}}
+\fm The prior was doing the work the loss terms should do, so a wrong prior could pass its own
+gates; the door-outflow weighting made the room-mean budget depend on a flux it does not own;
+the 5\,000-step screen failed its S7 trigger at 75 of 256 points below the temperature floor
+(worst 15.28\,$^\circ$C, $-0.72$\,K) and 62 of 256 below the CO$_2$ floor (worst 400.8\,ppm,
+$-19.2$\,ppm). \src{docs/EVAL_2026-12-27_SCALARS_V5_5K_SCREEN.md}
+\dec Prior-free field assembly (\texttt{scalars\_rff\_mlp\_v5}); isotropic 1.5 RFF scales on all
+three axes; one pooled shape-safe extremum guard, linear plus quadratic hinge, weight 5.0
+$\to$ 2.0; a room-mean global budget with a shut-room source-parity divisor; the empty shut-room
+budget weighted on the 0.22 floor; the empty anchor row kept flat (no spatial perturbation);
+a uniform \texttt{bulk\_tau}; the S1 temperature reference from the 1-D Robin slab at the
+trainer's $\alpha_{\mathrm{eff}}$, with the isotropic 3-D reference recorded as provenance and
+the gate unchanged; the repo geometry as fallback for a missing recorded directory.
+\feat
+\begin{itemize}
+  \item \texttt{scalars\_rff\_mlp\_v5}, 390\,531 parameters, \texttt{cond\_dim} 89, $n_{\mathrm{rff}}$ 48.
+  \item 5\,000 + 20\,000 steps; stage lr $10^{-3}\to5\times10^{-4}$, $5\times10^{-4}\to2.5\times10^{-5}$.
+  \item Balancer floors pde 0.5 / window 0.75 / boundary 0.5 / global 1.75.
+\end{itemize}
+\resid
+\eqref{res:trans}, \eqref{res:budget} (room mean), \eqref{res:ext} (hinge), \eqref{res:psychro}.
+\figs
+\begin{itemize}
+  \item S1 $\Delta$CO$_2$ 2.47\,\%, S1 $\Delta T$ 5.10\,\%, S2 flush 455.5\,ppm at the 5\,000 screen \src{docs/EVAL_2026-12-27_SCALARS_V5_5K_SCREEN.md}
+  \item 390\,531 parameters; 25\,000 steps in 6.447\,h, 0.928\,s/step \src{docs/EVAL_2026-12-28_SCALARS_V5_FULL_RUN.md}
+\end{itemize}
+\end{event}

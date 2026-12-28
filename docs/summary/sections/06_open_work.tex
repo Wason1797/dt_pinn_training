@@ -1,0 +1,83 @@
+\section{Open fronts, gate catalogue, sources}
+
+\begin{event}{E27}{2026-12-28}{What is still open}
+\fm The only failing gate on the last run is S1 temperature, and its reference is a modelling
+choice: 0.89497\,K reads 14.54\,\% high against the 1-D slab (fail), passes against a 3-D
+diffusion-Robin solve at 0.9759\,K (8.29\,\%), and fails at 18.03\,\% against the same 3-D
+solve with the trainer's own vertical Richardson damping (1.0918\,K); two defects no gate
+measures remain, a $+0.10$\,K / $+6$\,ppm empty-room drift and a $\sim$10$\times$ late-time
+ventilation deficit. \src{docs/EVAL_2026-12-28_SCALARS_V5_FULL_RUN.md}
+\dec Record the isotropic 3-D S1 reference as provenance and keep the gate unchanged; carry the
+two un-gated defects and the reference choice as open work; close them structurally, not with a
+weight.
+\feat
+\begin{itemize}
+  \item Next candidates, in order: the late-time ventilation path, the empty-room drift.
+  \item S4 passes at 25\,000 steps (min CO$_2$ 34.71\,ppm, min $T$ 0.2364\,K).
+  \item Parked-family residue: the wall term of families 01--13 was never shown to bind.
+\end{itemize}
+\resid
+\eqref{res:budget}, \eqref{res:exchange}, \eqref{res:flux}.
+\figs
+\begin{itemize}
+  \item S1 $\Delta T$ 0.89497\,K: 14.54\,\% high against the 1-D slab, 8.29\,\% low against 3-D 0.9759\,K \src{docs/EVAL_2026-12-28_SCALARS_V5_FULL_RUN.md}
+  \item $+0.10$\,K / $+6$\,ppm empty-room drift; $\sim$10$\times$ late-time ventilation deficit \src{docs/EVAL_2026-12-28_SCALARS_V5_FULL_RUN.md}
+\end{itemize}
+\end{event}
+
+\subsection{Gate catalogue}
+
+{\scriptsize
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}p{0.9cm}p{6.6cm}p{5.4cm}@{}}
+\toprule
+Gate & Meaning & Defined in \\
+\midrule
+\endfirsthead
+\toprule
+Gate & Meaning & Defined in \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+A1 & door outflow / window inflow (target 1.0); per-door shares & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A2 & sealed panes: mask 0 and speed 0 & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A3 & quiescent: maximum speed at $\mu = 0$ (target 0) & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A4 & divergence ratio $\overline{|\tilde{\nabla}\cdot\tilde{\mathbf u}|}/\overline{|\tilde{\mathbf u}|}$, dimensionless & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A5 & wall shear slope, log--log over $0.05 < d_{\mathrm{wall}} < 0.12$\,m (target 1.0) & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A6 & sensitivity mean / min when one inlet goes $\mu_k: 0.2 \to 1.0$ & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A7 & inlet fidelity: jet ratio mean / min at the six inlets & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A8 & door share and its spread across random $\mu$ & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A9 & door throughflow / imposed window inflow & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A10 & door discharge monotone in every parameter, worst slope & \src{docs/RANS_MODEL_SUMMARY.md} \\
+A11 & thermal bounds: maximum-principle violation, K & \src{training/train_rans_temperature.py} \\
+A12 & isothermal invariance: velocity drift and $\theta$ deviation & \src{training/train_rans_temperature.py} \\
+A13 & buoyancy: mean $w_{\mathrm{hot}} - w_{\mathrm{cold}}$ in the low-speed jet & \src{training/train_rans_temperature.py} \\
+A14 & thermal response: non-isothermal $\theta$ deviation, live gate & \src{training/train_rans_temperature.py} \\
+V1 & no penetration on the envelope & \src{scripts/equation_audit.py} \\
+V2 & no slip on the envelope & \src{scripts/equation_audit.py} \\
+V3 & window inlet velocity & \src{scripts/equation_audit.py} \\
+V4 & door outlet velocity & \src{scripts/equation_audit.py} \\
+V5 & the field is not a function of $x$ & \src{scripts/equation_audit.py} \\
+V6 & wall flux balance: the walls carry no air & \src{scripts/equation_audit.py} \\
+V7 & the field evolves in time, and is still with no air and no people & \src{scripts/equation_audit.py} \\
+S1 & closed-room reference error in CO$_2$, $W$, $T$ (parked: probe IC) & \src{training/train_scalars_pinn.py} \\
+S2 & flush monotonicity of CO$_2$ (parked: bulk equals probe mean) & \src{training/train_scalars_pinn.py} \\
+S3 & CO$_2$ budget against the box model & \src{scripts/equation_audit.py} \\
+S4 & people response: slopes over 0 / 10 / 20 / 40 & \src{scripts/equation_audit.py} \\
+S5 & temperature budget & \src{scripts/equation_audit.py} \\
+S6 & humidity budget; hard $t = 0$ anchor at 25 points & \src{training/train_scalars_pinn.py} \\
+S7 & progress-scenario bounds: CO$_2$ floor, $T$ floor, RH in [0, 100]\,\% & \src{training/train_scalars_pinn.py} \\
+\end{longtable}
+}
+
+\subsection{Source index}
+
+Every figure above carries the file it was read from. The report family is one file per run
+(\texttt{docs/EVAL\_<date>\_<run>.md}, 21 files between 2026-12-16 and 2026-12-28), supported by
+\texttt{docs/agents/TRAINING\_FAILURE\_MODES.md} for the failure catalogue of families 01--13,
+\texttt{docs/RANS\_MODEL\_SUMMARY.md} for the flow protocol and gates A1--A10,
+\texttt{docs/RANS\_MODEL\_AND\_TRAINING.md} for the superseded gated-net run,
+\texttt{docs/RANS\_EVAL\_i25996.md} for the SIGINT snapshot, \texttt{docs/build\_model\_docs.py}
+for the equation source, and \texttt{README.md} for the commands and the parked families.
+
