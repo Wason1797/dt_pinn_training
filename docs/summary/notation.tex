@@ -1,0 +1,194 @@
+\section{Scope, symbols and conventions}
+
+One room, 15.472 $\times$ 9.168 $\times$ 3.136\,m, driven by six window inlets on the
+$y = 8.836$\,m plane and relieved by two door outlets on the $y = 0.095$\,m plane, two panes
+(\texttt{window\_0}, \texttt{window\_7}) permanently sealed. Two protocol generations exist:
+the mesh-free families 01--13 that sample the room and train from point residuals, and the
+RANS protocols from 2026-12-11 onward that put the room on a voxel lattice and make the wall
+a hard mask. No measurement or CFD reference for this room exists in the repository, so every
+number quoted here is an internal-consistency or physics-limit check: a checkpoint that passes
+is internally consistent and admissible, not validated against the real room. Gates are
+labelled \texttt{A} (flow audit), \texttt{V} (envelope) and \texttt{S} (scalar budget); each
+figure is followed by the file it was read from. Quantities in the residuals are dimensionless
+unless stated, and the scalar pair is written CO$_2$ and $W$ (humidity ratio, kg/kg) while the
+RANS thermal protocol writes its temperature variable $\theta = (T - T_{\mathrm{ref}})/\Delta T$.
+
+\subsection{Geometry and reference scales}
+
+\begin{center}
+\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Quantity & Value & Source \\
+\midrule
+Room bounding box & 15.472 $\times$ 9.168 $\times$ 3.136\,m & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Room volume $V$ & 413.44\,m$^3$ (audit basis) & \src{docs/EVAL_2026-12-27_SCALARS_V4_FULL_RUN.md} \\
+Six window inlets & 1.7587\,m$^2$ each, 10.5522\,m$^2$ total & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Two door outlets & 2.1088\,m$^2$ each, 4.2176\,m$^2$ total & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Sealed panes & \texttt{window\_0}, \texttt{window\_7} & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Reference length $L_{\mathrm{ref}}$ & 7.7359\,m (half the long dimension) & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Reference speed $U_{\mathrm{ref}}$ & 12.5101\,m/s ($u_{\max} A_{\mathrm{in}}/A_{\mathrm{door}}$, $u_{\max}=5.0$) & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Reynolds number $\mathrm{Re}_0$ & $6.409\times 10^{6}$, $\nu = 1.51\times 10^{-5}$\,m$^2$/s & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Distance grid & 192 $\times$ 128 $\times$ 64 nodes, 1\,067\,194 fluid nodes & \src{docs/RANS_MODEL_SUMMARY.md} \\
+Time horizon & $t \in [0, 300]$\,s in windows $[0,15]$, $[15,75]$, $[75,300]$ & \src{docs/RANS_MODEL_SUMMARY.md} \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\subsection{Non-dimensionalisation and reference numbers}
+
+\begin{align}
+\tilde{x} &= (x - x_c)/L_{\mathrm{ref}}, \qquad
+\tilde{\mathbf{u}} = \mathbf{u}/U_{\mathrm{ref}}, \qquad
+\tilde{p} = p/(\rho U_{\mathrm{ref}}^2), \qquad \rho = 1.204\ \mathrm{kg/m^3}, \label{eq:nd}\\
+\tau &= \frac{t - t_{\mathrm{lo}}}{t_{\mathrm{hi}} - t_{\mathrm{lo}}}, \qquad
+\Delta\tau = \frac{(t_{\mathrm{hi}} - t_{\mathrm{lo}})\,U_{\mathrm{ref}}}{L_{\mathrm{ref}}}
+ = 24.26,\ 97.03,\ 363.86, \qquad
+\tilde{\nu}_{\mathrm{eff}} = \frac{1}{\mathrm{Re}_0} + \tilde{\nu}_t, \nonumber
+\end{align}
+with the mixing-length closure $\tilde{\nu}_t = 0.03874\,|\tilde{\mathbf
+u}|_\epsilon\, l_m/L_{\mathrm{ref}}$, $l_m = (H/10)\tanh(0.41\, d_{\mathrm{wall}}/(H/10))$,
+$H = 3.136$\,m, $\epsilon = 10^{-3}$, the strain rate
+$\tilde{S}_{ij} = \frac12(\partial_j\tilde{u}_i + \partial_i\tilde{u}_j)$ and the buoyancy
+number $\mathrm{Ri}_0 = g\beta\Delta T L_{\mathrm{ref}}/U_{\mathrm{ref}}^2 = 0.0488$
+\src{docs/build_model_docs.py}. The parked families work in physical units and scale every
+input column and every output channel with a recorded pair (see event E1).
+
+\subsection{Shared residuals}
+
+Every event below quotes these by tag; only the residual an event introduced is displayed
+inside the event.
+
+\begin{equation}\label{res:cont}\tag{R-C}
+\nabla\cdot\tilde{\mathbf{u}} \;=\; \frac{\partial \tilde{u}_j}{\partial \tilde{x}_j} = 0
+\end{equation}
+
+\begin{equation}\label{res:cont:floored}\tag{R-C$'$}
+r_{c} = \frac{\nabla\cdot\tilde{\mathbf{u}}}{\max\left(\mu_{\min},\, \bar{\mu}\right)},
+\qquad \bar{\mu} = \text{mean opening fraction of the sampled scenario}
+\end{equation}
+
+\begin{equation}\label{res:mom}\tag{R-M}
+\frac{1}{\Delta\tau}\frac{\partial \tilde{u}_i}{\partial \tau}
++ \tilde{u}_j \frac{\partial \tilde{u}_i}{\partial \tilde{x}_j}
++ \frac{1}{2}\tilde{u}_i \frac{\partial \tilde{u}_j}{\partial \tilde{x}_j}
++ \frac{\partial \tilde{p}}{\partial \tilde{x}_i}
+- 2 \frac{\partial \tilde{\nu}_{\mathrm{eff}}}{\partial \tilde{x}_j}\tilde{S}_{ij}
+- \tilde{\nu}_{\mathrm{eff}}\left(
+  \frac{\partial^2 \tilde{u}_i}{\partial \tilde{x}_j^2}
+  + \frac{\partial}{\partial \tilde{x}_i}\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j}\right)
+- \mathrm{Ri}_0 (\theta - \theta_{\mathrm{room}})\,\delta_{iz} = 0
+\end{equation}
+
+The first term is present in transient windows only; the buoyancy term is present from v6 and
+$\theta$ is detached from the graph from v12.
+
+\begin{equation}\label{res:energy}\tag{R-E}
+\tilde{u}_j \frac{\partial \theta}{\partial \tilde{x}_j}
++ \frac{1}{2}(\theta - \theta_{\mathrm{room}})\frac{\partial \tilde{u}_j}{\partial \tilde{x}_j}
+- \frac{\partial \tilde{\alpha}_{\mathrm{eff}}}{\partial \tilde{x}_j}
+  \frac{\partial \theta}{\partial \tilde{x}_j}
+- \tilde{\alpha}_{\mathrm{eff}} \frac{\partial^2 \theta}{\partial \tilde{x}_j^2} = 0,
+\qquad
+\tilde{\alpha}_{\mathrm{eff}} = \tilde{\alpha}_{\mathrm{lam}}
++ \frac{\tilde{\nu}_{t,\mathrm{en}}}{\mathrm{Pr}_{\mathrm{turb}}}
+\end{equation}
+with $\mathrm{Pr}_{\mathrm{lam}} = 0.71$, $\mathrm{Pr}_{\mathrm{turb}} = 0.85$ and
+$\epsilon_{\mathrm{en}} = 0.05,\,0.025,\,0.015$ over the three stages of the from-scratch run
+\src{docs/build_model_docs.py}.
+
+\begin{equation}\label{res:trans}\tag{R-T}
+\frac{\partial \hat{\phi}}{\partial \tau}
++ \frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}}\,\tilde{\mathbf{u}}\cdot\nabla\hat{\phi}
+- \frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2}\,
+  \nabla\cdot\left(\hat{\mathbf{D}}\nabla\hat{\phi}\right)
+= t_{\mathrm{ref}} \hat{S} + n_{\mathrm{people}} \hat{S}_{\mathrm{person}}, \quad
+t_{\mathrm{ref}} = 300\ \mathrm{s}
+\end{equation}
+The parked families train the same transport \emph{advectively} in physical units,
+$c_t + \mathbf{u}\cdot\nabla c - D\nabla^2 c - S = 0$: no $c\,\nabla\cdot\mathbf{u}$ term, one
+caller one form, no switch. The conservative form was tried and removed (event E4).
+
+\begin{equation}\label{res:exchange}\tag{R-V}
+-\frac{Q}{V}\left(\phi_{\mathrm{in}} - \phi\right), \qquad
+Q = \sum_k v_k A_k, \qquad \phi_{\mathrm{in}} = 420\ \mathrm{ppm\ (CO_2)}
+\end{equation}
+The exchange is multiplied by the window flow, so a sealed room exchanges nothing, and the
+inlet is the outside air, not the window sensor.
+
+\begin{equation}\label{res:wall}\tag{R-N}
+\tilde{\mathbf{u}} = \psi(\mu)\,\ell(x)\,\mathbf{u}_{\mathrm{raw}}, \qquad
+\ell(x) = \tanh\left(\frac{d_{\mathrm{wall}}}{0.12\ \mathrm{m}}\right), \qquad
+\psi(\mu) = \tanh\left(\frac{\sum_k \mu_k}{0.02}\right)
+\end{equation}
+This is the hard wall of the RANS protocol: a mask inside the forward pass. The parked
+families carry the same condition as a soft term, normalised by the same references the audit
+uses, $(\mathbf{u}\cdot\mathbf{n}/0.05 U_{\mathrm{int}})^2$ for no-penetration and
+$(\mathbf{u}_t/0.30 U_{\mathrm{int}})^2$ for no-slip, with $U_{\mathrm{int}}$ detached.
+
+\begin{equation}\label{res:flux}\tag{R-F}
+r_{\mathrm{flux}} = \left(\frac{Q_{\mathrm{net}}}{Q_{\mathrm{adm}}}\right)^2, \qquad
+Q_{\mathrm{adm}} = \sum_k A_k v_k \ \text{(floored at 0.05 m}^3\text{/s)}
+\end{equation}
+
+\begin{equation}\label{res:slab}\tag{R-S}
+Q_{\mathrm{slab}} = \frac{1}{q_{\mathrm{ref}}} \sum_{p} \int_{A_p} \mathbf{u}\cdot\mathbf{n}\,dA
+\qquad \text{over the throat planes}
+\end{equation}
+
+\begin{equation}\label{res:win}\tag{R-W}
+\tilde{\mathbf{u}}_{\mathrm{win}} = \frac{u_{\max}}{U_{\mathrm{ref}}}\,\mu_k\,
+\mathrm{frame}(x)\,\mathrm{ramp}(\tau)\,\mathbf{n}_{\mathrm{in}},
+\quad \mathrm{frame}(x) = \tanh\left(\frac{d_{\mathrm{edge}}}{0.05\ \mathrm{m}}\right),
+\quad \mathrm{ramp}(\tau) = \tanh(5\tau)
+\end{equation}
+and for the thermal head, $\theta_{\mathrm{win}} = \gamma_k \theta_{\mathrm{in}} +
+(1 - \gamma_k)\theta_{\mathrm{room}}$ with $\gamma_k = \tanh(\mu_k/0.004)\,\mathrm{frame}(x)$
+\src{docs/build_model_docs.py}.
+
+\begin{equation}\label{res:door}\tag{R-D}
+\tilde{p}\big|_{\mathrm{door}} = 0, \qquad
+\partial_n \tilde{\mathbf{u}}_t\big|_{\mathrm{door}} = 0 \ \text{(scaled)}
+\end{equation}
+The parked families instead derive the outlet from the inflow,
+$v_{\mathrm{door}} = Q_{\mathrm{window}}/A_{\mathrm{door}}$ with discharge coefficient 1.0.
+
+\begin{equation}\label{res:ic}\tag{R-I}
+\tilde{\mathbf{u}}^{(m+1)}(\tilde{x}, 0) = \mathrm{sg}\!\left[\tilde{\mathbf{u}}^{(m)}(\tilde{x}, \tau=1)\right]
+\end{equation}
+Window $m+1$ starts from the frozen field at the end of window $m$, never the live model; the
+parked families pin the nine probes at $t = 0$ to their own measured values.
+
+\begin{equation}\label{res:ramp}\tag{R-A}
+v_{\mathrm{target}} = \min(V, \varepsilon)
++ \left(V - \min(V, \varepsilon)\right)\tanh\left(\frac{3 t}{\tau_{\mathrm{ramp}}}\right),
+\qquad \varepsilon = 0.001\ \mathrm{m/s}, \quad \tau_{\mathrm{ramp}} = 0.05\ \mathrm{s}
+\end{equation}
+with the closed state drawn as an exact zero; $\tanh(3t/\tau)$ is 0 at $t = 0$ whatever
+$\tau$ is, so only the \emph{floor} can put flow in the first served frame
+\src{docs/agents/TRAINING_FAILURE_MODES.md}.
+
+\begin{equation}\label{res:budget}\tag{R-B}
+t_{\mathrm{ref}} \frac{d\langle\phi\rangle}{dt}
+= \frac{t_{\mathrm{ref}}}{V}\left(n_{\mathrm{people}} S_{\mathrm{person}}
++ Q_{\mathrm{in}}\left(\phi_{\mathrm{in}} - \langle\phi\rangle\right)
+- \mathrm{loss}_{\mathrm{wall}}\right)
+\end{equation}
+the well-mixed box model the scalar budget gates compare against, with per-person sources
+CO$_2$ 5.5 ppm\,m$^3$/s, heat 70\,W, H$_2$O 50\,g/h and $0 \le n_{\mathrm{people}} \le 40$
+\src{docs/build_model_docs.py}.
+
+\begin{equation}\label{res:ext}\tag{R-X}
+r_{\mathrm{ext}} = \left[\max\!\left(0,\, \phi_{\mathrm{lo}} - \phi\right)\right]^2
++ \left[\max\!\left(0,\, \phi - \phi_{\mathrm{hi}}\right)\right]^2
+\end{equation}
+the two-sided extremum hinge on the pooled bounds, with a linear term on the same hinge added
+in v5.
+
+\begin{equation}\label{res:psychro}\tag{R-P}
+W_{\mathrm{sat}}(T) = 0.622\,
+\frac{p_{\mathrm{sat}}(T)}{p_{\mathrm{atm}} - p_{\mathrm{sat}}(T)},
+\qquad T\ \text{detached from the graph}
+\end{equation}
+the psychrometric guard; a relative-humidity column without temperature is not a unique
+humidity ratio (50\,\% RH is 0.0060\,kg/kg at 17\,$^\circ$C and 0.0100 at 25\,$^\circ$C).
