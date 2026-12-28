@@ -173,6 +173,21 @@ def test_eval_scalars_script_writes_the_audit(tmp_path):
     assert not script.flow_fingerprint_matches({"flow": {"sha256": "x"}}, "y")
 
 
+def test_eval_geometry_falls_back_to_the_repo_when_the_recorded_dir_is_missing(tmp_path):
+    from dataclasses import replace
+
+    from training.train_scalars_pinn import load_scalar_checkpoint
+
+    script = _load_script("scripts/eval_scalars.py")
+    _, _, _, _, scalar_path, _ = _pair(tmp_path)
+    _, cfg, _, _ = load_scalar_checkpoint(scalar_path, device="cpu")
+    missing = replace(cfg, geometry_dir=Path("/nonexistent/geometries"))
+    geometry, grids, fluid = script.load_audit_scene(missing, scalar_path, "cpu")
+    assert geometry.bounds is not None
+    assert grids.mask is not None
+    assert bool(fluid.any())
+
+
 def test_inference_temperature_matches_predict_at_points(tmp_path):
     from dataclasses import replace
 

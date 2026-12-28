@@ -23,6 +23,7 @@ if str(_REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(_REPO_ROOT))
 
 from training.train_rans_temperature import (
+    GEOMETRY_DIR,
     FluidMask,
     assert_patch_is_open,
     build_grids,
@@ -48,8 +49,18 @@ def flow_fingerprint_matches(
     return str(flow_block.get("sha256", "")) == flow_fingerprint
 
 
+def resolve_geometry_dir(cfg) -> Path:
+    """``cfg.geometry_dir`` when it exists on this host, else the repo ``GEOMETRY_DIR``.
+
+    A checkpoint records the geometry path of the host that trained it; the STL geometry
+    is identical across hosts, so a missing directory is not an error.
+    """
+    geometry_dir = Path(cfg.geometry_dir)
+    return geometry_dir if geometry_dir.exists() else GEOMETRY_DIR
+
+
 def load_audit_scene(cfg, checkpoint_path: Path, device: str):
-    geometry = load_geometry(cfg.geometry_dir)
+    geometry = load_geometry(resolve_geometry_dir(cfg))
     cache = Path(checkpoint_path).parent / (
         f"distance_grids_v1_{cfg.grid_dims[0]}x{cfg.grid_dims[1]}x{cfg.grid_dims[2]}.npz"
     )
