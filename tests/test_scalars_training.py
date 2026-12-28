@@ -180,6 +180,16 @@ def test_sample_scenario_setup_row0_is_a_flat_empty_anchor():
     assert float(setup.coefficients[1, :, 1:].abs().max()) > 0.0
 
 
+def test_sample_bulk_tau_is_uniform():
+    from training.train_scalars_pinn import sample_bulk_tau
+
+    rng = np.random.default_rng(3)
+    draws = np.array([sample_bulk_tau(rng) for _ in range(20000)])
+    assert abs(float(draws.mean()) - 0.5) < 0.02
+    # a U^1.3 warp would sit at 0.435 and put only 15.8 % of draws above 0.8
+    assert float((draws > 0.8).mean()) > 0.17
+
+
 def test_make_scalar_batch_shapes_and_scenario_rows():
     from tests.scalars_support import smoke_room
     from training.train_scalars_pinn import (

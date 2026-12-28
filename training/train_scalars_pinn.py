@@ -1529,6 +1529,17 @@ class ScalarBatch:
     volume_m3: float  # fluid voxel count * cell volume
 
 
+def sample_bulk_tau(rng: np.random.Generator) -> float:
+    """Global-budget time, uniform U(0, 1).
+
+    The budget residual is strongest early (1e-2 at tau 0.025-0.125 against 7e-4 at tau 1.0
+    in the flush), so a U^1.3 warp spent 29 % of the draws below tau 0.2 and only 15.8 %
+    above 0.8. Uniform keeps the late-time equilibrium covered. One rng draw, so the
+    per-seed stream of every other sample is unchanged.
+    """
+    return float(rng.random())
+
+
 def make_scalar_batch(
     cfg: ScalarConfig,
     geometry: Geometry,
@@ -1545,7 +1556,8 @@ def make_scalar_batch(
 
     Interior split per scenario: 50 % ``sample_interior`` bulk/jet/door mix,
     35 % occupancy neighbourhood (2.5 sigma), 15 % RAR bank or uniform bulk.
-    Time is warped towards early transients: tau = U^1.3.
+    Time is warped towards early transients (tau = U^1.3) except the global-budget point,
+    which is uniform U(0, 1).
     """
     dev = torch.device(device)
     total = int(interior_points if interior_points is not None else cfg.points_interior)
@@ -1621,7 +1633,7 @@ def make_scalar_batch(
         walls[index] = wall_pool[w_pick]
         wall_norms[index] = wall_normal_pool[w_pick]
         walls_tau[index] = rng.random((cfg.points_walls, 1)) ** 1.3
-        tau_b = float(rng.random() ** 1.3)
+        tau_b = sample_bulk_tau(rng)
         bulk_tau[index, 0] = tau_b
         bulk[index] = sample_interior(
             cfg.global_bulk_points,
