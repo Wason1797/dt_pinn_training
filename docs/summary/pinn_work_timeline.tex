@@ -1,0 +1,44 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=2cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,longtable,array}
+\usepackage{enumitem}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\setlist[itemize]{topsep=2pt,itemsep=1pt,parsep=0pt,leftmargin=1.2em}
+\newcommand{\src}[1]{\textnormal{\footnotesize\texttt{#1}}}
+\newcommand{\fm}{\par\noindent\textbf{Failure mode.}\ }
+\newcommand{\dec}{\par\noindent\textbf{Decision.}\ }
+\newcommand{\feat}{\par\smallskip\noindent\textbf{Features.}}
+\newcommand{\resid}{\par\smallskip\noindent\textbf{Residuals.}\ }
+\newcommand{\figs}{\par\smallskip\noindent\textbf{Figures.}}
+\newenvironment{event}[3]{\par\bigskip\noindent\textbf{#1}\quad\textit{#2}\quad\textbf{#3}\par\smallskip}{}
+
+\title{Room PINN models: work timeline, September--December 2026}
+\author{}
+\date{}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+A chronological record of the physics-informed neural-network models trained for one room:
+the thirteen mesh-free families, the flow, thermal and coupled-scalar RANS protocols that
+followed them, the failure mode that ended each stage, the decision that answered it, the
+residuals each protocol trains, and the figures the reports measure. No measurement or CFD
+reference exists for this room in the repository; every number is an internal-consistency or
+physics-limit check.
+\end{abstract}
+
+\input{notation}
+\input{timeline}
+\input{sections/01_mesh_free}
+\input{sections/02_rans_flow}
+\input{sections/03_thermal_scalars}
+\input{sections/04_v9_v12}
+\input{sections/05_scalars_v5}
+\input{sections/06_open_work}
+
+\end{document}
