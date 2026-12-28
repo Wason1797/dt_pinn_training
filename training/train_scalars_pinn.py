@@ -1706,7 +1706,7 @@ def mean_square(values: torch.Tensor) -> torch.Tensor:
     return values.pow(2).mean()
 
 
-EXTREMUM_PENALTY_WEIGHT = 5.0
+EXTREMUM_PENALTY_WEIGHT = 2.0
 # The penalty is a linear + quadratic hinge, mean(u + u^2) with u = relu(floor - pred) / span,
 # so the restoring gradient stays constant down to zero violation instead of vanishing as 2u.
 # Measured on outputs/2026-12-26/scalars_v5_screen at 5 000 steps (progress scenario, audit
@@ -1715,6 +1715,11 @@ EXTREMUM_PENALTY_WEIGHT = 5.0
 # pde_h2o 0.073, pde_temp 0.024 (medians, steps 4 501-5 000); the pure square it replaces read
 # 2.09e-5 / 8.33e-5 / 3.43e-5 (0.01 % - 0.14 % of the same terms). At step 1 the field is
 # exactly phi0, so the hinge is 0 at initialisation.
+# Weight 2.0 (was 5.0): the 25 000-step run outputs/2026-12-27/scalars_v5_full cleared S7 with
+# an unused +7.27 ppm / +0.46 K cushion and a +0.47 K upward progress-temperature bias that
+# follows the hinge's floor repulsion; a Gaussian force balance on the measured spreads puts
+# the 5.0 S2 CO2 balance at 453.8 ppm against the measured 448.5. At 2.0 the hinge is still
+# ~180x the inert 1.0 square of the screen.
 
 
 def extremum_principle_penalty(

@@ -792,7 +792,7 @@ def test_extremum_principle_penalty_is_zero_at_tau0_and_flags_a_trough():
         extremum_principle_penalty,
     )
 
-    assert EXTREMUM_PENALTY_WEIGHT == 5.0
+    assert EXTREMUM_PENALTY_WEIGHT == 2.0
     phi0 = torch.tensor(
         [[850.0, 0.008, 21.0], [950.0, 0.012, 23.0]], dtype=torch.float64
     )
