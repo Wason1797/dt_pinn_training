@@ -1,0 +1,1375 @@
+\documentclass[11pt,a4paper]{article}
+\usepackage[margin=1.8cm]{geometry}
+\usepackage{amsmath,amssymb}
+\usepackage{booktabs,longtable,array}
+\usepackage{enumitem}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[hidelinks]{hyperref}
+
+\setlist[itemize]{topsep=2pt,itemsep=1pt,parsep=0pt,leftmargin=1.3em}
+\setlist[enumerate]{topsep=2pt,itemsep=1pt,parsep=0pt,leftmargin=1.5em}
+\setlength{\parindent}{0pt}
+\setlength{\parskip}{3pt}
+
+% Every display equation is set large, numbered and tagged.
+\newenvironment{EQ}[2]{\begin{equation}\large\tag{#1}\label{#2}}{\end{equation}}
+\newcommand{\ud}{\mathrm{d}}
+\newcommand{\src}[1]{{\footnotesize\path{#1}}}
+\newcommand{\dd}[1]{\partial_{#1}}
+\newcommand{\bU}{\tilde{\mathbf{u}}}
+\newcommand{\bX}{\tilde{\mathbf{x}}}
+\newcommand{\thetav}{\theta}
+
+\title{\textbf{Airflow, thermal and coupled-scalar PINN: equation catalogue}\\[4pt]
+\large the steady flow model \texttt{fourier\_mlp\_v12\_steady\_msrff} and the coupled scalar\\
+model \texttt{scalars\_rff\_mlp\_v5}, from the smallest building blocks to the loss}
+\author{}
+\date{2026-12-28}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+The equations of the two models that are in service: the steady airflow and temperature model
+\texttt{fourier\_mlp\_v12\_steady\_msrff} (\path{training/train_rans_temperature.py}) and the
+coupled CO$_2$/moisture/temperature model \texttt{scalars\_rff\_mlp\_v5}
+(\path{training/train_scalars_pinn.py}) that runs on the frozen flow of the first. The
+catalogue starts at the constants, builds the geometry, the lattice, the frozen flow and the
+gates, then the network, its derivatives, the residuals, the loss terms, the balancer and the
+schedule, and closes with the annexes: the room, the voxel fluid field and the wall mask.
+There is no measurement or CFD reference for this room in the repository; the models are
+data-free and every constant below is a definition, a geometry measurement or a derived scale,
+not a fitted parameter.
+\end{abstract}
+
+\tableofcontents
+
+\section{How to read this catalogue}
+
+Each quantity is defined once, at the place where it first appears, and is used
+thereafter without restatement. A symbol that appears inside a larger expression is expanded
+at that expression: the wall distance $d_{\mathrm{wall}}$ is written out as the capped
+trilinear distance, the gate $\psi$ as its $\tanh$, the thermal mixing fraction as its
+product over the six windows, so a term never stands for unexplained content.
+
+The order is the order in which the models are built: constants (Section~\ref{sec:constants}),
+symbols (Section~\ref{sec:symbols}), the room and its lattice, the non-dimensional maps, the
+network, the masks and gates, the derivatives, the residuals, the losses, the optimiser and
+schedule (Sections~\ref{sec:lattice}--\ref{sec:schedule}), then the scalar model
+(Section~\ref{sec:scalars}), then the annexes.
+
+Notation. An index $i,j,k\in\{x,y,z\}$ is a space direction; repeated indices are summed over
+$x,y,z$ and written as $\dd{j}$. A tilde marks a dimensionless quantity: $\bX$ is the position
+in units of $L_{\mathrm{ref}}$, $\bU$ the velocity in units of $U_{\mathrm{ref}}$, $\tilde p$ the
+pressure in units of $\rho U_{\mathrm{ref}}^2$. $t$ is physical time in seconds and $\tau=t/300$
+is the scalar time in $[0,1]$. The temperature is carried in two forms: a dimensionless
+$\thetav=(\mathrm{T}-10)/30$ in the flow model and the physical $T$ in $^\circ$C in the scalar
+model. $\phi$ is any one of the three scalar fields. In the scalar model the ceiling brackets
+$\langle\phi\rangle$ are the room mean of a field.
+
+Every equation is numbered and tagged; the tag is quoted in the text where the equation is
+used.
+
+\section{Constants}\label{sec:constants}
+
+\subsection{Physical constants}
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Symbol & Value & Unit & Meaning \\
+\midrule
+$\nu$ & $1.51\times10^{-5}$ & m$^2$/s & kinematic viscosity of air at 20\,$^\circ$C \\
+$\rho$ & 1.204 & kg/m$^3$ & air density \\
+$c_p$ & 1005 & J/(kg\,K) & specific heat of air at constant pressure \\
+$g$ & 9.81 & m/s$^2$ & gravitational acceleration \\
+$T_{\mathrm{ref}}$ & 298.15 & K & reference temperature for $\beta=1/T_{\mathrm{ref}}$ \\
+$p_{\mathrm{atm}}$ & 101325 & Pa & atmospheric pressure (scalars) \\
+$P_{\mathrm{atm}}$ & 1013.25 & hPa & atmospheric pressure in the Magnus formula (scalars) \\
+$R$ & 8.314462618 & J/(mol\,K) & universal gas constant \\
+$M_{\mathrm{H_2O}}$ & 0.018015 & kg/mol & molar mass of water \\
+$D_{\mathrm{CO_2}}$ & $1.60\times10^{-5}$ & m$^2$/s & molecular diffusivity of CO$_2$ \\
+$D_{\mathrm{H_2O}}$ & $2.42\times10^{-5}$ & m$^2$/s & molecular diffusivity of water vapour \\
+$\mathrm{Pr}_{\mathrm{lam}}$ & 0.71 & -- & laminar Prandtl number \\
+$\mathrm{Pr}_{\mathrm{turb}}$ & 0.85 & -- & turbulent Prandtl number of the energy equation \\
+$\mathrm{Sc}_{\mathrm{turb}}$ & 0.70 & -- & turbulent Schmidt number of CO$_2$ and water vapour \\
+$h_{\mathrm{wall}}$ & 4.0 & W/(m$^2$\,K) & convective heat-transfer coefficient of the walls \\
+$u_{\max}$ & 5.0 & m/s & largest mean speed one window may carry at $\mu_k=1$ \\
+$T_{\min}$, $T_{\max}$ & 10, 40 & $^\circ$C & temperature span of $\thetav$ and of the samplers \\
+$N_{\max}$ & 40 & -- & largest occupancy count \\
+$Q_{\mathrm{CO_2}}$ & 5.5 & ppm\,m$^3$/s & CO$_2$ source of one person \\
+$Q_{\mathrm{heat}}$ & 70 & W & sensible heat source of one person \\
+$Q_{\mathrm{H_2O}}$ & 50 & g/h & water-vapour source of one person \\
+\bottomrule
+\end{tabular}
+\end{center}
+The constants are the module-level names of \path{training/train_scalars_pinn.py} and
+\path{training/train_rans_temperature.py}; see also \src{docs/build_model_docs.py}.
+
+\subsection{Derived constants: the formula and the value}
+
+Every derived constant below is computed once from the two exports
+(\path{geometries/RoomVolume.stl}, \texttt{Windows.stl}, \texttt{Doors.stl}) and the physical
+constants above. The right column is the formula exactly as the trainer evaluates it.
+
+\begin{longtable}{@{}p{2.0cm}p{6.9cm}p{3.7cm}p{1.8cm}@{}}
+\toprule
+Symbol & Formula & Value & Unit \\
+\midrule
+\endhead
+$L_{\mathrm{ref}}$ & $\tfrac12\,(x_{\max}-x_{\min})$ of the room bounding box & 7.7359 & m \\
+$A_{\mathrm{in}}$ & $\sum_{k=1}^{6} A_k$ of the six active inlets, $1.7587$ each & 10.5522 & m$^2$ \\
+$A_{\mathrm{door}}$ & $\sum_{j=1}^{2} A_j$ of the two doors, $2.1088$ each & 4.2176 & m$^2$ \\
+$U_{\mathrm{ref}}$ & $u_{\max}\,A_{\mathrm{in}}/A_{\mathrm{door}}$ & 12.5101 & m/s \\
+$\mathrm{Re}_0$ & $U_{\mathrm{ref}}\,L_{\mathrm{ref}}/\nu$ & $6.4091\times10^{6}$ & -- \\
+$\beta$ & $1/T_{\mathrm{ref}}$ & $3.3540\times10^{-3}$ & K$^{-1}$ \\
+$\mathrm{Ri}_0$ & $g\,\beta\,(T_{\max}-T_{\min})\,L_{\mathrm{ref}}/U_{\mathrm{ref}}^2$ & 0.048791 & -- \\
+$\tilde\alpha_{\mathrm{lam}}$ & $\nu/(\mathrm{Pr}_{\mathrm{lam}}U_{\mathrm{ref}}L_{\mathrm{ref}}) = 1/(\mathrm{Re}_0\mathrm{Pr}_{\mathrm{lam}})$ & $2.197\times10^{-7}$ & -- \\
+$\alpha_{\mathrm{lam}}$ & $\nu/\mathrm{Pr}_{\mathrm{lam}}$ & $2.1268\times10^{-5}$ & m$^2$/s \\
+$x_{c}$ & $\tfrac12(\text{bounds low}+\text{bounds high})$ & $(7.794,\,4.571,\,1.563)$ & m \\
+$H$ & $z_{\max}-z_{\min}$ of the bounding box & 3.1358 & m \\
+$\tilde A_k$ & $A_k/L_{\mathrm{ref}}^2$, one aperture & 0.029388 & -- \\
+$q_{\mathrm{ref}}$ & $\dfrac{u_{\max}}{U_{\mathrm{ref}}}\sum_{k=1}^{6}\tilde A_k$ (six windows at $\mu=1$) & $7.0477\times10^{-2}$ & -- \\
+$h_x,h_y,h_z$ & $\dfrac{1+2\cdot0.05}{(\text{dims}_i-1)}\times\text{span}_i$, dims $(192,128,64)$ & $0.0891,\,0.0794,\,0.0548$ & m \\
+$V_{\mathrm{cell}}$ & $h_xh_yh_z$ & $3.8741\times10^{-4}$ & m$^3$ \\
+$N_{\mathrm{fluid}}$ & flood fill, 6-connected, $1\,067\,194$ of $1\,572\,864$ nodes & 1\,067\,194 & -- \\
+$V_{\mathrm{fluid}}$ & $N_{\mathrm{fluid}}\,V_{\mathrm{cell}}$ & 413.4378 & m$^3$ \\
+$\Delta C$ & CO$_2$ scale $1000$, with $C_{\mathrm{ref}}=420$ & 1000 & ppm \\
+$\Delta x$ & water-vapour scale $0.015$, with $x_{\mathrm{ref}}=0.010$ & 0.015 & -- \\
+$\Delta T$ & temperature scale $30$, with $T_{\min}=10$ & 30 & $^\circ$C \\
+$S_{\mathrm{CO_2}}$ & $Q_{\mathrm{CO_2}}$ & 5.5 & ppm\,m$^3$/s \\
+$S_{\mathrm{heat}}$ & $Q_{\mathrm{heat}}/(\rho c_p)$ & $5.785\times10^{-2}$ & K\,m$^3$/s \\
+$S_{\mathrm{H_2O}}$ & $\dfrac{Q_{\mathrm{H_2O}}/3600/1000}{M_{\mathrm{H_2O}}}\cdot\dfrac{RT_{\mathrm{ref}}}{p_{\mathrm{atm}}}$ & $1.886\times10^{-5}$ & m$^3$/s \\
+$\gamma_{\mathrm{wall}}$ & $h_{\mathrm{wall}}/(\rho c_p)$ & $3.3057\times10^{-3}$ & m/s \\
+$d_{\mathrm{occ}}(N)$ & $0.008\,(N/40)^{1/3}$ & $\le 0.008$ & m$^2$/s \\
+\bottomrule
+\end{longtable}
+\src{training/train_rans_temperature.py}, \src{training/train_scalars_pinn.py},
+\src{docs/RANS_MODEL_SUMMARY.md}.
+
+\subsection{Network, loss and schedule constants}
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Symbol & Value & Unit & Where it enters \\
+\midrule
+$n_f$ & 128 & -- & Fourier features of the flow, two bands of 64 \\
+$\sigma_1,\sigma_2$ & 1.0, 2.0 & -- & standard deviations of the two frequency bands \\
+$w$, $L$ & 320, 5 & -- & trunk width and number of layers (SiLU) \\
+$\text{encoded}$ & 262 & -- & $2n_f+6$: lift plus the six $\mu_k$ columns \\
+temperature head & $128\times128\times6$ & -- & two hidden layers, 6 window logits \\
+$b_z$ & $-4.0$ & -- & bias of the temperature logits at initialisation \\
+buoyancy head & $128\times128\times4$ & -- & three velocity corrections and one pressure \\
+parameters & 628\,622 & -- & trainable count, \texttt{fourier\_mlp\_v12} \\
+$\delta_{\mathrm{wall}}$ & 0.12 & m & hard no-slip layer thickness in $\ell(x)$ \\
+$\delta_{\mathrm{frame}}$ & 0.05 & m & frame taper of the window condition \\
+$\Delta_\psi$ & $4\times10^{-3}$ & -- & \texttt{QUIESCENT\_DELTA}, width of $\psi(\mu)$ \\
+$\Delta_{\mathrm{inlet}}$ & $10^{-3}$ & -- & \texttt{INLET\_MASK\_DELTA}, width of the shut-pane gate \\
+$\epsilon_u$ & $10^{-3}$ & -- & \texttt{EDDY\_EPS\_U}, speed floor of $\tilde\nu_t$ \\
+$\epsilon_{\mathrm{en}}$ & 0.05, 0.025, 0.015 & -- & energy speed floor, stages 1--3 \\
+$R_u$ & 5.0 & -- & \texttt{ENERGY\_TRANSPORT\_RATIO}, ref speed $=R_u\epsilon_{\mathrm{en}}$ \\
+$\kappa$ & 0.41 & -- & von K\'arm\'an constant of $l_m$ \\
+$C_\mu$ & 0.03874 & -- & mixing-length coefficient of $\tilde\nu_t$ \\
+$d_{\mathrm{scale}}$ & 0.05 & -- & \texttt{DOOR\_GRAD\_SCALE} of the door gradient \\
+$\mu_{\mathrm{ref}}$ & 0.5 & -- & reference opening of every divisor \\
+$F_{\min}$ & 0.012 & -- & floor of the momentum force scale \\
+$\mu_{\min}$ & 0.25 & -- & floor of the continuity divisor \\
+$\mu_{w,\min}$ & 0.10 & -- & floor of the window speed divisor \\
+$r_{\mathrm{flux}}$ & 0.08 & -- & floor of the flux and door-flux divisor \\
+$r_{\mathrm{slab}}$ & 0.15 & -- & floor of the slab-flux divisor \\
+$s_w$ & $(U_{\mathrm{ref}}/u_{\max})^2=6.2601$ & -- & \texttt{window\_scale} of $L_{\mathrm{windows}}$ \\
+$\alpha,\beta_{\mathrm{bal}}$ & 0.95, 0.99 & -- & ReLoBraLo blend and lookback probability \\
+$T_{\mathrm{bal}}$, $\epsilon_{\mathrm{bal}}$ & 1.0, $10^{-12}$ & -- & ratio temperature and denominator offset \\
+$L_{\mathrm{ref,bal}}$, $r_{\mathrm{cap}}$ & $10^{-4}$, 10 & -- & reference floor and ratio cap \\
+$K_{\mathrm{air}}$, $K_{\mathrm{th}}$ & 9, 3 & -- & terms per balancer group \\
+warm-up & 100 & steps & steps before the balancer starts \\
+lr stage 1, 2, 3 & $8\times10^{-4}$, $3\times10^{-4}$, $8\times10^{-5}$ & -- & cosine start, ending at 5\,\% \\
+steps & $3\times12\,000$ & -- & stages 1--3 from scratch \\
+fine-only & 16\,000, $10^{-4}\to1.5\times10^{-5}$ & -- & one polish stage \\
+$\text{batch}_\mu$ & 8 & -- & parameter vectors per step \\
+interior points & 8\,800 (coarse 5\,280) & -- & bulk/jet/door/edge $=3250/3500/2500/1000$ of 10\,250 \\
+per window / door & 6\,400 / 3\,200 & -- & rows of a step, over the 6 windows and 2 doors \\
+slab / walls / closed & 1\,024 / 1\,600 / 400 & -- & slab rows per plane per $\mu$, wall nodes, sealed rows \\
+\bottomrule
+\end{tabular}
+\end{center}
+\src{training/train_rans_temperature.py}.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llll@{}}
+\toprule
+Symbol & Value & Unit & Where it enters \\
+\midrule
+cond dim & 89 & -- & conditioning vector of the scalar model \\
+$n_{\mathrm{rff}}$ & 48 & -- & Fourier features, $\sigma=1.5$ on all three axes \\
+$w_s$, $L_s$ & 256, 4 & -- & scalar trunk width and gate layers \\
+input width & 186 & -- & $2n_{\mathrm{rff}}+1+89$ \\
+RFF scale & 1.5 & -- & isotropic standard deviation \\
+gate rates & 2.0, 30.0 & -- & $2+30Q^*$ in the time gate \\
+$\tau_0$ & 0.02 & -- & window start-up taper in $\tau$ \\
+ridge $\lambda$ & $10^{-6}$ & -- & scaled by $\mathrm{tr}(A^\top A)/12$ \\
+window basis & 0.6 & m & Gaussian width of the six inlet columns of $\Phi_0$ \\
+$\sigma_{xy}$, $\sigma_z$ & 0.35, 0.30 & m & occupancy spot kernel widths \\
+$\sigma_{\mathrm{blob}}$ & 0.6 & m & initial-field blob width \\
+$C_{\mathrm{buoy}}$ & 0.35 & -- & coefficient of the buoyancy speed \\
+$L_{\mathrm{buoy}}$ & 0.5 & m & length of the buoyancy speed \\
+$D_{\mathrm{occ,max}}$ & 0.008 & m$^2$/s & plume diffusivity floor at $N=40$ \\
+$S_{\mathrm{ref}}$ & 0.12 & -- & shut-room accumulation reference \\
+$S_{\mathrm{floor}}$ & 0.22 & -- & floor of the shut-room divisor \\
+$w_{\mathrm{ext}}$ & 2.0 & -- & weight of the extremum hinge \\
+floors & 0.5 / 0.75 / 0.5 / 1.75 & -- & pde / window / boundary / global \\
+stages & 5\,000 + 20\,000 & steps & warm-up, then refine with RAR \\
+stage 1 lr & $10^{-3}\to5\times10^{-4}$ & -- & ramp 2\,000 steps \\
+stage 2 lr & $5\times10^{-4}\to2.5\times10^{-5}$ & -- & cosine \\
+scenarios & 8 & -- & per step, rows 0--3 anchored \\
+interior / window / door & 8\,192 / 64 / 48 & -- & points per step (stage 1: 4\,096) \\
+walls / bulk / door patch & 256 / 128 / 24 & -- & global-budget sample sizes \\
+RAR & 1\,000 / 12\,000 / 0.15 & -- & cadence, pool, replaced fraction \\
+\bottomrule
+\end{tabular}
+\end{center}
+\src{training/train_scalars_pinn.py}.
+
+\section{Symbol catalogue}\label{sec:symbols}
+
+{\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}p{3.0cm}p{9.6cm}p{1.6cm}@{}}
+\toprule
+Symbol & Meaning & Unit \\
+\midrule
+\endhead
+\multicolumn{3}{@{}l}{\textit{space, time and fields}}\\
+$x,y,z$ & physical position in the room, metres & m \\
+$\bX=(x,y,z)$ & position in the basis of the bounding box, $x_c$ the box centre & -- \\
+$t$ & physical time of the room (scalar model horizon 0--300\,s) & s \\
+$\tau$ & scalar time $t/300\in[0,1]$ & -- \\
+$\bU$ & dimensionless velocity $\mathbf{u}/U_{\mathrm{ref}}$ & -- \\
+$\tilde p$ & dimensionless pressure $p/(\rho U_{\mathrm{ref}}^2)$ & -- \\
+$\thetav$ & dimensionless temperature $(T-10)/30\in[0,1]$ & -- \\
+$\thetav_{\mathrm{in}},\thetav_{\mathrm{room}}$ & inlet and room reference temperature, columns 9 and 10 & -- \\
+$\thetav_{\mathrm{room}}$ & also the wall temperature target of $L_{\mathrm{walls\_t}}$ & -- \\
+$T$ & physical temperature & $^\circ$C \\
+$C$ & dry-air CO$_2$ mole fraction & ppm \\
+$x_{\mathrm{H_2O}}$ & water-vapour mole fraction & -- \\
+$\phi$ & any of $(C,\,x_{\mathrm{H_2O}},\,T)$ & -- \\
+$\hat\phi$ & dimensionless scalar $(\phi-\phi_{\mathrm{ref}})/\Delta\phi$ & -- \\
+$\phi_0$ & initial field at $t=0$ (the 12-term basis $\Phi_0$) & physical \\
+$\langle\phi\rangle$ & room mean of $\phi$ over the bulk sample & physical \\
+$\phi_{\mathrm{in}}$ & outdoor value of $\phi$ entering an open window & physical \\
+\multicolumn{3}{@{}l}{\textit{room and lattice}}\\
+$L_{\mathrm{ref}},U_{\mathrm{ref}},\mathrm{Re}_0$ & length, speed and Reynolds reference (Section 2.2) & m, m/s, -- \\
+$\mathrm{Ri}_0$ & buoyancy number $g\beta\Delta T L_{\mathrm{ref}}/U_{\mathrm{ref}}^2$ & -- \\
+$\mu_k$ & opening fraction of window $k$, $k=1\dots6$ (0 shut, 1 open) & -- \\
+$\bar\mu$ & mean of $\mu_k$ over the six windows & -- \\
+$\mu_{\max}$ & largest $\mu_k$ of the row & -- \\
+$f_{\mathrm{open}}$ & fraction of the six windows with $\mu_k>0$ & -- \\
+$Q^*$ & area-weighted opening $\sum_k \mu_k A_k/\sum_k A_k$ & -- \\
+$N$ & occupancy count, $0\le N\le 40$ & -- \\
+$x_c$ & centre of the bounding box & m \\
+$h_i$ & lattice spacing along axis $i$ & m \\
+$d_{\mathrm{wall}}$ & distance to the nearest wall, capped (Eq.~\ref{eq:dwall}) & m \\
+$\ell(\bX)$ & hard wall mask $\tanh(d_{\mathrm{wall}}/\delta_{\mathrm{wall}})$ & -- \\
+$\psi(\mu)$ & quiescent gate $\tanh(\sum_k\mu_k/\Delta_\psi)$ & -- \\
+$g_k(\mu)$ & shut-pane gate $\tanh(\mu_k/\Delta_{\mathrm{inlet}})$ & -- \\
+$\mathrm{frame}(x)$ & frame taper $\tanh(d_{\mathrm{edge}}/\delta_{\mathrm{frame}})$ & -- \\
+$d_{\mathrm{edge}}$ & in-plane distance to the nearest aperture edge & m \\
+$A_k,\tilde A_k$ & aperture area and $A_k/L_{\mathrm{ref}}^2$ & m$^2$, -- \\
+$q_{\mathrm{in}}$ & imposed inflow $\sum_k \tfrac{u_{\max}}{U_{\mathrm{ref}}}\mu_kc_k\tilde A_k$ & -- \\
+$q_{\mathrm{ref}}$ & the same sum at $\mu_k=1$ & -- \\
+$l_m$ & mixing length $(H/10)\tanh(0.41\,d_{\mathrm{wall}}/(H/10))$ & m \\
+$\tilde\nu_t$ & dimensionless eddy viscosity (Eq.~\ref{eq:nut}) & -- \\
+$\tilde\nu_{\mathrm{eff}}$ & $1/\mathrm{Re}_0+\tilde\nu_t$, momentum closure & -- \\
+$\tilde\alpha_{\mathrm{eff}}$ & thermal diffusivity closure (Eq.~\ref{eq:alpha}) & -- \\
+$\tilde S_{ij}$ & strain rate $\tfrac12(\dd{j}\tilde u_i+\dd{i}\tilde u_j)$ & -- \\
+\multicolumn{3}{@{}l}{\textit{network}}\\
+$\Phi$ & feature map: lift, $\mu$, $\thetav$ (Eq.~\ref{eq:lift}) & -- \\
+$\Omega$ & fixed frequency buffer of the lift & -- \\
+$h$ & trunk hidden state (5 layers, width 320, SiLU) & -- \\
+$\mathbf{u}_{\mathrm{raw}},p_{\mathrm{raw}}$ & velocity and pressure heads of the trunk & -- \\
+$z_k$ & temperature logits, one per window & -- \\
+$m$ & thermal mixing fraction (Eq.~\ref{eq:mix}) & -- \\
+$\mathbf{b}_u,b_p$ & buoyancy head: velocity correction and pressure term & -- \\
+$\mathrm{cond}$ & conditioning vector of the scalar model, 89 columns & -- \\
+$u_g,v_g$ & modified-MLP gates of the scalar trunk & -- \\
+$\Delta_{\mathrm{net}}$ & scalar head output before scaling, physical units & physical \\
+$\Delta\phi$ & field scale: $1000$\,ppm, $0.015$, $30$\,K/$^\circ$C & physical \\
+$G(\tau)$ & scalar time gate $1-\mathrm{e}^{-(2+30Q^*)\tau}$ & -- \\
+\multicolumn{3}{@{}l}{\textit{residuals, losses, weights}}\\
+$R_c,R_m,R_e$ & continuity, momentum, energy residuals & -- \\
+$R_i^{\mathrm{win}}$ & window velocity residual, three components & -- \\
+$R^{\mathrm{win}}_t$ & window temperature residual & -- \\
+$R^{\mathrm{door}}$ & door residual: gauge, three gradients, one thermal gradient & -- \\
+$R^{\mathrm{flux}},R^{\mathrm{door}}_q,R^{\mathrm{slab}}$ & global flux, door throughflow, slab flux & -- \\
+$R^{\mathrm{wall}}_t$ & wall thermal residual $\thetav-\thetav_{\mathrm{room}}$ & -- \\
+$R^{\mathrm{seal}}$ & sealed-pane velocity (zero target) & -- \\
+$L_k$ & loss term $k$: mean square of its residual & -- \\
+$w_k$ & balancer weight of term $k$ & -- \\
+$\lambda_s$ & scale divisor of a residual ($s\in$ force, continuity, window, mass, energy) & -- \\
+$L$ & weighted total $\sum_k w_kL_k$ & -- \\
+\multicolumn{3}{@{}l}{\textit{scalar model specifics}}\\
+$\rho_{\mathrm{occ}}(\bX,N)$ & occupancy spot density (Eq.~\ref{eq:occ}) & m$^{-3}$ \\
+$D_\parallel,D_z$ & parallel and vertical effective diffusivity & m$^2$/s \\
+$\mathrm{Ri}$ & gradient Richardson number (Eq.~\ref{eq:ri}) & -- \\
+$w_b$ & buoyancy velocity (Eq.~\ref{eq:wb}) & m/s \\
+$V$ & room volume of the budget, 413.44 & m$^3$ \\
+$A_{\mathrm{wall}}$ & interior wall area of the budget & m$^2$ \\
+$\tau_w$ & wall/room temperature the Robin condition relaxes to & $^\circ$C \\
+$S_{\mathrm{acc}}$ & shut-room accumulation divisor (Eq.~\ref{eq:acc}) & -- \\
+$h(u)$ & hinge $u+u^2$ of the extremum penalty & -- \\
+\multicolumn{3}{@{}l}{\textit{gates}}\\
+A1--A14 & airflow and thermal audit gates (Section~\ref{sec:gates}) & -- \\
+S1--S7 & scalar audit gates (Section~\ref{sec:gates}) & -- \\
+\bottomrule
+\end{longtable}
+}
+\section{The room, the lattice and the fluid domain}\label{sec:lattice}
+
+\subsection{The geometry}
+
+The room is exported as four STL bodies: \texttt{RoomVolume.stl} (the bounding shell),
+\texttt{RoomVolume\_Walls.stl}, \texttt{Windows.stl} (eight panes) and \texttt{Doors.stl} (two
+doors). The two outermost panes are the permanently sealed ends and are kept by name. The
+bounding box is $15.472\times9.168\times3.136$\,m, the centre $x_c=(7.7935,4.5711,1.5632)$\,m.
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llllll@{}}
+\toprule
+Patch & Kind & Axis & Plane (m) & Centre (m) & Area (m$^2$) \\
+\midrule
+window\_0 & sealed pane & $y$ & 8.836 & $(2.397,\,8.836,\,1.591)$ & 1.7587 \\
+window\_1 & inlet & $y$ & 8.836 & $(4.412,\,8.836,\,1.591)$ & 1.7587 \\
+window\_2 & inlet & $y$ & 8.836 & $(5.095,\,8.836,\,1.591)$ & 1.7587 \\
+window\_3 & inlet & $y$ & 8.836 & $(7.793,\,8.836,\,1.591)$ & 1.7587 \\
+window\_4 & inlet & $y$ & 8.836 & $(9.808,\,8.836,\,1.591)$ & 1.7587 \\
+window\_5 & inlet & $y$ & 8.836 & $(10.499,\,8.836,\,1.591)$ & 1.7587 \\
+window\_6 & inlet & $y$ & 8.836 & $(13.197,\,8.836,\,1.591)$ & 1.7587 \\
+window\_7 & sealed pane & $y$ & 8.836 & $(15.212,\,8.836,\,1.591)$ & 1.7587 \\
+door\_0 & outlet & $y$ & 0.0946 & $(2.123,\,0.095,\,1.057)$ & 2.1088 \\
+door\_1 & outlet & $y$ & 0.0946 & $(12.851,\,0.095,\,1.057)$ & 2.1088 \\
+\bottomrule
+\end{tabular}
+\end{center}
+Every inlet has the inward unit normal $\mathbf{n}_{\mathrm{in}}=(0,-1,0)$; every door has the
+outward normal $\mathbf{n}_{\mathrm{out}}=(0,-1,0)$. The flow therefore runs in $-y$: six
+inlets at $y=8.836$\,m to two doors at $y=0.0946$\,m. Annex~\ref{ann:figures} draws the box,
+the openings and the 40 occupancy spots.
+
+\subsection{The voxel lattice}
+
+The lattice is a regular grid of $\text{dims}=(192,128,64)$ nodes on the bounding box grown by
+5\,\% of its span on each side. With $\text{span}_i$ the bounding-box extent along axis $i$:
+
+\begin{EQ}{L-1}{eq:spacing}
+h_i=\frac{(1+2\cdot0.05)\,\text{span}_i}{\text{dims}_i-1},\qquad
+\text{lo}_i=b^{\mathrm{lo}}_i-0.05\,\text{span}_i,
+\end{EQ}
+giving $h=(0.089104,\,0.079410,\,0.054751)$\,m, origin $(-0.7160,\,-0.4714,\,-0.1614)$\,m and
+$1\,572\,864$ nodes. Two scalar fields live on the nodes: the \emph{domain} distance (envelope
+intact) and the \emph{mask} distance (envelope cut at every aperture). The domain grid is not
+smoothed; the mask grid is blurred by one voxel of Gaussian smoothing and re-clamped to zero
+where its raw value is below half the largest spacing:
+\begin{equation}
+d^{\mathrm{mask}}\leftarrow \mathrm{gauss}_1\!\left(|d_{\mathrm{raw}}|\right),\qquad
+d^{\mathrm{mask}}=0\ \text{where}\ |d_{\mathrm{raw}}|<0.5\max_i h_i .
+\end{equation}
+
+\subsection{The fluid domain}
+
+Let $P=\{n:d^{\mathrm{domain}}(n)>0.5\max_i h_i\}$ be the set of passable nodes. The fluid set
+is the union of the 6-connected components of $P$ that contain a seed: the room centre and each
+opening centre stepped $0.3$\,m along $\mathbf{n}_{\mathrm{in}}$. No erosion and no dilation is
+applied. The result is
+\begin{equation}
+N_{\mathrm{fluid}}=1\,067\,194\ \text{nodes},\qquad
+V_{\mathrm{fluid}}=N_{\mathrm{fluid}}\,\prod_i h_i=413.4378\ \mathrm{m^3}
+\quad (67.85\ \%\ \text{of the lattice}).
+\end{equation}
+A fill that reaches the bounding-box boundary raises an error: it means the envelope leaked.
+
+\subsection{The wall distance and its three caps}\label{sec:dwall}
+
+The sampled distance $d_{\mathrm{tri}}$ is the trilinear interpolation of the mask grid,
+$d^{\mathrm{mask}}$, at the physical query point $x=x_c+L_{\mathrm{ref}}\bX$. Three exact caps
+replace it where the lattice cannot hold the geometry:
+
+\begin{enumerate}
+\item the two sealed panes (degenerate boxes, the aperture collapsed onto its plane);
+\item the six inlets, gated by their opening fraction;
+\item nothing else.
+\end{enumerate}
+For a point $x$ and a degenerate box $[l_k,r_k]$ the point-to-box distance is
+\begin{equation}
+d_{\mathrm{rect}}(x;k)=\Big\|\max\!\big(l_k,\min(x,r_k)\big)-x\Big\|_2 ,
+\qquad
+g_k(\mu_k)=\tanh\!\left(\frac{\mu_k}{\Delta_{\mathrm{inlet}}}\right)\in[0,1],
+\end{equation}
+so $g_k=0$ for a shut window and $g_k=1$ (in float32) for $\mu_k\ge0.01$. The wall distance is
+\begin{EQ}{D-1}{eq:dwall}
+\begin{aligned}
+d_{\mathrm{wall}}(x,\mu)=\min\Big[&d_{\mathrm{tri}}(x),\
+\min_{p\in\mathrm{sealed}} d_{\mathrm{rect}}(x;p),\\
+&\min_{k=1..6}\Big(\big(1-g_k(\mu_k)\big)\,d_{\mathrm{rect}}(x;k)
++g_k(\mu_k)\,d_{\mathrm{tri}}(x)\Big)\Big].
+\end{aligned}
+\end{EQ}
+The blend $(1-g_k)d_{\mathrm{rect}}+g_kd_{\mathrm{tri}}$ is the shut-inlet wall cap: a shut
+window becomes a wall of its own aperture (its mask is exactly zero there) and an open window
+is not capped at all. At $g_k=1$ the cap equals the trilinear distance, so the cap never
+changes the plane where the two meet.
+
+\subsection{The four gates}
+
+\begin{EQ}{G-1}{eq:ell}
+\ell(\bX)=\tanh\!\left(\frac{d_{\mathrm{wall}}(x,\mu)}{\delta_{\mathrm{wall}}}\right),
+\qquad \delta_{\mathrm{wall}}=0.12\ \mathrm{m},
+\qquad
+\psi(\mu)=\tanh\!\left(\frac{1}{\Delta_\psi}\sum_{k=1}^{6}\mu_k\right),\ \Delta_\psi=4\times10^{-3}.
+\end{EQ}
+$\ell$ is the hard wall: it is $\ell=0$ on the wall and $\to1$ in the core, and it is
+multiplied into the velocity, so the no-slip condition is structural. $\psi$ is the quiescent
+gate: $\psi(\mu=0)=0$ exactly, so a room with every window shut has $\bU=0$ identically, and
+$\psi(0.01,0,\dots)=0.987$ at the weakest single-window draw. The frame taper of an aperture is
+\begin{equation}
+\mathrm{frame}(x)=\tanh\!\left(\frac{d_{\mathrm{edge}}(x)}{\delta_{\mathrm{frame}}}\right),
+\qquad \delta_{\mathrm{frame}}=0.05\ \mathrm{m},
+\end{equation}
+where $d_{\mathrm{edge}}$ is the in-plane distance from $x$ to the nearest edge of that
+aperture's rectangle (the minimum over the two in-plane axes).
+
+\section{The input vector and the non-dimensional map}\label{sec:features}
+
+\subsection{The eleven columns}
+
+Both networks of the flow family and the scalar family's flow queries read the same row
+\begin{equation}
+\mathbf{F}=\big(\tilde x,\tilde y,\tilde z,\ \mu_1,\dots,\mu_6,\ \thetav_{\mathrm{in}},\
+\thetav_{\mathrm{room}}\big)\in\mathbb{R}^{11},
+\end{equation}
+built once, in metres, from the query point $x$ and the scenario's eight parameters:
+\begin{EQ}{F-1}{eq:features}
+\mathbf{F}=\left[\frac{x-x_c}{L_{\mathrm{ref}}},\ \mu_1,\dots,\mu_6,\
+\frac{T_{\mathrm{in}}-10}{30},\ \frac{T_{\mathrm{room}}-10}{30}\right],
+\qquad
+T=T_{\min}+\Delta T\,\thetav = 10+30\,\thetav .
+\end{EQ}
+The spatial columns come first (they are the only ones the lift sees), then the six openings,
+then the two temperatures. The airflow trunk never sees temperature; the lift is applied to
+space only, so $\mu$ and $\thetav$ enter the network linearly.
+
+\subsection{Dimensionless quantities the residuals use}
+
+\begin{equation}
+\bU=\frac{\mathbf{u}}{U_{\mathrm{ref}}},\qquad
+\tilde p=\frac{p}{\rho U_{\mathrm{ref}}^2},\qquad
+\bX\text{ as in Eq.~\ref{eq:features}},\qquad
+\dd{j}\equiv\frac{\partial}{\partial\tilde x_j}.
+\end{equation}
+The derivative leaf of every residual is $\bX$, not metres: differentiating in metres scales
+advection by $L_{\mathrm{ref}}$ and diffusion by $L_{\mathrm{ref}}^2$. The flux residuals use
+areas divided by $L_{\mathrm{ref}}^2$ ($\tilde A_k=A_k/L_{\mathrm{ref}}^2=0.029388$) and
+velocities divided by $U_{\mathrm{ref}}$, so every residual is dimensionless.
+
+\section{The airflow and thermal network}\label{sec:network}
+
+The model is $\mathcal{N}:\mathbb{R}^{11}\to\mathbb{R}^{5}$,
+$(\tilde u,\tilde v,\tilde w,\tilde p,\thetav)=\mathcal{N}(\mathbf{F})$, with
+$628\,622$ trainable parameters.
+
+\subsection{The Fourier lift}
+
+A fixed, non-trainable frequency matrix $\Omega\in\mathbb{R}^{3\times128}$ has 64 columns per
+band: columns 1--64 are drawn $\mathcal{N}(0,\sigma_1^2)$ and columns 65--128
+$\mathcal{N}(0,\sigma_2^2)$ per component, with $\sigma_1=1.0$, $\sigma_2=2.0$, seed 0. The
+encoding of a row is
+\begin{EQ}{N-1}{eq:lift}
+\mathbf{e}(\mathbf{F})=
+\Big[\sin\!\big(2\pi\,\bX\Omega\big),\ \cos\!\big(2\pi\,\bX\Omega\big),\
+\mu_1,\dots,\mu_6\Big]\in\mathbb{R}^{262},
+\end{EQ}
+i.e. $2n_f=256$ lifted spatial features and the six raw openings. $\Omega$ is a buffer of the
+state dict, so a checkpoint rebuilds it exactly.
+
+\subsection{The trunk}
+
+Let $W_1\in\mathbb{R}^{320\times262}$, $b_1\in\mathbb{R}^{320}$ and, for $\ell=2\dots5$,
+$W_\ell\in\mathbb{R}^{320\times320}$:
+\begin{equation}
+\mathbf{h}_1=\mathrm{SiLU}(W_1\mathbf{e}+b_1),\qquad
+\mathbf{h}_\ell=\mathrm{SiLU}(W_\ell\mathbf{h}_{\ell-1}+b_\ell),\qquad \ell=2,\dots,5 .
+\end{equation}
+SiLU is $s(a)=a\,\sigma(a)$ with $\sigma$ the logistic function. The trunk width is 320 and the
+depth five layers, from the run default.
+
+\subsection{The four heads}
+
+\paragraph{Velocity head.} $\mathbf{u}_{\mathrm{raw}}=\mathbf{V}\mathbf{h}_5$ with
+$\mathbf{V}\in\mathbb{R}^{3\times320}$ (the default PyTorch initialisation).
+
+\paragraph{Pressure head.} A two-layer head on $\mathbf{h}_5$:
+\begin{equation}
+p_{\mathrm{raw}}=\mathbf{p}_2\,\mathrm{SiLU}(\mathbf{p}_1\mathbf{h}_5+\mathbf{b}_{p1})+b_{p2},
+\qquad \mathbf{p}_1\in\mathbb{R}^{64\times320}.
+\end{equation}
+
+\paragraph{Temperature head.} Decoupled from the trunk: it reads the encoding itself,
+\begin{equation}
+\mathbf{t}_0=\big[\mathbf{e},\ \thetav_{\mathrm{in}},\ \thetav_{\mathrm{room}},\
+g_1,\dots,g_6\big]\in\mathbb{R}^{270},\qquad g_k=\tanh\!\left(\mu_k/\Delta_{\mathrm{inlet}}\right),
+\end{equation}
+through two width-128 SiLU layers to six logits:
+\begin{equation}
+\mathbf{z}=\mathbf{T}_3\,\mathrm{SiLU}\big(\mathbf{T}_2\,\mathrm{SiLU}(\mathbf{T}_1\mathbf{t}_0
++\mathbf{b}_{t1})+\mathbf{b}_{t2}\big)+b_{t3}\in\mathbb{R}^{6},
+\end{equation}
+with $\mathbf{T}_3$ zero-initialised and $b_{t3}=-4.0$, so at step 0
+$\sigma(z_k)=\sigma(-4)=0.0180$ per window: the all-open mixing fraction starts at
+$1-(1-0.0180)^6=0.1032$ and a single open window at $0.0180$.
+
+\paragraph{Buoyancy head.} It reads the first trunk layer, the eight parameters, the six shut
+gates and the detached mixing fraction,
+\begin{equation}
+\mathbf{b}=\mathbf{B}_3\,\mathrm{SiLU}\big(\mathbf{B}_2\,\mathrm{SiLU}(
+\mathbf{B}_1[\mathbf{h}_1,\mathbf{F}_{4:11},g_1,\dots,g_6,m_{\mathrm{detached}}])
++\cdots\big)\in\mathbb{R}^{4},
+\end{equation}
+with the last layer zero-initialised. Its first three outputs are a velocity correction
+$\mathbf{b}_u$, its fourth a pressure perturbation $b_p$.
+
+\subsection{The thermal mixing fraction and the temperature}
+
+The six logits are combined multiplicatively: the event ``channel $k$ mixes'' has probability
+$g_k\sigma(z_k)$, and the room's fraction of inlet air is the probability that at least one
+mixes,
+\begin{EQ}{N-2}{eq:mix}
+m(\mathbf{F})=\psi(\mu)\left[1-\prod_{k=1}^{6}\Big(1-g_k\,\sigma(z_k)\Big)\right]\in[0,1],
+\qquad
+\thetav=\thetav_{\mathrm{room}}+\big(\thetav_{\mathrm{in}}-\thetav_{\mathrm{room}}\big)\,m .
+\end{EQ}
+A shut window has $g_k=0$ and contributes exactly zero, whatever its logit; the product is a
+probability, so $0\le m\le1$ by construction and the bounds gate A11 and the isothermal
+invariance A12 hold exactly. All windows shut gives $m=\psi(0)(\cdots)=0$ and
+$\thetav=\thetav_{\mathrm{room}}$.
+
+\subsection{The velocity and the pressure}
+
+Let $\Delta\thetav_{\mathrm{in}}=\thetav_{\mathrm{in}}-\thetav_{\mathrm{room}}$.
+\begin{EQ}{N-3}{eq:ansatz}
+\bU=\psi(\mu)\,\ell(x)\Big[\mathbf{u}_{\mathrm{raw}}(\mathbf{h}_5)
++\Delta\thetav_{\mathrm{in}}\,\mathbf{b}_u\Big],
+\qquad
+\tilde p=p_{\mathrm{raw}}(\mathbf{h}_5)+\psi(\mu)\,\Delta\thetav_{\mathrm{in}}\,b_p .
+\end{EQ}
+$\psi\ell$ is the ansatz of v7 carried into v12: the gate makes a shut room exactly still, the
+mask makes the wall no-slip, and every buoyancy contribution is proportional to
+$\Delta\thetav_{\mathrm{in}}$, so an isothermal scenario has no buoyancy at all. The pressure
+is gated by $\psi$ but not by $\ell$, and the temperature $\thetav$ is not masked: it is
+$\thetav_{\mathrm{room}}$ exactly at a shut room by Eq.~\ref{eq:mix}.
+
+\section{Derivatives and closures}\label{sec:derivatives}
+
+All derivatives are taken with respect to the leaf $\bX$ and kept in the graph.
+
+\subsection{Jacobian, Laplacian, divergence}
+
+\begin{EQ}{D-2}{eq:jac}
+J_{ij}=\frac{\partial \tilde u_i}{\partial \tilde x_j}\ (3\ \text{backward passes}),\qquad
+L_i=\sum_{j=1}^{3}\frac{\partial^2\tilde u_i}{\partial \tilde x_j^2}\ (9\ \text{passes}),\qquad
+R_c=J_{ii}=\nabla\cdot\bU .
+\end{EQ}
+The gradient of the divergence, $\partial_i R_c=\sum_j\partial_jJ_{ij}$, falls out of the nine
+Laplacian passes at no extra cost, and the strain rate is symmetric:
+\begin{equation}
+\tilde S_{ij}=\tfrac12\big(J_{ij}+J_{ji}\big)=
+\tfrac12\left(\frac{\partial \tilde u_i}{\partial \tilde x_j}
++\frac{\partial \tilde u_j}{\partial \tilde x_i}\right).
+\end{equation}
+The temperature has its own first and second derivatives,
+$\dd{j}\thetav$ (one pass) and $\nabla^2\thetav=\sum_j\partial_j^2\thetav$ (three passes). A
+full interior step holds
+$3+9+1+1+3+1=18$ backward passes plus one detached pass for $\partial_j\tilde\alpha_{\mathrm{eff}}$.
+
+\subsection{The mixing length and the eddy viscosity}
+
+\begin{EQ}{D-3}{eq:nut}
+l_m(d_{\mathrm{wall}})=\frac{H}{10}\tanh\!\left(\frac{0.41\,d_{\mathrm{wall}}}{H/10}\right),
+\qquad
+\tilde\nu_t=\underbrace{0.03874}_{C_\mu}\,
+\sqrt{|\bU|^2+\epsilon_u^2}\ \frac{l_m}{L_{\mathrm{ref}}},
+\qquad \epsilon_u=10^{-3}.
+\end{EQ}
+This is the Chen--Xu closure: $l_m\to0$ on a wall, so $\tilde\nu_t\to0$ there, and the
+$\epsilon_u$ floor keeps the speed gradient finite at exactly zero velocity. The momentum
+equation is evaluated with $\epsilon_u=10^{-3}$ throughout.
+
+\subsection{The two effective diffusivities}
+
+Let $\nu_0=\max(1/\mathrm{Re}_0,\ \nu_{\mathrm{floor}})$ (the floor is zero unless a stage asks for a
+continuation) and let $\epsilon_{\mathrm{en}}$ be the stage's energy speed floor
+(0.05, 0.025, 0.015 for stages 1--3; 0.02 the reference value):
+\begin{EQ}{D-4}{eq:alpha}
+\tilde\nu_{\mathrm{eff}}=\nu_0+\tilde\nu_t(\epsilon_u),
+\qquad
+\tilde\alpha_{\mathrm{eff}}=\frac{\nu_0}{\mathrm{Pr}_{\mathrm{lam}}}
++\frac{\tilde\nu_t(\epsilon_{\mathrm{en}})}{\mathrm{Pr}_{\mathrm{turb}}} ,
+\qquad
+\tilde\nu_t(\epsilon)=\sqrt{|\bU|^2+\epsilon^2}\,\frac{0.03874\,l_m}{L_{\mathrm{ref}}} .
+\end{EQ}
+The two diffusivities differ only through $\epsilon_u$ and $\epsilon_{\mathrm{en}}$ and the
+Prandtl numbers: a stagnant pocket ($|\bU|=0$) has
+$\tilde\nu_t(\epsilon_{\mathrm{en}})=C_\mu\epsilon_{\mathrm{en}}l_m/L_{\mathrm{ref}}$, which is
+$20\times$ larger at $\epsilon_{\mathrm{en}}=0.02$ than the momentum closure's
+$\epsilon_u=10^{-3}$, so the energy equation relaxes a stalled pocket while the momentum
+equation keeps its sharp wall layer. $\mathrm{Pr}_{\mathrm{lam}}=0.71$,
+$\mathrm{Pr}_{\mathrm{turb}}=0.85$.
+
+\section{The residuals of the flow and thermal model}\label{sec:residuals}
+
+\subsection{Continuity}
+
+\begin{EQ}{R-C}{eq:rc}
+R_c=\frac{\partial \tilde u}{\partial \tilde x}+\frac{\partial \tilde v}{\partial \tilde y}
++\frac{\partial \tilde w}{\partial \tilde z}=J_{xx}+J_{yy}+J_{zz}=0,
+\end{EQ}
+reduced on the interior batch to $R_c/\lambda_c$ with the divisor
+(Eq.~\ref{eq:div_c} in Section~\ref{sec:losses}).
+
+\subsection{Momentum}
+
+With $\dd{j}=\partial/\partial\tilde x_j$ and every quantity dimensionless,
+\begin{EQ}{R-M}{eq:rm}
+R_{m,i}=
+\underbrace{J_{ij}\,\tilde u_j+\tfrac12\,\tilde u_i\,R_c}_{\text{skew-symmetric advection}}
++\underbrace{\dd{i}\tilde p}_{\text{pressure}}
+\underbrace{-2\,\big(\dd{j}\tilde\nu_{\mathrm{eff}}\big)\tilde S_{ij}
+-\tilde\nu_{\mathrm{eff}}\big(L_i+\dd{i}R_c\big)}_{\text{stress}}
+\underbrace{-\mathrm{Ri}_0\,(\thetav_{\mathrm{det}}-\thetav_{\mathrm{room}})\,\delta_{iz}}_{\text{buoyancy}}
+=0 .
+\end{EQ}
+The terms are the code's, one for one: the advection is $\bU\cdot\nabla\bU$ completed by
+$+\tfrac12\bU(\nabla\cdot\bU)$ so that the volume integral of $\bU\cdot R_m$ creates no
+interior kinetic energy while $\nabla\cdot\bU\neq0$; the stress is the product-rule term
+$-2(\partial_j\tilde\nu_{\mathrm{eff}})\tilde S_{ij}$ plus
+$-\tilde\nu_{\mathrm{eff}}(L_i+\partial_iR_c)$, with $\partial_iR_c$ kept inside because
+divergence-free is not yet true; the buoyancy term acts on the $z$ component only,
+$\delta_{iz}=1$ for $i=z$ and 0 otherwise. In Eq.~\ref{eq:rm} $\thetav_{\mathrm{det}}$ marks
+that the temperature is detached from the graph: the momentum residual reads the temperature
+field but does not train it, so no thermal plume can be erased by $R_m$. The equation is
+steady: there is no time term.
+
+\subsection{Energy}
+
+\begin{EQ}{R-E}{eq:re}
+R_e=\tilde u_j\,\dd{j}\thetav+\tfrac12\big(\thetav-\thetav_{\mathrm{room}}\big)R_c
+-\big(\dd{j}\tilde\alpha_{\mathrm{eff}}\big)\dd{j}\thetav
+-\tilde\alpha_{\mathrm{eff}}\sum_{j=1}^{3}\frac{\partial^2\thetav}{\partial\tilde x_j^2}=0 ,
+\end{EQ}
+again the skew-symmetric form of the advection. The velocity and its Jacobian are read
+detached (one-way coupling: the flow trains the temperature, not the reverse); the gradient
+of $\tilde\alpha_{\mathrm{eff}}$ is taken once with \texttt{create\_graph=False} and detached,
+so no second derivative of the diffusivity is needed.
+
+\subsection{The six window conditions}
+
+For a point on window $k$ with opening fraction $\mu_k$, inward normal
+$\mathbf{n}_{\mathrm{in}}=(0,-1,0)$ and frame taper $\mathrm{frame}(x)$:
+\begin{EQ}{R-W}{eq:rwin}
+R^{\mathrm{win}}_i=\tilde u_i-\frac{u_{\max}}{U_{\mathrm{ref}}}\,\mu_k\,
+\mathrm{frame}(x)\;\big(\mathbf{n}_{\mathrm{in}}\big)_i,
+\qquad
+\frac{u_{\max}}{U_{\mathrm{ref}}}=0.39968 ,
+\end{EQ}
+a Dirichlet condition normal to the aperture, tapered to zero on the sash. The temperature on
+the same pane is a self-switching blend between the inlet and the room:
+\begin{EQ}{R-WT}{eq:rwint}
+R^{\mathrm{win}}_t=\thetav-\Big[\gamma_k\,\thetav_{\mathrm{in}}+(1-\gamma_k)\,\thetav_{\mathrm{room}}\Big],
+\qquad \gamma_k=g_k\,\mathrm{frame}(x),
+\end{EQ}
+so an open pane in its core sits at $\thetav_{\mathrm{in}}$ and at the sash at
+$\thetav_{\mathrm{room}}$; a shut pane has $g_k=0$ and sits at $\thetav_{\mathrm{room}}$.
+$R^{\mathrm{win}}_t$ is multiplied by the square root of a balanced weight
+$w^{1/2}$ with $w=\tfrac12/f_{\mathrm{open}}$ on an open pane and
+$w=\tfrac12/(1-f_{\mathrm{open}})$ on a shut pane of a mixed row, so a mixed row carries
+half its squared weight on each side; an all-open or all-shut row has $w=1$.
+
+\subsection{The doors}
+
+The door condition is split into its five independent columns so that none can pay for
+another:
+\begin{EQ}{R-D}{eq:rdoor}
+R^{\mathrm{door}}=\Big[\tilde p,\quad d_{\mathrm{s}}\,\partial_n\tilde u_1,\quad
+d_{\mathrm{s}}\,\partial_n\tilde u_2,\quad d_{\mathrm{s}}\,\partial_n\tilde u_3,\quad
+d_{\mathrm{s}}\,\partial_n\thetav\Big],\qquad
+\partial_n\tilde u_i=J_{ij}n_{\mathrm{out},j},\quad d_{\mathrm{s}}=0.05 .
+\end{EQ}
+Column 0 is the gauge $\tilde p=0$ on the outflow plane; columns 1--3 are
+$\partial_n\bU=0$ scaled by $d_{\mathrm{s}}$; column 4 is $\partial_n\thetav=0$. The scale
+$d_{\mathrm{s}}=0.05$ is a stated number, not a transport coefficient: $2\tilde\nu_{\mathrm{eff}}$
+would be five to eight orders smaller under the squared loss and the row would print only.
+
+\subsection{The wall thermal condition and the sealed panes}
+
+Near-wall nodes (the lattice band of width 0.04\,m, 1\,600 nodes per step) carry
+\begin{equation}
+R^{\mathrm{wall}}_t=\thetav-\thetav_{\mathrm{room}} ,
+\end{equation}
+the wall relaxing to the room reference. The two sealed end panes carry the zero-velocity
+statement directly, $R^{\mathrm{seal}}=\bU$ on the 400 rows of the two panes (200 each); its weight is
+zero because the exact-pane cap of Eq.~\ref{eq:dwall} already holds them still.
+
+\subsection{The three mass statements}
+
+Let $c_k=\langle\mathrm{frame}\rangle_k$ be the taper mean over the points of window $k$,
+$\tilde A_k=A_k/L_{\mathrm{ref}}^2$, and let the imposed inflow be
+\begin{EQ}{R-Q}{eq:qin}
+q_{\mathrm{in}}=\sum_{k=1}^{6}\frac{u_{\max}}{U_{\mathrm{ref}}}\,\mu_k\,c_k\,\tilde A_k,
+\qquad
+q_{\mathrm{ref}}=\frac{u_{\max}}{U_{\mathrm{ref}}}\sum_{k=1}^{6}\tilde A_k=0.070477 .
+\end{EQ}
+Then, with $\langle\cdot\rangle_{k}$ the mean over the sampled rows of patch $k$ (dimensionless
+velocity, outward normal $\mathbf{n}_{\mathrm{out}}$ on the doors):
+\begin{EQ}{R-F}{eq:rflux}
+R^{\mathrm{flux}}=\frac{1}{q_{\mathrm{ref}}}\left[
+\sum_{k=1}^{6}\tilde A_k\left\langle\bU\cdot\mathbf{n}_{\mathrm{in}}\right\rangle_k
+-\sum_{j=1}^{2}\tilde A_j\left\langle\bU\cdot\mathbf{n}_{\mathrm{out}}\right\rangle_j
+\right],
+\end{EQ}
+\begin{EQ}{R-DF}{eq:rdflux}
+R^{\mathrm{door}}_q=\frac{1}{q_{\mathrm{ref}}}\left[
+\sum_{j=1}^{2}\tilde A_j\left\langle\bU\cdot\mathbf{n}_{\mathrm{out}}\right\rangle_j
+-q_{\mathrm{in}}\right],
+\end{EQ}
+\begin{EQ}{R-SF}{eq:rslab}
+R^{\mathrm{slab}}_s=\frac{1}{q_{\mathrm{ref}}}\left[
+\tilde A^{\mathrm{slab}}_s\left(-\big\langle\tilde v\big\rangle_s\right)-q_{\mathrm{in}}\right],
+\qquad s=1,\dots,6 ,
+\end{EQ}
+where $\tilde A^{\mathrm{slab}}_s$ is the fluid section of the interior plane at
+$y\in\{7.5,\,5.5,\,3.5,\,1.5,\,0.45,\,0.2446\}$\,m in units of $L_{\mathrm{ref}}^2$, and
+$-\langle\tilde v\rangle_s$ its mean negative $y$ velocity. Equation~\ref{eq:rflux} balances
+the two \emph{measured} sides, Eq.~\ref{eq:rdflux} states that the doors pass what the windows
+were told to supply, and Eq.~\ref{eq:rslab} localises the same budget on six planes so a
+room-wide average cannot hide a plane that swallows air. All three are divided by the
+per-row mass divisor of Eq.~\ref{eq:mass_scale}.
+\section{The thirteen losses, their divisors and their weights}\label{sec:losses}
+
+Each residual of Section~\ref{sec:residuals} becomes one mean square (or, for the boundary
+velocity statements, one mean of a squared norm), and one divisor $\lambda$ renders the term
+comparable across scenarios. The divisors are per-row and detached: they scale the residual,
+they are not differentiated.
+
+\subsection{The per-row divisors}
+
+\paragraph{Continuity.} With $\bar\mu$ the mean of the six openings and $\mu_{\max}$ their
+maximum,
+\begin{EQ}{L-2}{eq:div_c}
+\begin{aligned}
+\lambda_c&=\frac{1}{0.5}\operatorname{clamp}\big(\bar\mu,\,0.25,\,0.5\big)\ \ (\mu_{\max}>0),
+\qquad \lambda_c=1\ \ (\mu_{\max}=0),\\
+L_{\mathrm{continuity}}&=\big\langle (R_c/\lambda_c)^2\big\rangle .
+\end{aligned}
+\end{EQ}
+$\bar\mu$ is the quantity the room mean speed tracks ($\lVert\bU\rVert/\bar\mu=1.03$--$1.10$
+over the sweep), so a sparse row is not divided by a full-room scale; the floor at 0.25 caps
+the sparse-row boost at $4\times$ in squared weight.
+
+\paragraph{Momentum force scale.} With $u_r=u_{\max}/U_{\mathrm{ref}}$ and
+$\mu_{\mathrm{ref}}=0.5$,
+\begin{EQ}{L-3}{eq:force_scale}
+\lambda_f=\frac{\max\Big[(\mu_{\max}u_r)^2,\ \mathrm{Ri}_0\,|\thetav_{\mathrm{in}}-\thetav_{\mathrm{room}}|,\
+F_{\min}\Big]}{(\mu_{\mathrm{ref}}u_r)^2},\quad F_{\min}=0.012,\quad \lambda_f=1\ (\mu_{\max}=0),
+\end{EQ}
+\begin{equation}
+L_{\mathrm{mom},i}=\left\langle\left(R_{m,i}/\lambda_f\right)^2\right\rangle,\qquad
+i=x,y,z .
+\end{equation}
+The momentum residual is a force per volume; $\lambda_f$ normalises it to the inertial scale
+of the row's own opening, with the buoyancy force as an alternative floor.
+
+\paragraph{Window velocity.} With $f_{\mathrm{open}}$ the fraction of open windows,
+\begin{EQ}{L-4}{eq:win_scale}
+\begin{aligned}
+\lambda_w&=\frac{1}{0.5}\operatorname{clamp}\big(\mu_{\max},\,0.10,\,0.5\big)\sqrt{f_{\mathrm{open}}},
+\qquad s_w=\left(\frac{U_{\mathrm{ref}}}{u_{\max}}\right)^2=6.2601,\\
+L_{\mathrm{windows}}&=s_w\,\Big\langle\sum_{i=1}^{3}\big(R^{\mathrm{win}}_i/\lambda_w\big)^2\Big\rangle .
+\end{aligned}
+\end{EQ}
+so that one full window speed of error carries the same weight on every open count, and
+$s_w$ turns a full-speed residual into $O(1)$ beside continuity.
+
+\paragraph{Energy.} With the stage's $\epsilon_{\mathrm{en}}$ and $R_u=5.0$,
+\begin{EQ}{L-5}{eq:energy_scale}
+\begin{aligned}
+\lambda_e&=\operatorname{clamp}\!\left(\frac{\sqrt{|\bU_{\mathrm{det}}|^2+\epsilon_{\mathrm{en}}^2}}
+{R_u\,\epsilon_{\mathrm{en}}},\,1\right)\ (\mu_{\max}>0),\qquad \lambda_e=1\ (\mu_{\max}=0),\\
+L_{\mathrm{energy}}&=\left\langle\left(R_e/\lambda_e\right)^2\right\rangle .
+\end{aligned}
+\end{EQ}
+A point faster than $R_u\epsilon_{\mathrm{en}}$ keeps unit weight; a stagnant pocket is
+divided by $1/R_u=0.2$, i.e. its squared weight is $25\times$, so a ghost lobe in front of a
+shut window carries real weight against the jets.
+
+\paragraph{The three mass statements.} With $r=q_{\mathrm{in}}/q_{\mathrm{ref}}$ and
+$r_{\mathrm{floor}}$ equal to 0.08 (flux, door flux) or 0.15 (slab),
+\begin{EQ}{L-6}{eq:mass_scale}
+\begin{aligned}
+\lambda_q&=\frac{1}{0.5}\operatorname{clamp}\big(r,\,r_{\mathrm{floor}},\,0.5\big),\qquad
+L_{\mathrm{flux}}=\big\langle(R^{\mathrm{flux}}/\lambda_q)^2\big\rangle,\quad
+L_{\mathrm{door\_flux}}=\big\langle(R^{\mathrm{door}}_q/\lambda_q)^2\big\rangle,\\
+L_{\mathrm{slab}}&=\big\langle(R^{\mathrm{slab}}_s/\lambda_{q,\mathrm{slab}})^2\big\rangle .
+\end{aligned}
+\end{EQ}
+
+\subsection{The remaining terms}
+
+\begin{align}
+L_{\mathrm{windows\_t}}&=\Big\langle\big(w^{1/2}R^{\mathrm{win}}_t\big)^2\Big\rangle, &
+L_{\mathrm{walls\_t}}&=\big\langle R^{\mathrm{wall},2}_t\big\rangle,\\
+L_{\mathrm{doors}}&=\Big\langle\sum_{c=0}^{4}\big(R^{\mathrm{door}}_c\big)^2\Big\rangle, &
+L_{\mathrm{sealed}}&=\big\langle\|\bU\|\big\rangle\ \ (w_{\mathrm{sealed}}=0).
+\end{align}
+All thirteen terms, with the reductions as the code computes them: momentum $x,y,z$ and
+continuity and energy are means of squares; windows is a mean of a squared norm times $s_w$;
+windows\_t and walls\_t are means of squares; doors is a mean of a squared five-vector; flux,
+door\_flux and slab\_flux are means of squares; sealed is a mean of an $L^1$ norm.
+
+\subsection{The weights: ReLoBraLo, two groups}
+
+The weights are not constants. A balancer of the ReLoBraLo type follows the relative progress
+of each term. For term $k$ with current value $L_k$, previous value $L_k^{\mathrm{prev}}$ and
+initial value $L_k^{0}$:
+\begin{EQ}{W-1}{eq:rebra}
+\begin{aligned}
+r^{\mathrm{prev}}_k&=\min\!\left(\frac{L_k}{T_{\mathrm{bal}}\max\!\big(L^{\mathrm{prev}}_k,\,
+L_{\mathrm{ref,bal}}\big)+\epsilon_{\mathrm{bal}}},\,r_{\mathrm{cap}}\right),\\
+r^{0}_k&=\min\!\left(\frac{L_k}{T_{\mathrm{bal}}\max\!\big(L^{0}_k,\,L_{\mathrm{ref,bal}}\big)
++\epsilon_{\mathrm{bal}}},\,r_{\mathrm{cap}}\right),
+\end{aligned}
+\end{EQ}
+\begin{EQ}{W-2}{eq:softmax}
+\begin{aligned}
+\lambda^{\mathrm{prev}}_k&=K\,\frac{\mathrm{e}^{r^{\mathrm{prev}}_k}}
+{\sum_j \mathrm{e}^{r^{\mathrm{prev}}_j}},\qquad
+\lambda^{0}_k=K\,\frac{\mathrm{e}^{r^{0}_k}}{\sum_j \mathrm{e}^{r^{0}_j}},\\
+\rho&=\begin{cases}1&\text{with probability }\beta_{\mathrm{bal}}\\0&\text{otherwise.}\end{cases}
+\end{aligned}
+\end{EQ}
+\begin{EQ}{W-3}{eq:wupdate}
+w_k\leftarrow \alpha\Big(\rho\,w_k+(1-\rho)\,\lambda^{0}_k\Big)+(1-\alpha)\,\lambda^{\mathrm{prev}}_k,
+\qquad\text{then } w_k\leftarrow\max(w_k,\,F_k),
+\end{EQ}
+with $\alpha=0.95$, $\beta_{\mathrm{bal}}=0.99$, $T_{\mathrm{bal}}=1$,
+$\epsilon_{\mathrm{bal}}=10^{-12}$, $L_{\mathrm{ref,bal}}=10^{-4}$, $r_{\mathrm{cap}}=10$. The
+first 100 steps of a stage hold the weights (warm-up) and the floors $F_k$ are in the initial
+weights as well as in every update.
+
+Two independent balancers run on two key sets, so a thermal spike cannot take the airflow
+softmax budget:
+
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llp{8.4cm}@{}}
+\toprule
+Group & $K$ & Keys and floors $F_k$ \\
+\midrule
+airflow & 9 & momentum\_x 0.5,\ momentum\_y 0.5,\ momentum\_z 1.5,\ continuity 2.0,\ windows 2.0,\ doors (no floor),\ flux 0.75,\ slab\_flux 0.75,\ door\_flux 0.25 \\
+thermal & 3 & energy 1.5,\ windows\_t 2.0,\ walls\_t 0.25 \\
+\midrule
+sealed & -- & 0.0 (logged, never weighted) \\
+\bottomrule
+\end{tabular}
+\end{center}
+The airflow floors sum to 8.25 against $K=9$; the thermal floors sum to 3.75 against $K=3$,
+so the thermal group is floor-driven by construction and \texttt{energy} is free to rise above
+1.5. The weighted objective is
+\begin{EQ}{W-4}{eq:total}
+L=\sum_{k}w_k\,L_k .
+\end{EQ}
+
+\section{Sampling, optimiser and schedule}\label{sec:schedule}
+
+\subsection{What a step draws}
+
+A step draws \texttt{batch\_mu} $=8$ parameter vectors. The mix is 70\,\% Sobol, 20\,\% sparse
+(one to three windows open, $\mu\in[0.03,0.15]$), 10\,\% all-zero, with a guaranteed all-zero
+anchor row and a high-speed corner. The anchors are: the all-shut row, the low-speed buoyant
+row ($\mu\in[0.03,0.15]$, $\Delta\thetav_{\mathrm{in}}$ in $[0.3,0.6]$), the all-open
+low-speed row and a 2--5-window row. The interior stratum mix of 10\,250 points is
+bulk/jet/door/edge $=3250/3500/2500/1000$: bulk uniform over the fluid, jet inside a
+$\pm16^\circ$ cone of each inlet, door within 3\,m of a door centre, edge 0.15\,m in-plane of
+an opening and 0.10--0.40\,m off its plane.
+
+\subsection{Optimiser and cosine}
+
+Adam, one optimiser per stage with fresh state on a from-scratch run. Every stage runs a
+cosine from its rate to 5\,\% of it:
+\begin{EQ}{S-1}{eq:lr}
+\eta(s)=\eta_{\min}+\tfrac12(\eta_0-\eta_{\min})
+\left(1+\cos\frac{\pi s}{N_{\mathrm{stage}}}\right),\qquad \eta_{\min}=0.05\,\eta_0 .
+\end{EQ}
+\begin{center}
+\footnotesize
+\begin{tabular}{@{}lcccc@{}}
+\toprule
+Stage & steps & $\eta_0$ & interior points & RAR \\
+\midrule
+1 coarse & 12\,000 & $8\times10^{-4}$ & 5\,280 (0.6 budget) & off \\
+2 fine & 12\,000 & $3\times10^{-4}$ & 8\,800 & off \\
+3 polish & 12\,000 & $8\times10^{-5}$ & 8\,800 & off \\
+\midrule
+\texttt{--fine-only} & 16\,000 & $10^{-4}$ & 8\,800 & off \\
+\bottomrule
+\end{tabular}
+\end{center}
+The policy stage runs $\epsilon_{\mathrm{en}}=0.015$ and the reference value 0.02; the three
+from-scratch stages run the annealed curriculum 0.05, 0.025, 0.015 (Eq.~\ref{eq:alpha}).
+Audits are written every 6\,000 steps and at the end.
+
+\subsection{The audit gates}\label{sec:gates}
+
+The audit is the only verdict on a data-free run. Airflow and thermal gates:
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llp{9.4cm}@{}}
+\toprule
+Gate & Value & Statement \\
+\midrule
+A1 & 1.0 & door outflow over window inflow at $\mu=0.5$ (per door 0.5/0.5) \\
+A2 & 0 & mean mask and speed on the two sealed panes \\
+A3 & 0 & maximum speed over the interior at $\mu=0$, exact by $\psi$ \\
+A4 & $\to 0$ & $\overline{|\nabla\cdot\bU|}/\overline{|\bU|}$ at $\mu=0.7$, no $L_{\mathrm{ref}}$ factor \\
+A5 & $\to 1$ & log--log slope of speed against $d_{\mathrm{wall}}\in(0.05,0.12)$\,m \\
+A6 & 1.0 & sensitivity of the field to one inlet opened $0.2\to1.0$ (mean/min) \\
+A7 & 1.0 & inlet fidelity: measured normal speed over the imposed profile \\
+A8 & 0.5/0.5 & door share of the outflow and its spread over 20 random $\mu$ \\
+A9 & 1.0 & door throughflow over the imposed window inflow \\
+A10 & 1.0 & monotonicity of the door discharge in a five-point $\mu$ ladder \\
+A11 & $<0.3$\,K & maximum-principle violation of $\thetav$ (in $^\circ$C) \\
+A12 & $<0.02$ & isothermal invariance: velocity drift and $\max|\thetav-\thetav_{\mathrm{room}}|$ \\
+A13 & $>0.02$\,m/s & buoyancy: mean $w$ of a hot minus a cold low-speed jet \\
+A14 & $\ge0.145$ & thermal response: non-isothermal $\thetav$ deviation, the live gate \\
+\bottomrule
+\end{tabular}
+\end{center}
+The scalar gates S1--S7 are listed with the scalar model in Section~\ref{sec:scalars}.
+\section{The coupled scalar model}\label{sec:scalars}
+
+The scalar model tracks dry-air CO$_2$ $C$ (ppm), water-vapour mole fraction
+$x_{\mathrm{H_2O}}$ and temperature $T$ ($^\circ$C) on the frozen field of the flow model:
+the flow is a fixed function of $(\bX,\mu_1\dots\mu_6,\thetav_{\mathrm{in}},\thetav_{\mathrm{room}})$
+supplied by the v12 backbone and never trained here.
+
+\subsection{The three fields and their scales}
+
+\begin{EQ}{SC-1}{eq:scale}
+\begin{aligned}
+\hat\phi&=\frac{\phi-\phi_{\mathrm{ref}}}{\Delta\phi},\qquad
+\phi_{\mathrm{ref}}=\big(C_{\mathrm{ref}},\,x_{\mathrm{ref}},\,T_{\min}\big)=(420,\ 0.010,\ 10),\\
+\Delta\phi&=\big(\Delta C,\,\Delta x,\,\Delta T\big)=(1000,\ 0.015,\ 30).
+\end{aligned}
+\end{EQ}
+Hence $\hat C=(C-420)/1000$, $\hat x=(x-0.010)/0.015$, $\hat T=(T-10)/30$. The physical unit
+of each field is kept through the system: the network works in physical units and only the
+residuals are divided by $\Delta\phi$.
+
+\subsection{The psychrometric relations}
+
+Saturation vapour pressure (Magnus--Tetens, hPa), mole fraction from relative humidity, the
+inverse, the virtual temperature and the dry/wet CO$_2$ conversion:
+\begin{align}
+p_{\mathrm{sat}}(T)&=6.1094\,\exp\!\left(\frac{17.625\,T}{T+243.04}\right), &
+x_{\mathrm{H_2O}}&=\frac{\mathrm{RH}}{100}\,\frac{p_{\mathrm{sat}}(T)}{P_{\mathrm{atm}}}
+\label{eq:psyconv}\\
+\mathrm{RH}(T,x)&=100\,x\,\frac{P_{\mathrm{atm}}}{p_{\mathrm{sat}}(T)}, &
+T_v&=(T+273.15)\big(1+0.378\,x_{\mathrm{H_2O}}\big),\\
+C_{\mathrm{dry}}&=\frac{C_{\mathrm{wet}}}{1-x_{\mathrm{H_2O}}}, &
+C_{\mathrm{wet}}&=C_{\mathrm{dry}}\big(1-x_{\mathrm{H_2O}}\big).\nonumber
+\end{align}
+A relative-humidity column without temperature is not a unique humidity: 50\,\% RH is
+0.0060 at 17\,$^\circ$C and 0.0100 at 25\,$^\circ$C, which is why the model carries
+$x_{\mathrm{H_2O}}$ itself.
+
+\subsection{The occupancy source}
+
+Forty fixed spots lie at $z=1.2$\,m on the grid $x\in\{1.5,\dots,13.5\}$ (8 values) by
+$y\in\{1.5,\dots,7.5\}$ (5 values). With $\sigma_{xy}=0.35$\,m, $\sigma_z=0.30$\,m and
+$m_i\in\{0,1\}$ the 40 occupancy flags:
+\begin{EQ}{SC-2}{eq:occ}
+\begin{aligned}
+\rho_{\mathrm{occ}}(x,m)&=\sum_{i=1}^{40}\frac{m_i}{Z_i}\exp\!\left(
+-\frac{(x-s_i)_x^2+(x-s_i)_y^2}{2\sigma_{xy}^2}
+-\frac{(x-s_i)_z^2}{2\sigma_z^2}\right),\\
+Z_i&=\sum_{\text{fluid }n} V_{\mathrm{cell}}\,
+\exp\!\left(-\frac{\Delta_{xy}^2}{2\sigma_{xy}^2}-\frac{\Delta_z^2}{2\sigma_z^2}\right),
+\end{aligned}
+\end{EQ}
+so each spot integrates to one unit over the fluid voxels and $\sum_i \rho_{\mathrm{occ}}
+V_{\mathrm{cell}}$ equals the number of active spots. The three sources are then
+$\rho_{\mathrm{occ}}\,(S_{\mathrm{CO_2}},\,S_{\mathrm{H_2O}},\,S_{\mathrm{heat}})$ with the
+constants of Section~\ref{sec:constants}.
+
+\subsection{The initial field}
+
+At $t=0$ the field is a 12-term analytic family per field, $\Phi_0(\bX)\in\mathbb{R}^{12}$
+columns. With $\tilde y_w=(y_{\mathrm{win}}-y_c)/L_{\mathrm{ref}}$,
+$\tilde y_d=(y_{\mathrm{door}}-y_c)/L_{\mathrm{ref}}$,
+$\ell_y=\tilde y_w-\tilde y_d$, $\ell_{\mathrm{mix}}=0.4\ell_y$,
+$\ell_x=0.6/L_{\mathrm{ref}}$, $\tilde y=\tilde y_w-\tilde y$, and the height coordinates
+$z_{\mathrm{off}}=(z_c-z_{\min})/H$, $z_w=(z_{\mathrm{win}}-z_{\min})/H$,
+$H_{\mathrm{sc}}=L_{\mathrm{ref}}/H$:
+\begin{EQ}{SC-3}{eq:init}
+\Phi_0(\bX)=\Big[1,\ \tilde x,\
+\mathrm{e}^{-\frac{(\tilde x-\tilde x_{w,k})^2}{2\ell_x^2}}\mathrm{e}^{-\tilde y/\ell_{\mathrm{mix}}}
+\ (k=1\dots6),\
+\varphi_y,\ \tilde x\varphi_y,\ \sin\frac{\pi\tilde y}{\ell_y},\
+\cos(\pi z_w)-\cos\pi\big(z_{\mathrm{off}}+H_{\mathrm{sc}}\tilde z\big)\Big],
+\end{EQ}
+with $\varphi_y=\tfrac12\big(1-\cos(\pi\tilde y/\ell_y)\big)$: a constant, a linear tilt, one
+Gaussian column per window, a mixing profile and two vertical terms. The initial field of a
+field $f$ is $\phi_0^{f}(\bX)=\Phi_0(\bX)^\top\boldsymbol{\beta}^{f}$ with a 12-vector
+$\boldsymbol{\beta}^{f}$; zero-mean Gaussian blobs may be added,
+\begin{equation}
+\phi_0^{f}(\bX)\leftarrow \phi_0^{f}(\bX)+\sum_{k=1}^{2}a_{k}^{f}
+\exp\!\left(-\frac{\|x-x_k\|^2}{2\sigma_{\mathrm{blob}}^2}\right),\qquad
+\sigma_{\mathrm{blob}}=0.6\ \mathrm{m}.
+\end{equation}
+
+\paragraph{The reconstructor.} M sensor readings $y\in\mathbb{R}^{M}$ are fitted to the
+12 coefficients by ridge regression. With $A\in\mathbb{R}^{M\times12}$ the basis matrix at
+the sensor positions,
+\begin{EQ}{SC-4}{eq:ridge}
+\boldsymbol{\beta}=\big(A^\top A+\lambda I\big)^{-1}A^\top y,\qquad
+\lambda=\frac{\lambda_0\,\operatorname{tr}(A^\top A)}{12},\quad \lambda_0=10^{-6},
+\end{EQ}
+which selects the minimum-norm interpolant when $M<12$ and a smoothed fit when $M>12$; the
+sensor layout is arbitrary ($M\ge1$). Outliers are removed by a $z$-score filter at 3.5 before
+the fit.
+
+\subsection{The conditioning vector}
+
+A scenario is summarised by $\mathrm{cond}\in\mathbb{R}^{89}$: the count, the six openings,
+two opening summaries, the three inlet states, two stratification numbers and the initial
+field at 25 anchors in each of the three fields. With $N/40$ the scaled count,
+$\mathrm{qg}=\psi(\mu)$ the quiescent gate of Eq.~\ref{eq:ell}:
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}rll@{}}
+\toprule
+Column & Value & Meaning \\
+\midrule
+0 & $N/40$ & occupancy count \\
+1--6 & $\mu_1\dots\mu_6$ & the six openings \\
+7 & $Q^*=\sum_k\mu_k A_k/\sum_k A_k$ & area-weighted opening \\
+8 & $\bar\mu$ & mean opening \\
+9 & $\big(\bar C_0+\mathrm{qg}(c_{\mathrm{amb}}-\bar C_0)-420\big)/1000$ & effective inlet CO$_2$ \\
+10 & $\big(\bar x_0+\mathrm{qg}(x_{\mathrm{in}}-\bar x_0)-0.010\big)/0.015$ & effective inlet moisture \\
+11 & $\big(\bar T_0+\mathrm{qg}(T_{\mathrm{in}}-\bar T_0)-10\big)/30$ & effective inlet temperature \\
+12 & $\big(\overline{T_v}_{\mathrm{top}}-\overline{T_v}_{\mathrm{bot}}\big)/10$ & vertical virtual-temperature contrast \\
+13 & $\big(\overline{T_v}-293.15\big)/15$ & mean virtual temperature \\
+14--38 & $(\phi_0^{C}-420)/1000$ at the 25 anchors & initial CO$_2$ field \\
+39--63 & $(\phi_0^{x}-0.010)/0.015$ at the 25 anchors & initial moisture field \\
+64--88 & $(\phi_0^{T}-10)/30$ at the 25 anchors & initial temperature field \\
+\bottomrule
+\end{tabular}
+\end{center}
+Columns 9--11 blend the anchor-mean initial state towards the outdoor value by $\mathrm{qg}$, so
+a room with every window shut cannot see any outdoor air; the gate is the flow model's own
+$\psi$.
+
+\subsection{The scalar network}
+
+\begin{EQ}{SC-5}{eq:scalar_net}
+\mathbf{z}_{\mathrm{in}}=\Big[\sin\!\big(2\pi\bX\Omega_s\big),\cos\!\big(2\pi\bX\Omega_s\big),
+\ \tau,\ \mathrm{cond}\Big]\in\mathbb{R}^{186},
+\qquad \Omega_s\in\mathbb{R}^{3\times48},\ \Omega_{s,ij}\sim\mathcal{N}(0,1.5^2).
+\end{EQ}
+The trunk is a modified MLP with two learned gates:
+\begin{equation}\large
+\begin{aligned}
+\mathbf{u}_g&=\mathrm{SiLU}(U\mathbf{z}_{\mathrm{in}}),\quad
+\mathbf{v}_g=\mathrm{SiLU}(V\mathbf{z}_{\mathrm{in}}),\quad
+\mathbf{h}^{(1)}=\mathrm{SiLU}(W\mathbf{z}_{\mathrm{in}}),\\
+\mathbf{h}^{(l)}&=\big(1-\mathbf{g}^{(l)}\big)\mathbf{u}_g+\mathbf{g}^{(l)}\mathbf{v}_g,
+\quad \mathbf{g}^{(l)}=\sigma\big(G_l\mathbf{h}^{(l-1)}\big),
+\end{aligned}
+\end{equation}
+for $l=2,3,4$ (three gate layers between four widths of 256). Three heads of two layers
+($256\to64\to1$) with zero-initialised last layers emit one output per field,
+$\Delta_{\mathrm{net}}=(\Delta_{\mathrm{net}}^C,\Delta_{\mathrm{net}}^x,\Delta_{\mathrm{net}}^T)$.
+The field is
+\begin{EQ}{SC-6}{eq:scalar_field}
+\phi(\bX,\tau)=\phi_0(\bX)+G(\tau)\,\Delta\phi\odot\Delta_{\mathrm{net}}(\bX,\tau,\mathrm{cond}),
+\qquad
+G(\tau)=1-\exp\!\big(-(2+30\,Q^*)\tau\big),
+\end{EQ}
+with $\Delta\phi=(1000,\,0.015,\,30)$ the scale vector of Eq.~\ref{eq:scale}. $G(0)=0$, so at
+$\tau=0$ the field is exactly $\phi_0$ for every parameter; the rate $2+30Q^*$ is 2 in a shut
+room and 17.0 at $Q^*=0.5$, matching $300\,\mathrm{s}/(V/Q_{\mathrm{in}})=16.7$. The last
+layers being zero at initialisation, a fresh model returns $\phi_0$ at every $\tau$ and the
+trunk unfreezes from the second step.
+
+\subsection{Diffusivities, stratification and buoyancy}
+
+The parallel diffusivity of the three fields and the vertical one:
+\begin{EQ}{SC-7}{eq:diff}
+\begin{aligned}
+D_{\parallel}&=\Big(D_{\mathrm{CO_2}}+\frac{\nu_t}{\mathrm{Sc}_{\mathrm{turb}}}+d_{\mathrm{occ}},\
+D_{\mathrm{H_2O}}+\frac{\nu_t}{\mathrm{Sc}_{\mathrm{turb}}}+d_{\mathrm{occ}},\
+\frac{\nu}{\mathrm{Pr}_{\mathrm{lam}}}+\frac{\nu_t}{\mathrm{Pr}_{\mathrm{turb}}}+d_{\mathrm{occ}}\Big),\\
+D_z&=D_{\parallel}\cdot\frac{1}{1+5\max(0,\mathrm{Ri})}.
+\end{aligned}
+\end{EQ}
+with $\nu_t$ the flow model's eddy viscosity in m$^2$/s ($\tilde\nu_t\,U_{\mathrm{ref}}L_{\mathrm{ref}}$)
+and $d_{\mathrm{occ}}=0.008\,(N/40)^{1/3}$ the plume floor. The gradient Richardson number and
+the vertical buoyancy speed are
+\begin{EQ}{SC-8}{eq:ri}
+\mathrm{Ri}=\frac{g}{\overline{T_v}}\,
+\frac{\partial T_v/\partial z}{\big(\partial u/\partial z\big)^2+\big(\partial v/\partial z\big)^2+10^{-4}},
+\end{EQ}
+\begin{EQ}{SC-9}{eq:wb}
+w_b=C_{\mathrm{buoy}}\sqrt{g\,L_{\mathrm{buoy}}\,
+\frac{|T_v-\overline{T_v}|}{\overline{T_v}}}\ \operatorname{sign}\big(T_v-\overline{T_v}\big),
+\qquad C_{\mathrm{buoy}}=0.35,\ L_{\mathrm{buoy}}=0.5\ \mathrm{m},
+\end{EQ}
+where $T_v$ is the virtual temperature of Eq.~\eqref{eq:psyconv} from the predicted $T$ and
+$x_{\mathrm{H_2O}}$, and $\overline{T_v}$ its room mean. The velocity that carries the scalars
+is the flow field plus the buoyant vertical speed,
+\begin{equation}
+\mathbf{u}^{\mathrm{tot}}=\big(u,\ v,\ w+w_b\big),\qquad u,v,w\ \text{from the frozen backbone in m/s}.
+\end{equation}
+
+\subsection{The residuals of the scalar model}
+
+\paragraph{Transport (CDR).} With $\hat\phi$ the scaled field of Eq.~\ref{eq:scale} and
+$t_{\mathrm{ref}}=300$\,s,
+\begin{EQ}{SC-10}{eq:cdr}
+\begin{aligned}
+R^{\mathrm{CDR}}=\frac{1}{\Delta\phi\,\lambda_{\mathrm{adv}}}\Bigg[&
+\frac{\partial\hat\phi}{\partial\tau}
++\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}}\,\mathbf{u}^{\mathrm{tot}}\cdot
+\nabla_{\tilde x}\hat\phi\\
+&-\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2}\Big(
+D_{\parallel}\big(\partial_{\tilde x}^2+\partial_{\tilde y}^2\big)\hat\phi
++D_z\,\partial_{\tilde z}^2\hat\phi
++\big(\partial_{\tilde x}D_{\parallel}\big)\partial_{\tilde x}\hat\phi\\
+&\qquad\qquad
++\big(\partial_{\tilde y}D_{\parallel}\big)\partial_{\tilde y}\hat\phi
++\big(\partial_{\tilde z}D_z\big)\partial_{\tilde z}\hat\phi
+\Big)-t_{\mathrm{ref}}\,\hat S\Bigg].
+\end{aligned}
+\end{EQ}
+where the diffusive flux is written conservatively (product rule) and
+$\lambda_{\mathrm{adv}}=\max\big(1,(t_{\mathrm{ref}}/L_{\mathrm{ref}})|\mathbf{u}^{\mathrm{tot}}|\big)$
+is the detached advection scale: $R^{\mathrm{CDR}}$ is $O(1)$ at rest and in a fast jet. All
+spatial derivatives are with respect to $\bX$; the time derivative is with respect to $\tau$;
+$D_\parallel$ and $D_z$ are in m$^2$/s. The source is
+$\hat S=\rho_{\mathrm{occ}}S_f/\Delta\phi$ per field.
+
+\paragraph{Window boundary.} A self-switching Danckwerts inflow condition on each window, with
+$u_n=\max(0,\mathbf{u}^{\mathrm{tot}}\cdot\mathbf{n}_{\mathrm{in}})$:
+\begin{EQ}{SC-11}{eq:window_s}
+R^{\mathrm{win}}_s=\frac{\tanh(\tau/\tau_0)}{L_{\mathrm{ref}}\,\Delta\phi\,\lambda_{\mathrm{in}}}
+\left[\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}}\,u_n\big(\hat\phi-\hat\phi_{\mathrm{in}}\big)
+-\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2}\,D_{\parallel}\,\mathbf{n}_{\mathrm{in}}
+\cdot\nabla_{\tilde x}\hat\phi\right],
+\end{EQ}
+with $\lambda_{\mathrm{in}}=\min(1,(t_{\mathrm{ref}}/L_{\mathrm{ref}})u_n)^{-1}$ and
+$\tau_0=0.02$. A shut window ($u_n=0$) collapses to the zero-flux condition; the
+$\tanh(\tau/\tau_0)$ factor relaxes the jump between the hard $\tau=0$ field and the inflow
+value over the first 2\,\% of the horizon.
+
+\paragraph{Walls and doors.} Zero normal flux for CO$_2$ and moisture, a Robin condition for
+temperature:
+\begin{EQ}{SC-12}{eq:neumann}
+R^{\mathrm{N}}_f=\frac{1}{\Delta\phi_f}\ \mathbf{n}\cdot\nabla_{\tilde x}\phi_f,\qquad f\in\{C,x\},
+\end{EQ}
+\begin{EQ}{SC-13}{eq:robin}
+R^{\mathrm{Robin}}_T=\frac{1}{\Delta T}\left[\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}^2}
+\,\alpha_{\parallel}\,\mathbf{n}\cdot\nabla_{\tilde x}T
++\frac{t_{\mathrm{ref}}}{L_{\mathrm{ref}}}\,\gamma_{\mathrm{wall}}\big(T-T_{\mathrm{wall}}\big)\right],
+\end{EQ}
+with $T_{\mathrm{wall}}=T_{\mathrm{room}}$ the room reference, $\alpha_\parallel$ the third
+component of Eq.~\ref{eq:diff} and $\gamma_{\mathrm{wall}}=h_{\mathrm{wall}}/(\rho c_p)$;
+$\phi_f$ is the physical field and the gradient is with respect to $\bX$.
+
+\paragraph{Global conservation.} The room-mean budget, per scenario, with $V=413.44$\,m$^3$
+and $t_{\mathrm{ref}}=300$\,s; $\tau_w$ is the model's own mean wall-band temperature and
+$\gamma_{\mathrm{wall}}=h_{\mathrm{wall}}/(\rho c_p)$:
+\begin{EQ}{SC-14}{eq:budget}
+\begin{aligned}
+R^{\mathrm{glob}}_f=\frac{1}{\Delta\phi\,\lambda_{\mathrm{glob}}\,S_{\mathrm{acc}}}\bigg[&
+t_{\mathrm{ref}}\frac{\mathrm{d}\langle\phi_f\rangle}{\mathrm{d}t}
+-\frac{t_{\mathrm{ref}}}{V}\Big(N\,S_f+
+\underbrace{\sum_{k}A_k^{\mathrm{t}}u_{n,k}
+\big(\phi_{f,\mathrm{in}}-\langle\phi_f\rangle\big)}_{\text{window exchange}}\\
+&-\underbrace{A_{\mathrm{wall}}\gamma_{\mathrm{wall}}\big(\tau_w-T_{\mathrm{room}}\big)}_{\text{wall loss, }f=T}\Big)\bigg],
+\end{aligned}
+\end{EQ}
+with $\lambda_{\mathrm{glob}}=\max(1,(t_{\mathrm{ref}}/V)q_{\mathrm{in}})$ and the shut-room
+divisor
+\begin{EQ}{SC-15}{eq:acc}
+S_{\mathrm{acc}}=\operatorname{clamp}\!\left(
+\frac{(t_{\mathrm{ref}}/V)\,N\,S_f/\Delta\phi}{S_{\mathrm{ref}}},\,S_{\mathrm{floor}},\,1\right)
+\ \ (q_{\mathrm{in}}\le10^{-6}),\qquad S_{\mathrm{acc}}=1\ \ (q_{\mathrm{in}}>10^{-6}),
+\end{EQ}
+$S_{\mathrm{ref}}=0.12$, $S_{\mathrm{floor}}=0.22$. The divisor equalises the three fields'
+shut-room source signal (0.1197 for CO$_2$, 0.0274 for H$_2$O, 0.0420 for $T$ at 30 people) up
+to the floor; the empty shut room sits on the floor, so a drift that should be zero is
+weighted $20.7\times$ in squared terms.
+
+\paragraph{The psychrometric guard.} The moisture field must lie between 0 and saturation at
+the \emph{detached} temperature, so the transport residual cannot hide excess moisture by
+raising $T$:
+\begin{EQ}{SC-16}{eq:psy}
+R^{\mathrm{psy}}=\left[\frac{\operatorname{relu}\big(-x_{\mathrm{H_2O}}\big)
++\operatorname{relu}\big(x_{\mathrm{H_2O}}-x_{\mathrm{sat}}(T_{\mathrm{det}})\big)}{\Delta x}\right]^2,
+\qquad x_{\mathrm{sat}}(T)=\frac{p_{\mathrm{sat}}(T)}{P_{\mathrm{atm}}} .
+\end{EQ}
+
+\paragraph{The extremum hinge.} With non-negative sources, no point may fall below the
+minimum of the initial field and the inflow (and, for temperature, the room value), and a room
+with $N=0$ may not exceed their maximum. Writing the violation $u=\operatorname{relu}(\text{floor}
+-\phi)/\Delta\phi$ (and $u=\operatorname{relu}(\phi-\text{ceil})/\Delta\phi$ on the ceiling):
+\begin{EQ}{SC-17}{eq:ext}
+h(u)=u+u^2,\qquad
+R^{\mathrm{ext}}=\big\langle h\big(u_{\mathrm{floor}}\big)+h\big(u_{\mathrm{ceil}}\big)\big\rangle,
+\end{EQ}
+the linear part keeping a constant restoring gradient as the violation shrinks, the quadratic
+part making a gross violation expensive. It is pooled over the interior, the bulk and the door
+patch of the scenario, and added to each field's transport loss with weight
+$w_{\mathrm{ext}}=2.0$.
+
+\subsection{The twelve scalar losses}
+
+Each of the twelve keys is a mean square of its residual, per scenario, averaged over the
+batch:
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}lll@{}}
+\toprule
+Key & Residual & Floor \\
+\midrule
+pde\_co2 & $R^{\mathrm{CDR}}_C$ plus $w_{\mathrm{ext}}R^{\mathrm{ext}}_C$ & 0.5 \\
+pde\_h2o & $R^{\mathrm{CDR}}_x$ plus $w_{\mathrm{ext}}R^{\mathrm{ext}}_x$ plus $R^{\mathrm{psy}}$ & 0.5 \\
+pde\_temp & $R^{\mathrm{CDR}}_T$ plus $w_{\mathrm{ext}}R^{\mathrm{ext}}_T$ & 0.5 \\
+win\_co2, win\_h2o, win\_temp & $R^{\mathrm{win}}_s$ of Eq.~\ref{eq:window_s} & 0.75 \\
+bc\_co2, bc\_h2o & $R^{\mathrm{N}}$ (wall and door) of Eq.~\ref{eq:neumann} & 0.5 \\
+bc\_temp & $R^{\mathrm{Robin}}$ (wall) and $R^{\mathrm{N}}$ (door) of Eq.~\ref{eq:robin} & 0.5 \\
+mass\_co2, mass\_h2o, energy\_glob & $R^{\mathrm{glob}}_f$ of Eq.~\ref{eq:budget} & 1.75 \\
+\bottomrule
+\end{tabular}
+\end{center}
+One balancer with the same ReLoBraLo rule as Eqs.~\ref{eq:rebra}--\ref{eq:wupdate} weights the
+twelve keys, with those floors, $\alpha=0.95$, $\beta_{\mathrm{bal}}=0.99$; the total is
+$L=\sum_k w_kL_k$ as in Eq.~\ref{eq:total}. The three fields' sums share one warm-up, one
+ratio temperature and one lookback draw.
+
+\subsection{Schedule and gates of the scalar model}
+
+Two stages: a 5\,000-step warm-up at $10^{-3}\to5\times10^{-4}$ with 4\,096 interior points and
+a 2\,000-step ramp, then a 20\,000-step refinement at $5\times10^{-4}\to2.5\times10^{-5}$ with
+8\,192 interior points and residual-adaptive replacement every 1\,000 steps (pool 12\,000,
+fraction 0.15). Eight scenarios per step; rows 0--3 are the anchored ones (empty shut room,
+crowded shut room, flush, single window), the rest drawn. The scalar audit gates:
+\begin{center}
+\footnotesize
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llp{9.2cm}@{}}
+\toprule
+Gate & Value & Statement \\
+\midrule
+S1 & closed room & error of $\Delta C$, $\Delta x$, $\Delta T$ against the reference ($\mu=0$, $N>0$) \\
+S2 & monotone & CO$_2$ flush sequence at $t=0,15,60,300$\,s decreasing to the outdoor value \\
+S3 & near $>$ far & a near-field drop greater than the far-field drop in the three fields \\
+S4 & $>0$ & response slopes over $N=0/10/20/40$ positive \\
+S5 & $[0,100]$ & relative humidity inside 0--100\,\% and cooling with time \\
+S6 & $<10^{-6}$ & the $\tau=0$ field equals $\phi_0$ at the 25 anchors exactly \\
+S7 & 0 / 0 & the progress scenario stays above the CO$_2$ and temperature floors, RH in range \\
+\bottomrule
+\end{tabular}
+\end{center}
+\clearpage
+\appendix
+\section{The room}\label{ann:figures}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/room.png}
+\caption{Left: the room box $15.472\times9.168\times3.136$\,m, the six active inlets
+(\texttt{window\_1..6}), the two sealed panes (\texttt{window\_0}, \texttt{window\_7}) and the
+two doors (\texttt{door\_0}, \texttt{door\_1}), with the 40 occupancy spots at $z=1.2$\,m.
+Right: plan view in $x$--$y$; the inlets and the sealed panes stand on the plane $y=8.836$\,m,
+the doors on $y=0.0946$\,m, and the flow runs in $-y$. Rendered by
+\texttt{docs/summary/make\_figures.py} from \texttt{geometries/*.stl}.}
+\label{fig:room}
+\end{figure}
+
+The eight panes are the four-window wall plus its two ends: six open to the room (inlets) and
+two sealed (the outermost). Each aperture is cut from the envelope by an exact box, so the
+mask surface has a hole of the aperture's own size, and the mask distance is capped at the
+sealed and shut panes analytically (Eq.~\ref{eq:dwall}).
+
+\section{The voxel fluid field}\label{ann:voxels}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/voxel_fluid.png}
+\caption{The fluid domain on the production lattice $192\times128\times64$: the boolean result
+of the 6-connected flood fill of the passable nodes (Eq.~[Section~\ref{sec:lattice}]:
+$N_{\mathrm{fluid}}=1\,067\,194$ of $1\,572\,864$ nodes, $V_{\mathrm{fluid}}=413.4378$\,m$^3$).
+Left: horizontal slice at $z=1.54$\,m; the cut-outs are the pillars and the door throat.
+Middle: vertical slice at $y=4.53$\,m. Right: the fluid voxel centres, every third node,
+coloured by $z$.}
+\label{fig:voxels}
+\end{figure}
+
+The domain grid is built on \texttt{RoomVolume.stl} with the envelope intact and is not
+smoothed; the mask grid is built on the same lattice from the cut surface with one voxel of
+Gaussian smoothing (Section~\ref{sec:lattice}). The fill is seeded at the room centre and at
+each opening stepped 0.3\,m inward, uses the threshold $0.5\max_i h_i$ and 6-connectivity, and
+raises if it reaches the bounding box.
+
+\section{The wall mask and the length scales}
+
+\begin{figure}[htbp]
+\centering
+\includegraphics[width=\textwidth]{figures/wall_mask.png}
+\caption{Left: the hard wall mask $\ell(x)=\tanh(d_{\mathrm{wall}}/\delta_{\mathrm{wall}})$ at
+$z=1.54$\,m, Eq.~\eqref{eq:ell}; the dark rim is the 0.12\,m no-slip layer, and the dips at the
+pillars and at the two sealed panes are the exact caps of Eq.~\eqref{eq:dwall}. Right: the
+three length scales against the distance to the wall: the mask $\ell$ with
+$\delta_{\mathrm{wall}}=0.12$\,m, the aperture frame taper with $\delta_{\mathrm{frame}}=0.05$\,m,
+and the mixing length $l_m$ of Eq.~\eqref{eq:nut}.}
+\label{fig:mask}
+\end{figure}
+
+\section{Source index}
+
+Everything above is the state of the tree at 2026-12-28.
+\begin{itemize}\footnotesize
+  \item \path{training/train_rans_temperature.py} --- the flow and thermal model, \texttt{fourier\_mlp\_v12\_steady\_msrff}, 628\,622 parameters.
+  \item \path{training/train_scalars_pinn.py} --- the coupled scalar model, \texttt{scalars\_rff\_mlp\_v5}, 390\,531 parameters.
+  \item \path{training/rans_train.py} --- geometry, grid and flood fill.
+  \item \path{docs/build_model_docs.py} --- the same equations as the HTML model pages.
+  \item \path{docs/RANS_MODEL_SUMMARY.md} --- the flow protocol, constants and gates A1--A10.
+  \item \path{docs/agents/TRAINING_FAILURE_MODES.md} --- what each constant was measured to fix.
+  \item \path{docs/EVAL_2026-12-28_SCALARS_V5_FULL_RUN.md}, \path{docs/EVAL_2026-12-25_RANS_V11_FRESH.md} --- the evaluations of the last runs.
+  \item \path{docs/summary/make_figures.py} --- renders the annex figures from \texttt{geometries/*.stl} and the distance grid.
+\end{itemize}
+
+\end{document}
