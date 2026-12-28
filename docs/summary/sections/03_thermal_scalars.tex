@@ -1,0 +1,122 @@
+\section{Thermal head and coupled scalars v1/v2 (2026-12-15 -- 2026-12-22)}
+
+A temperature variable $\theta$ is added to the flow, then CO$_2$, water vapour and
+temperature are trained on the frozen flow.
+
+\begin{event}{E13}{2026-12-15}{Thermal fork: a temperature head on the flow, Richardson, effective diffusivity, audits A11--A14}
+\fm A warm start with a random thermal head collapsed the temperature field in the first stage
+and the run had to be stopped by a gate; a near-zero balancer reference saturated its ratio.
+\src{docs/EVAL_2026-12-16_RANS_V5_AND_SCALARS.md}
+\dec Fork the airflow trainer into a thermal script; a 12 $\to$ 5 head reading
+\texttt{hidden[0]} with a $\theta_{\mathrm{room}}$ baseline; buoyancy, energy, door and window
+thermal residuals; 8-D thermal sampling with a wall pool; audits A11--A13 plus A14, which stops
+a run whose temperature field has collapsed; floor the balancer ratios.
+\feat
+\begin{itemize}
+  \item Thermal scales and Richardson number; effective diffusivity $\tilde{\alpha}_{\mathrm{eff}}$.
+  \item \texttt{fourier\_mlp\_v5\_thermal\_branch}, 433\,989 parameters.
+  \item \texttt{--warm-start} from an airflow checkpoint with a fresh head.
+\end{itemize}
+\resid
+\eqref{res:energy}, \eqref{res:mom} with the buoyancy term, \eqref{res:win} thermal.
+\figs
+\begin{itemize}
+  \item Maximum-principle violation 8$\times$ the target; isothermal drift $\sim$2$\times$ \src{docs/EVAL_2026-12-16_RANS_V5_AND_SCALARS.md}
+  \item 433\,989 parameters, iteration 20\,000 \src{docs/EVAL_2026-12-16_RANS_V5_AND_SCALARS.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E14}{2026-12-17}{Loss plumbing: balancer warmup and floors, force-scale momentum, bounds and isothermal residuals}
+\fm The balancer's ratios saturated on a near-zero reference; momentum was not normalised on
+the force scale; interior points were shuffled after the parameter rows were tiled, so a
+parameter vector did not see its own points; the quiescent gate was too loose.
+\src{docs/EVAL_2026-12-18_SCALARS_READINESS.md}
+\dec Balancer warmup that honours floors with static weights, floors below the term count,
+force-scale normalised momentum, bounds and isothermal residuals, shuffle before tiling, a
+sharper quiescent gate with a forced low-speed buoyant sample, and three anchored scenario rows
+(empty closed, crowded closed, empty flush).
+\feat
+\begin{itemize}
+  \item Initial-field sampling widened to the indoor psychrometric envelope.
+  \item Scenario rows anchored instead of drawn.
+  \item Warmup preserves the weight ratios across the first steps.
+\end{itemize}
+\resid
+\eqref{res:energy}, \eqref{res:ic}, \eqref{res:cont:floored}.
+\figs
+\begin{itemize}
+  \item v6 run at 4\,710/20\,000 steps, 2.44\,s/step, ETA 05:30 \src{docs/EVAL_2026-12-18_SCALARS_READINESS.md}
+  \item S1 is a quiescent ($\mu = 0$) closed-room test where the flow is zero in v5 and v6 \src{docs/EVAL_2026-12-18_SCALARS_READINESS.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E15}{2026-12-18}{Thermal v6: a mixing-fraction temperature head, buoyancy branch, balanced window loss}
+\fm A decoupled pressure gradient produced NaN on MPS, the theta gradients were not hardened
+against it, and a non-finite loss term was not logged, so the run continued on garbage.
+\src{docs/EVAL_2026-12-18_RANS_THERMAL.md}
+\dec A mixing-fraction temperature head with its own buoyancy branch and a balanced window
+loss; bypass \texttt{torch.cat} and detach the mixing path in the derivative graph; harden the
+theta gradients on MPS; log any non-finite loss term.
+\feat
+\begin{itemize}
+  \item Six-channel mixing-fraction head, bounded by construction.
+  \item Buoyancy branch in the velocity and pressure ansatz.
+  \item Fixed colour ranges on the progress images.
+\end{itemize}
+\resid
+\eqref{res:energy} (mixing form), \eqref{res:mom} (buoyancy branch).
+\figs
+\begin{itemize}
+  \item 10 of 18 checks pass \src{docs/EVAL_2026-12-18_RANS_THERMAL.md}
+  \item A13 $+0.00138$\,m/s against a target of $> +0.02$; A11 2.55\,$^\circ$C against $<0.3$ \src{docs/EVAL_2026-12-18_RANS_THERMAL.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E16}{2026-12-21}{Thermal v7: a thermal-pressure branch in the buoyancy head}
+\fm Buoyancy stayed absent (A13); no single-open window case existed above $\mu = 0.15$, so the
+one-window corner was never trained; $z$ momentum carried no weight behind the buoyancy
+residual. \src{docs/EVAL_2026-12-22_RANS_FINETUNE_5.md}
+\dec Add a thermal-pressure branch to the buoyancy head with a v6 $\to$ v7 warm start, floor
+$z$ momentum at 1.5, sample one single-open window above $\mu = 0.15$ per batch, and lower the
+A10 spread threshold to 0.15 for a one-window ladder.
+\feat
+\begin{itemize}
+  \item \texttt{fourier\_mlp\_v7\_buoyancy\_pressure}, 486\,217 parameters.
+  \item Four stages of 12\,000 steps; 1.16\,s/step on MPS.
+  \item Buoyancy probe: 64-point ring 1.5\,m inward of a window.
+\end{itemize}
+\resid
+\eqref{res:mom} with the thermal-pressure branch, \eqref{res:energy}.
+\figs
+\begin{itemize}
+  \item A13 $-7.7\mathrm{e}{-6}$\,m/s against $> 0.02$\,m/s (ft4: $+0.00023$) \src{docs/EVAL_2026-12-22_RANS_FINETUNE_5.md}
+  \item Vertical momentum residual rms 0.0202/0.0183 $\to$ 0.0007/0.0014 \src{docs/EVAL_2026-12-22_RANS_FINETUNE_5.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E17}{2026-12-22}{Transient v8 (one global time) and coupled scalars v1/v2}
+\fm The local per-window $\tau$ carried no window index, so the transient learned in stage 1
+was destroyed by the stage-2 handoff; the scalar gates read their reference from the command
+line instead of the checkpoint; a relative-humidity column without temperature is not a unique
+humidity; progress images used per-iteration colour ranges; a killed run left nothing to
+resume from. \src{docs/EVAL_2026-12-22_RANS_TRANSIENT_COLLAPSE_AND_SCALARS.md}
+\dec One global time coordinate for v8 with a 3-time progress figure and audit A15; the scalar
+trainer reads the backbone at the scalar time; gate the outdoor conditioning by window opening
+and the time gate by the flow $Q^*$; normalise the PDE and window residuals by advection; a
+Robin closed-room temperature expectation (S1); S2 flush at 0/15/60/300\,s; periodic audits;
+graceful SIGINT with \texttt{model\_interrupted.pth} and \texttt{--resume}.
+\feat
+\begin{itemize}
+  \item \texttt{scalars\_rff\_mlp\_v1} / \texttt{v2} on a frozen flow checkpoint.
+  \item \texttt{audit\_every} knob with per-step audit files.
+  \item Elapsed seconds and balancer weights in \texttt{loss\_history.csv}.
+\end{itemize}
+\resid
+\eqref{res:energy} (global $t$), \eqref{res:trans} with the source, \eqref{res:exchange},
+\eqref{res:psychro}.
+\figs
+\begin{itemize}
+  \item Stage 1: $\tau = 0$ at 0.0005\,m/s and 22.00\,$^\circ$C; after stage 2 $\tau = 0$ carries 0.3330\,m/s \src{docs/EVAL_2026-12-22_RANS_TRANSIENT_COLLAPSE_AND_SCALARS.md}
+  \item Scalar v2 run stopped at 6\,051/20\,000 of stage 2, total step 11\,053, no final file \src{docs/EVAL_2026-12-22_RANS_TRANSIENT_COLLAPSE_AND_SCALARS.md}
+\end{itemize}
+\end{event}
