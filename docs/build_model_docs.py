@@ -1651,8 +1651,10 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                     "n<sub>people</sub> S<sub>person</sub> / &Delta;&phi;</code> is 0.1197 "
                     "(CO&#8322;), 0.0274 (H&#8322;O) and 0.0420 (T) at 30 people; "
                     "<code>&kappa; = min(1, max(0.22, E / 0.12))</code> divides the global "
-                    "residual in a shut occupied room (q<sub>in</sub> &le; 1e-6 m&sup3;/s) so "
-                    "all three budgets normalise to 0.12."
+                    "residual in every shut room (q<sub>in</sub> &le; 1e-6 m&sup3;/s), the "
+                    "empty anchor row included: there E = 0 sits on the 0.22 floor, so a drift "
+                    "out of a flat empty room is weighted 20.7&times; in L&sup2;. All three "
+                    "budgets normalise to 0.12."
                 ),
             ),
             (
@@ -1712,7 +1714,7 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "room-mean budget",
                 "Global conservation term per scenario; the exchange is the room-mean "
                 "form Q<sub>in</sub> (&phi;<sub>in</sub> &minus; &lang;&phi;&rang;), normalised "
-                "by max(1, t<sub>ref</sub> Q<sub>in</sub> / V) and, in a shut occupied room, "
+                "by max(1, t<sub>ref</sub> Q<sub>in</sub> / V) and, in a shut room, "
                 "divided by &kappa;.",
             ),
         ),
@@ -1738,8 +1740,14 @@ MODEL_PAGES: tuple[ModelPage, ...] = (
                 "soft hinge, not a hard clamp: one pooled penalty, the mean of u + u&sup2; with "
                 "u the floor violation divided by the field span (linear, so the restoring "
                 "gradient does not vanish at small violations), added to the interior PDE "
-                "terms at weight 5.0 for interior, bulk and door-patch points. The "
+                "terms at weight 2.0 for interior, bulk and door-patch points; the empty shut anchor "
+                "row is drawn flat (no spatial perturbation), so its N = 0 clamp is exact. The "
                 "psychrometric condition is a squared soft penalty."
+            ),
+            (
+                "Sampling: interior, window, door and wall times are warped to early "
+                "transients (&tau; = U<sup>1.3</sup>); the global-budget point is uniform "
+                "U(0, 1) so late-time equilibrium is covered."
             ),
             (
                 "The S1 temperature gate compares with a 1-D Robin slab (0.7813 K at 30 "
