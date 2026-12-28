@@ -1,0 +1,49 @@
+\section{Timeline at a glance}
+
+The 27 events in order. Column 4 is the failure mode that ended the stage, column 5 the
+decision that answered it; the sections after the table give each event its features,
+residuals and measured figures.
+
+{\small
+\setlength{\tabcolsep}{4pt}
+\begin{longtable}{@{}p{0.5cm}p{1.4cm}p{3.0cm}p{5.0cm}p{5.0cm}@{}}
+\caption{Work timeline, 2026-09-15 to 2026-12-28.}\label{tab:timeline}\\
+\toprule
+ID & Date & Protocol & Failure mode & Decision \\
+\midrule
+\endfirsthead
+\toprule
+ID & Date & Protocol & Failure mode & Decision \\
+\midrule
+\endhead
+\bottomrule
+\endfoot
+E1 & 09-15--09-17 & families 01--07 & raw units saturate tanh; fields constant & per-layout input scale in the checkpoint \\
+E2 & 11-28--11-30 & family 08 openings & wall from the wrong STL; soft wall terms too small & envelope from air volume and obstacles, per-face \\
+E3 & 12-02--12-09 & families 09--11 & unscaled outputs, exchange sign, sensor inlet, independent draws & output scale table, exchange sign, ambient inlet, derived outlet \\
+E4 & 12-09--12-10 & family 12, first audit & closed room gains CO$_2$; conservative form is a lever & advective form only; quantile sampling; pinned IC \\
+E5 & 12-10 & one-scenario batch & mixed-scenario batch cancels; live bar is a lever & scenario drawn once; detached bar; family 13 \\
+E6 & 12-10--12-11 & reverted levers & re-weighting and bar normalisation move the neighbour & reverted, numbers kept; weights frozen \\
+E7 & 12-11 & families parked & wall term never binds (walls 0.76--0.80 of interior) & park 01--13; change protocol to a hard mask \\
+E8 & 12-11 & flow RANS & a soft wall cannot hold a boundary layer & distance grid, fluid mask, eight terms, audit \\
+E9 & 12-12 & grid leak & flood fill leaks into the air shell; shut room not still & fix the domain; per-door ratio; gates; floors \\
+E10 & 12-12--12-13 & conservation & slab sampled 1/9; A4 7.74$\times$ too large & per-row slab; A4 dimensionless; door flux; time warp \\
+E11 & 12-14 & \texttt{fourier\_mlp\_v3} & gated net cost; lift took parameters & lifted MLP, linear door, warm start, A10 \\
+E12 & 12-14--12-15 & audit is the verdict & residual 0.00000 at iteration 0; ratio rose as residual fell & not-divergence-free test field; quote physical units \\
+E13 & 12-15 & thermal fork & warm start collapses the temperature field & theta head, buoyancy, A14 stops a collapse \\
+E14 & 12-17 & loss plumbing & balancer saturates on a near-zero reference & warmup and floors; force-scale momentum; shuffle first \\
+E15 & 12-18 & thermal v6 & NaN from the decoupled pressure gradient on MPS & v6 mixing head; harden theta gradients; log non-finite \\
+E16 & 12-21 & thermal v7 & buoyancy absent; one-window corner never sampled & thermal-pressure branch; $\mu>0.15$ sample; z floor \\
+E17 & 12-22 & transient v8, scalars v1/v2 & local $\tau$ collapses at the window joins; gate reads the default & global time; A15; gated conditioning \\
+E18 & 12-23 & v9 potential IC & causal weights collapse to zero after the first bin & potential basis; fixed-scale weights; $0^+$ gate \\
+E19 & 12-23 & v10 engine & calibration gates fail; ten backward passes per step & two-band RFF, 5$\times$320 SiLU; floor 0.15; shared derivatives \\
+E20 & 12-23--12-24 & v11 steady & corners never sampled; divisors too large at low speed & corner sampling; $\mu_{\mathrm{mean}}$ divisors; shut panes in the mask \\
+E21 & 12-24--12-25 & warm-start ft1--ft6 & energy term measured in the wrong units & detached velocity, local transport divisor, shut inlet mask \\
+E22 & 12-25--12-26 & v11 fresh 36k & warm start hides the IC; one balancer budget for both & from scratch, RAR off, annealed $\alpha$, two groups \\
+E23 & 12-26 & v12 decoupled head & optimiser moved $T$ instead of the flow & six-channel head, $\theta$ detached \\
+E24 & 12-27 & scalars v3 & linearised backbone loses the jets; guard pays for itself & flow queries; frozen prior; detached-$T$ guard \\
+E25 & 12-27 & scalars v4 & prior damps the exchange 7--10$\times$; 20/256 under the floor & temperature-only prior; door-outflow budget; S7 \\
+E26 & 12-27--12-28 & scalars v5 prior-free & prior does the loss's work; 75/256 under the floor & prior-free RFF, hinge 2.0, room-mean budget \\
+E27 & 12-28 & open fronts & envelope leak, S4 and S3 still fail & one line per open item, the structural fix named \\
+\end{longtable}
+}
