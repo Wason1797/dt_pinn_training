@@ -190,6 +190,17 @@ def test_sample_bulk_tau_is_uniform():
     assert float((draws > 0.8).mean()) > 0.17
 
 
+def test_s1_3d_iso_provenance_is_pinned_to_the_production_grid():
+    from training.train_scalars_pinn import (
+        S1_3D_ISO_EXPECTED_TEMP_C,
+        s1_3d_iso_expected_temp_c,
+    )
+
+    assert S1_3D_ISO_EXPECTED_TEMP_C == 0.9759
+    assert s1_3d_iso_expected_temp_c((192, 128, 64)) == 0.9759
+    assert s1_3d_iso_expected_temp_c((96, 64, 32)) is None
+
+
 def test_make_scalar_batch_shapes_and_scenario_rows():
     from tests.scalars_support import smoke_room
     from training.train_scalars_pinn import (
@@ -482,6 +493,7 @@ def test_audit_reports_all_six_gates(tmp_path):
     ):
         assert isinstance(result[key], float), key
     assert result["S1_expected_temp_c"] > result["S1_expected_temp_0d_c"]
+    assert "S1_expected_temp_3d_iso_c" not in result  # smoke grid is 96x64x32
 
 
 def test_install_stop_handlers_sets_the_stop_flag_for_sigint_and_sigterm():

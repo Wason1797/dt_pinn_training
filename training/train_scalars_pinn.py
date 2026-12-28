@@ -3150,6 +3150,27 @@ def closed_room_expected_delta_slab_robin(
     return float(np.trapezoid(theta, dx=dx) / length)
 
 
+S1_3D_ISO_GRID_DIMS = (192, 128, 64)
+S1_3D_ISO_EXPECTED_TEMP_C = 0.9759
+
+
+def s1_3d_iso_expected_temp_c(grid_dims: Sequence[int]) -> float | None:
+    """Isotropic 3-D diffusion-Robin S1 reference (K) on the production mask, else None.
+
+    Solved on the exact 192 x 128 x 64 fluid mask: dT/dt = div(D grad T) + q with
+    D = ALPHA_M + d_occ(30) = 7.28975e-3 m2/s, Robin at GAMMA_WALL on every mask wall face
+    except the two door apertures (468.04 m2 Robin, 5.46 m2 Neumann), q = SOURCE_HEAT times
+    the 30-spot OccupancySpotField, T(0) = T_room = 20 C, 300 s. Crank-Nicolson dt = 5 s
+    reads 0.9759 K (backward Euler 0.9679 at dt = 10 s, 0.9719 at dt = 5 s, Richardson
+    0.9759); the well-mixed limit reproduces the closed-form 0-D 0.7567 K to 0.1 %.
+    Provenance only: it omits the vertical Richardson damping d_z and the buoyancy advection
+    w_buoy of the trainer's own residual, so S1_expected_temp_c stays the 1-D slab.
+    """
+    if tuple(int(dim) for dim in grid_dims) != S1_3D_ISO_GRID_DIMS:
+        return None
+    return S1_3D_ISO_EXPECTED_TEMP_C
+
+
 def move_scenario_setup(
     setup: ScenarioSetup, device: torch.device | str, dtype: torch.dtype
 ) -> ScenarioSetup:
@@ -3455,6 +3476,9 @@ def audit_scalars_field(
         S1_expected_temp_0d_c=expected["temp_c"],
         S1_expected_temp_adiab_c=adiabatic["temp_c"],
     )
+    iso_3d_c = s1_3d_iso_expected_temp_c(grids.domain.dims)
+    if iso_3d_c is not None:
+        numbers["S1_expected_temp_3d_iso_c"] = iso_3d_c
     err_co2 = abs(delta_co2 - expected["co2_ppm"]) / expected["co2_ppm"]
     err_x = abs(delta_x - expected["x_h2o"]) / expected["x_h2o"]
     err_temp = abs(delta_temp - expected_temp) / expected_temp
