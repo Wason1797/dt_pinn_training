@@ -1,0 +1,126 @@
+\section{Flow RANS, data-free (2026-12-11 -- 2026-12-15)}
+
+The room becomes a voxel mask, the wall a hard constraint, and the field a single
+Fourier-lifted MLP evaluated inside the fluid volume.
+
+\begin{event}{E8}{2026-12-11}{New protocol: geometry, distance grid, fluid mask, eight loss terms, audit}
+\fm A soft wall weight cannot hold a centimetre boundary layer (E7: 2\,000 wall points 0.47\,m
+apart, walls 0.76--0.80 of the interior speed) and a field described by point samples has no
+incompressible volume. \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Build a 192 $\times$ 128 $\times$ 64 distance grid, flood fill the fluid volume with
+6-connectivity, make \texttt{FluidMask} an \texttt{nn.Module}, evaluate the masked field,
+the residuals and eight loss terms with a balancer, and judge the run by \texttt{audit.json}
+(A1--A8) written by the run itself.
+\feat
+\begin{itemize}
+  \item Hard wall mask and quiescent gate inside the forward pass.
+  \item Whole field dimensionless; two physical arrays exported for ParaView.
+  \item Four stages, each with a fresh optimiser, scheduler and balancer.
+\end{itemize}
+\resid
+\eqref{res:cont}, \eqref{res:mom} (transient and steady), \eqref{res:wall}, \eqref{res:win},
+\eqref{res:door}, \eqref{res:flux}, \eqref{res:ic} (window joins).
+\figs
+\begin{itemize}
+  \item 382\,788 parameters, 6 layers $\times$ 256 wide, $n_f$ 64 \src{docs/RANS_MODEL_SUMMARY.md}
+  \item $\mathrm{Re}_0 = 6.409\times10^{6}$; 1\,067\,194 fluid nodes \src{docs/RANS_MODEL_SUMMARY.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E9}{2026-12-12}{The grid leak and the first gates}
+\fm The fluid domain leaked into the air shell outside the building, so the mask was not the
+room; a shut room was not exactly still; continuity and the two flux terms had no floor and a
+sealed batch divides by $\sim$0. \src{docs/RANS_MODEL_SUMMARY.md}
+\dec Fix the fluid seed and the fill domain, report the mass ratio per door, add a parameter
+gate that makes a shut room exactly still, require four interior planes to carry the inflow,
+floor continuity and the flux terms, weight 30\,000 steps to the filling windows, and write a
+stopped run as resumable rather than final.
+\feat
+\begin{itemize}
+  \item Per-door mass ratio in the audit, not only the total.
+  \item Parameter gate: $\mu = 0$ returns exactly zero speed (A3).
+  \item Audit archived per iteration, not only the newest.
+\end{itemize}
+\resid
+\eqref{res:cont:floored} (floored continuity), \eqref{res:flux} (floored), \eqref{res:slab}.
+\figs
+\begin{itemize}
+  \item A3 maximum speed at $\mu = 0$: 0.000\,m/s, exact \src{docs/RANS_MODEL_SUMMARY.md}
+  \item A8 door share 0.5303/0.4697, spread 0.0116 \src{docs/RANS_MODEL_SUMMARY.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E10}{2026-12-12 -- 2026-12-13}{Conservation accounting: the slab term, A4, door flux, the time warp}
+\fm The slab term sampled a ninth of what its comment claimed; A4 read 7.74$\times$ too large
+because it multiplied a dimensionless ratio by $L_{\mathrm{ref}}$; the doors had no
+normalised mass statement at all. \src{docs/RANS_MODEL_SUMMARY.md}
+\dec Sample the slab as its comment says with a per-row budget, make A4 dimensionless, add
+\texttt{door\_flux} normalised by $q_{\mathrm{ref}}$ with its own floor, warp every $\tau$
+window with the same law, add a slab in the throat and jets to the far wall, and spend
+32\,000 steps with window 1 taking $+2\,000$.
+\feat
+\begin{itemize}
+  \item \texttt{door\_flux}: door throughput over the imposed window inflow (A9).
+  \item One time warp per window (\texttt{warped\_tau}, \texttt{tau\_power}).
+  \item Throat slab planes as sampled surfaces with a per-row budget.
+\end{itemize}
+\resid
+\eqref{res:slab}, \eqref{res:flux}, \eqref{res:door}; A4 is
+$\overline{|\tilde{\nabla}\cdot\tilde{\mathbf{u}}|}/\overline{|\tilde{\mathbf{u}}|}$ with no
+$L_{\mathrm{ref}}$ factor.
+\figs
+\begin{itemize}
+  \item A9 door throughflow 0.9592 against 1.0 \src{docs/RANS_MODEL_SUMMARY.md}
+  \item A4 divergence ratio 0.3728 on the 32\,000-step checkpoint \src{docs/RANS_MODEL_SUMMARY.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E11}{2026-12-14}{\texttt{fourier\_mlp\_v3}: the plain Fourier-lifted MLP replaces the gated net}
+\fm The gated dual-stream net's step cost and parameter count, a lift that took the parameters
+through the features, sealed panes lost on resume, a state dict from another architecture
+loading silently, and one host transfer per loss term. \src{docs/RANS_MODEL_SUMMARY.md}
+\dec Lift space only so the parameters enter linearly; skew-symmetric advection; a linear door
+condition ($\tilde{p} = 0$ and a scaled zero normal gradient); the window term scaled to one
+window speed; sealed panes exact in the mask; wall distance 1.0 voxel (1.5 closes the inlet
+apertures); one optimiser saved with the balancer weights; \texttt{--warm-start}; refuse a
+state dict from another architecture by name; audit A10 (discharge must rise with every
+parameter).
+\feat
+\begin{itemize}
+  \item \texttt{fourier\_mlp\_v3}: 6 $\times$ 256, $n_f$ 64, split velocity and pressure heads.
+  \item 10\,250 interior points (250 in the bulk stratum) in one graph.
+  \item Chunked residual-adaptive refinement in stages 3 and 4.
+\end{itemize}
+\resid
+\eqref{res:mom} (skew-symmetric), \eqref{res:door} (linear), \eqref{res:win}.
+\figs
+\begin{itemize}
+  \item A1 door outflow / window inflow 1.067; A9 0.991 \src{docs/RANS_EVAL_i25996.md}
+  \item A5 wall shear slope 0.611 against a target of 1.0 \src{docs/RANS_EVAL_i25996.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E12}{2026-12-14 -- 2026-12-15}{The audit is the verdict}
+\fm A continuity residual read 0.00000 at iteration 0 (an unwired term, or a synthetic field
+divergence-free by construction) and A2 fell 97 $\to$ 21 while the momentum residual rose
+0.0115 $\to$ 0.0173\,m/s$^2$ as $U^2/L$ grew 6.3$\times$; a gate divided by a flat span once
+printed 9178\,\%. \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Assert every residual is non-zero on a field that is not divergence-free ($u$ depending
+on $y$, $v$ on $x$, $w$ on $z$); quote the residual beside its scale in physical units when a
+ratio moves by more than $\sim$2$\times$; fall back to an absolute tolerance on a flat
+reference; judge from bucket means, two scenarios that must differ and a tensor audit, never
+the last loss line.
+\feat
+\begin{itemize}
+  \item Gate catalogue A1--A10 with a fixed reference point each.
+  \item Field sweep over speeds and closing patterns; case-by-case mass balance.
+  \item Reading rule: conservation gates and response gates move apart.
+\end{itemize}
+\resid
+A4 (divergence), A5 (wall slope), A6 (sensitivity), A7 (inlet fidelity), A9 (throughflow).
+\figs
+\begin{itemize}
+  \item A4 1.475; A6 0.514 / 0.479 on the SIGINT snapshot at 25\,996 \src{docs/RANS_EVAL_i25996.md}
+  \item Run 2 final A1 0.699 against run 3 1.067 \src{docs/RANS_EVAL_i25996.md}
+\end{itemize}
+\end{event}

@@ -1,0 +1,224 @@
+\section{Mesh-free room PINNs, families 01--13 (2026-09-15 -- 2026-12-11)}
+
+Thirteen trainer families sample the room's interior (and the walls, windows and doors) as
+points and train on the residual at each point. The family, its config and its input set:
+
+\begin{center}
+\small
+\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}clp{12.4cm}@{}}
+\toprule
+\# & Trainer & Inputs $\to$ outputs \\
+\midrule
+01 & \texttt{01\_train\_steady} & $x,y,z \to u,v,w,p,c$ \\
+02 & \texttt{02\_train\_time\_dependent} & $x,y,z,t \to u,v,w,p,c$ \\
+03 & \texttt{03\_finetune\_initial\_velocity} & staged 02, an initial velocity specified on the command line \\
+04 & \texttt{04\_train\_parametric} & $+$ inlet speed \\
+05 & \texttt{05\_train\_parametric\_occupancy} & $+$ inlet speed, people \\
+06 & \texttt{06\_train\_parametric\_multi\_window} & $+$ eight window speeds, people \\
+07 & \texttt{07\_train\_parametric\_multi\_window\_tanh} & $+$ tunable network \\
+08 & \texttt{08\_train\_parametric\_openings} & 39 inputs $\to$ 7 fields \\
+09 & \texttt{09\_train\_parametric\_openings\_finetune} & staged 08 \\
+10 & \texttt{10\_train\_parametric\_openings\_occupancy} & 40 inputs $\to$ 7 fields, people as a source \\
+11 & \texttt{11\_train\_parametric\_openings\_ventilation} & 40 inputs, heat lost at the air-change rate \\
+12 & \texttt{12\_train\_parametric\_openings\_ventilation\_time\_induced} & 40 inputs, time modulates the hidden layers \\
+13 & \texttt{13\_train\_decoupled} & one script, two stages: flow $+$ thermal, then scalars on the frozen flow \\
+\bottomrule
+\end{tabular}
+\end{center}
+
+\src{README.md}
+
+\begin{event}{E1}{2026-09-15 -- 2026-09-17}{Families 01--07: steady, transient, IC fine-tune, parametric inlet, occupancy, eight windows, tunable network}
+\fm Inputs in raw units (metres, seconds, ppm, $^\circ$C) saturate every activation (mean
+$|\text{activation}|$ 0.99--1.0), so the physics residual is identically 0.00000 from
+iteration 0 while the loss falls to 8.75 at 39\,000 iterations and every field is constant
+(CO$_2$ 1843 ppm). \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Map each column to about $[-1,1]$ with one (scale, offset) pair per layout name, apply it
+in the single assembler that builds the feature vector, store the pair in the checkpoint as
+\texttt{input\_scale} / \texttt{input\_offset}, and gate a random batch through the real
+architecture on mean $|\text{activation}| < 0.9$.
+\feat
+\begin{itemize}
+  \item Point-sampled residuals over interior, walls, windows and doors.
+  \item Weighted loss sum with a per-term weight schedule.
+  \item Checkpoint restore and SIGINT handling; tunable depth, width, activation (07).
+\end{itemize}
+\resid
+\eqref{res:cont}, \eqref{res:mom} (transient form with the first term), \eqref{res:trans} in
+its advective form; the initial condition and the probes enter as data terms.
+\figs
+\begin{itemize}
+  \item Loss 8.75 at 39\,000 iterations with CO$_2$ flat at 1843 ppm \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item Mean $|\text{activation}|$ 0.99--1.0 under raw-unit inputs \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E2}{2026-11-28 -- 2026-11-30}{Family 08: 39 inputs to 7 fields, no-slip on the room's real boundary}
+\fm The wall surface came from \texttt{RoomVolume\_Walls.stl}, which omits 0.7\,m$^2$ of floor
+in a room of 138.6\,m$^2$ of planes, and the wall terms were raw (m/s)$^2$ averaged over a
+batch that is $\sim$81\,\% obstacle faces (1506 of 1856 cells), reading 0.264 against a window
+term of 10 while the field crossed the walls at 1.8$\times$ the interior speed.
+\src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Build the envelope from the air volume plus the obstacle bodies, carry one boolean per
+point, weight each face by its own envelope area, normalise no-penetration by $0.05\,U$ and
+no-slip by $0.30\,U$ (the references V1/V2 use), weight only the wall normal term, and set
+width 412 for the comparison run (5\,s/it against 210\,s/it at 512).
+\feat
+\begin{itemize}
+  \item 39-column feature vector from the measured probe positions.
+  \item Six envelope faces penalised per face under one weight.
+  \item Base and fine-tune stages booked as two runs.
+\end{itemize}
+\resid
+\eqref{res:cont}, \eqref{res:mom}, \eqref{res:trans}, \eqref{res:wall} (soft form, per face).
+\figs
+\begin{itemize}
+  \item 1506 of 1856 wall cells are obstacle faces; 11\,\% of the area \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item Width 384 at 5\,s/it against 210\,s/it at 512 \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E3}{2026-12-02 -- 2026-12-09}{Families 09--11: fine-tune, occupancy as a source, ventilation exchange, sealed-room sampler}
+\fm The humidity ratio (7e-3\,kg/kg) started $\sim$250\,$\sigma$ from its target with an IC
+term of $\sim$1e4; the CO$_2$ exchange had the wrong sign ($dC/dt = S + (Q/V)(C - C_{\mathrm{in}})$);
+its inlet was the window sensor 70\,cm inside the glass; dispersion had no exchange term at
+all; the occupant source (4.9e-4 after $/c_{\mathrm{ref}}$, against an advective term of
+$\sim$3.7e-2) gave a 2--9\,\% response to 40 people; door speeds drew uniform on [0,5] so a
+sealed room had probability zero; window and door speeds were independent, continuity had no
+solution and the wall datum absorbed it (V6 leak $-3.65$\,m$^3$/s).
+\src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec A per-channel \texttt{output\_scale} / \texttt{output\_offset} table (u/v/w 1\,m/s, p
+10\,Pa, CO$_2$ 779/1204, T 4.2/21.2, W 0.00396/0.00729) applied once for both architecture
+branches; $-\text{exchange}$ on CO$_2$ behind \texttt{scalar\_exchange: bool = False}; ambient
+420\,ppm as the inlet; the same term on dispersion; the outlet derived from the inflow
+($v_{\mathrm{door}} = Q_{\mathrm{window}}/A_{\mathrm{door}}$, discharge 1.0); door closed flags
+and a sealed family that records its histogram; people as an input column, not a weight.
+\feat
+\begin{itemize}
+  \item Ventilation exchange at the air-change rate on heat, moisture and CO$_2$.
+  \item Sealed-room sampling with a recorded histogram.
+  \item Opening floor 0.001\,m/s and a 0.05\,s ramp, both in the checkpoint.
+\end{itemize}
+\resid
+\eqref{res:exchange}, \eqref{res:ramp}; the exchange joins \eqref{res:trans}.
+\figs
+\begin{itemize}
+  \item Occupancy response 2--9\,\% against the 0.493\,ppm/s the physics gives \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item V6 envelope leak $-3.65$\,m$^3$/s from independent window and door speeds \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E4}{2026-12-09 -- 2026-12-10}{Family 12 and the first audit: advective transport, quantile sampling, pinned initial condition}
+\fm A closed room gained CO$_2$ at $+0.5$\,ppm/s with nobody in it ($+1.6$\,\% in 300\,s)
+because $\mathbf{u}\cdot\nabla c$ conserves only where $\nabla\cdot\mathbf{u} = 0$ and the
+model's own mean $|\nabla\cdot\mathbf{u}| \approx 1.6\mathrm{e}{-2}$\,1/s; the conservative
+form shipped as \texttt{37907f3} and was removed as \texttt{bee84c3} one day later because its
+divergence correction is proportional to the continuity residual, so the optimiser lowered the
+transport residual by raising $\phi$; probes drawn uniformly on $[388, 3759]$\,ppm put every
+case near 2073\,ppm against a measured median of 536\,ppm; nine independent draws made a
+uniformly elevated room impossible ($<10^{-9}$); ranges were guessed; the IC was rebuilt by
+interpolation. \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Keep the advective form, one caller one form, no switch; draw probes through measured
+quantiles (p1/p10/p50/p90/p99 knots), one shared room quantile per case plus clamped jitter
+for most of each batch, and assert the drawn deciles; cover the measured maximum; pin the nine
+probe positions at $t = 0$ to their own values.
+\feat
+\begin{itemize}
+  \item Audit on the equations (A), the envelope (V) and the scalar budgets (S).
+  \item Gate V7: the room mean must move at least 50\,ppm over the horizon.
+  \item Time-induced network, CO$_2$ exchange term, measured initial conditions.
+\end{itemize}
+\resid
+\eqref{res:trans} (advective, no $c\,\nabla\cdot\mathbf{u}$); \eqref{res:budget} as the gate's
+reference. New in this event: nothing beyond the sampling rules.
+\figs
+\begin{itemize}
+  \item Room gains $+0.5$\,ppm/s with nobody in it; $+1.6$\,\% in 300\,s \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item Probe draw peaks at 2073\,ppm against a measured median of 536\,ppm \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E5}{2026-12-10}{One scenario per batch, the detached reference, family 13, the structural wall layer, the curriculum}
+\fm Every wall point drew its own scenario, so a leak at 5\,m/s cancelled one at 0.05\,m/s (loss
+0.03 of the admitted flow against an audit of $-7.3$ of 4.47\,m$^3$/s); the wall terms divide
+by $0.05\,U_{\mathrm{int}}$ taken from the same batch, so the optimiser inflated the interior
+speed instead (ratio 0.76--0.92 for 250 iterations, walls 355 $\to$ 218 $\to$ 302); the
+face-flux term entered as $1.7\mathrm{e}{-3}$ beside a window term of order 3 and the leak
+drifted to 18.7\,m$^3$/s, 4.2$\times$ what the openings admit; deleting a term touches six
+places and failed as a \texttt{NameError} on the first checkpoint save.
+\src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Draw the scenario once per batch and expand it (\texttt{aadc00a}); pass
+\texttt{interior\_speed.detach()} as an explicit reference (\texttt{265e4b4}); divide the face
+flux by the admitted flow, floored at 0.05\,m$^3$/s and Huber-capped; budget 20k $+$ 20k
+iterations; family 13 as one script with two stages; carry no-penetration as a structural
+layer; Fourier backbone for families 11--13; a stepped curriculum ladder; grep a term across
+trainer and configs before deleting it.
+\feat
+\begin{itemize}
+  \item Envelope flux stated as the square of the leak over the admitted air.
+  \item Curriculum ladder with per-stage case weights.
+  \item Decoupled family 13: flow $+$ thermal, then each scalar on the frozen flow.
+\end{itemize}
+\resid
+Weighted objective $L = \sum_i w_i r_i$; \eqref{res:flux} at iteration 0 reads 254.7 for walls
+against 8.6 for the windows.
+\figs
+\begin{itemize}
+  \item Envelope leak 18.7\,m$^3$/s, 4.2$\times$ the admitted air \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item Loss read 0.03 of the admitted flow while the audit measured $-7.3$ of 4.47\,m$^3$/s \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E6}{2026-12-10 -- 2026-12-11}{Two reverted levers (negative results, kept in the record)}
+\fm Bar-normalising the equation block (divide continuity and momentum by $U/L$ and $U^2/L$ so
+each reads 1.0 at the audit tolerance) gave \texttt{phy} 16.4 $\to$ 0.62 $\to$ 0.08 then
+69.1 $\to$ 30.7 $\to$ 44.8 and walls 197 $\to$ 245 then 334--589; \texttt{walls=4} took walls
+0.264 $\to$ 0.185 while windows and doors gave back $\sim$0.03, and 8:1 on the tangential term
+took windows 0.13 $\to$ 0.40; ten times the wall weight moved \texttt{walls\_n} 258 $\to$ 231
+(11\,\% against a MAD of 40) while IC paid 0.51 $\to$ 0.97 and \texttt{phy} 0.010 $\to$ 0.020.
+\src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Revert both and keep the numbers in a comment at the site; standing policy: new
+physical or data terms are allowed, changed existing weights are not; after a re-weight read
+the competing residual and weight that term up, staying inside [1.0, 1.5].
+\feat
+\begin{itemize}
+  \item Weight policy: \texttt{walls\_normal} 1.0, \texttt{windows} 3.0.
+  \item \texttt{walls\_tangential} 0.1 in the base run, 0.9 in the fine-tune.
+  \item Weights expressed as \texttt{loss\_weights} plus \texttt{schedule.loss\_weights}.
+\end{itemize}
+\resid
+No new equation; the weighted objective of E5.
+\figs
+\begin{itemize}
+  \item \texttt{walls\_n} 258 $\to$ 231 at ten times the weight, inside the noise \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item IC 0.51 $\to$ 0.97 and \texttt{phy} 0.010 $\to$ 0.020 for that trade \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
+
+\begin{event}{E7}{2026-12-11}{The thirteen families are parked and the protocol changes}
+\fm The wall term never binds: walls carry 0.76--0.80 of the interior speed against a 0.05 bar
+(\texttt{walls\_n} $\approx$ 230--340, the bar needs 258$\times$), the per-face term is
+10--100$\times$ the pointwise term and the field still leaks $\sim$26\,m$^3$/s; 2\,000 wall
+points 0.47\,m apart, reused for 500 iterations, cannot carry a centimetre boundary layer;
+S4 and S3 still fail; a 30\,000-iteration W384 checkpoint trained before two physics commits
+collapsed a sealed room from 19.0\,$^\circ$C to 2.1\,$^\circ$C and 668 $\to$ 189\,ppm (below
+the 420\,ppm ambient), leaked $-7.27$\,m$^3$/s against 4.47 admitted, and drew its strongest
+inflow through a closed window. \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\dec Park all thirteen families under \texttt{training/old\_protocols/} with their configs,
+verifiers and generated documents; change protocol so the geometry becomes a mask and the wall
+a hard constraint; quarantine any checkpoint whose metadata predates the tree.
+\feat
+\begin{itemize}
+  \item Parked families still run; the README keeps their table.
+  \item Verifiers kept: openings setup, wall boundary, geometry match.
+  \item New protocol starts from the room itself: STL geometry only, no measurements.
+\end{itemize}
+\resid
+\eqref{res:cont}, \eqref{res:mom}, \eqref{res:trans} as the parked families train them.
+\figs
+\begin{itemize}
+  \item Walls 0.76--0.80 of the interior speed against a 0.05 bar \src{docs/agents/TRAINING_FAILURE_MODES.md}
+  \item Sealed room collapsed 19.0 $\to$ 2.1\,$^\circ$C, 668 $\to$ 189\,ppm \src{docs/agents/TRAINING_FAILURE_MODES.md}
+\end{itemize}
+\end{event}
