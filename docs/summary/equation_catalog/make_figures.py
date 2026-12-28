@@ -22,7 +22,7 @@ import numpy as np
 from matplotlib.patches import Patch as MplPatch
 from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-REPO = Path(__file__).resolve().parents[2]
+REPO = Path(__file__).resolve().parents[3]
 OUT = Path(__file__).resolve().parent / "figures"
 
 

@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SUMMARY = REPO / "docs" / "summary"
+SUMMARY = REPO / "docs" / "summary" / "timeline"
 MASTER = SUMMARY / "pinn_work_timeline.tex"
 BANNED = (
     "hermes",

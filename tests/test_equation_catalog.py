@@ -4,7 +4,7 @@ import subprocess
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SUMMARY = REPO / "docs" / "summary"
+SUMMARY = REPO / "docs" / "summary" / "equation_catalog"
 DOC = SUMMARY / "equation_catalog.tex"
 BANNED = (
     "hermes",
