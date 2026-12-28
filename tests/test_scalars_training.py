@@ -165,6 +165,21 @@ def test_sample_scenario_setup_anchors_empty_closed_and_flush_rows():
     assert float(setup.window_mus[2].sum()) >= FLUSH_WINDOW_MU_RANGE[0]
 
 
+def test_sample_scenario_setup_row0_is_a_flat_empty_anchor():
+    from tests.scalars_support import smoke_room
+    from training.train_scalars_pinn import parse_args, sample_scenario_setup
+
+    _, grids, fluid = smoke_room()
+    cfg = parse_args(["--flow-checkpoint", "f.pth", "--smoke"])
+    setup = sample_scenario_setup(np.random.default_rng(11), cfg, grids, fluid)
+    assert float(setup.n_people[0]) == 0.0
+    assert float(setup.window_mus[0].abs().max()) == 0.0
+    assert float(setup.coefficients[0, :, 1:].abs().max()) == 0.0
+    assert float(setup.blob_amplitudes[0].abs().max()) == 0.0
+    assert float(setup.coefficients[0, :, 0].min()) > 0.0
+    assert float(setup.coefficients[1, :, 1:].abs().max()) > 0.0
+
+
 def test_make_scalar_batch_shapes_and_scenario_rows():
     from tests.scalars_support import smoke_room
     from training.train_scalars_pinn import (

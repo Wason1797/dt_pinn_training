@@ -1443,6 +1443,9 @@ def sample_scenario_setup(
                 1.0
             )
     coefficients = sample_scenario_coefficients(rng, batch)
+    # Row 0 is the flat empty anchor: one constant Phi_0 (beta0 only) so the N = 0 extremum
+    # bound p0_min == p0_max is exact and no 24-point wall-mean noise rides into energy_glob.
+    coefficients[0, :, 1:] = 0.0
     # Wall/room temperature is anchored to the initial room-mean temperature the
     # network observes through the 25 temperature anchors (beta_0 of T_0), not an
     # independent unobserved parameter.
@@ -1463,6 +1466,7 @@ def sample_scenario_setup(
         low = magnitudes[:, 0:1]
         high = magnitudes[:, 1:2]
         blob_amplitudes[index] = signs * rng.uniform(low, high, size=(3, 2))
+    blob_amplitudes[0] = 0.0  # the flat anchor carries no blobs either
     c_amb = rng.uniform(400.0, 460.0, batch)
     rh_in = rng.uniform(20.0, 90.0, batch)
     x_in = rh_to_xh2o_np(t_in, rh_in)
