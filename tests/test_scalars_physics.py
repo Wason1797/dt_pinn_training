@@ -718,7 +718,7 @@ def test_shut_accumulation_scale_equalises_h2o_and_temp_with_co2():
         assert abs(
             expected_norm(source, delta_phi) / divisor - SHUT_ACCUMULATION_REF
         ) < (1e-6 * SHUT_ACCUMULATION_REF)
-    # a floor for small occupancy, no scaling in an open room or an empty closed room
+    # a floor for small occupancy and for the empty shut anchor; no scaling in an open room
     assert (
         abs(
             float(
@@ -739,12 +739,23 @@ def test_shut_accumulation_scale_equalises_h2o_and_temp_with_co2():
         == 1.0
     )
     assert (
-        float(
-            shut_accumulation_scale(
-                torch.tensor([0.0]), shut, SOURCE_H2O, volume, DELTA_X
+        abs(
+            float(
+                shut_accumulation_scale(
+                    torch.tensor([0.0]), shut, SOURCE_H2O, volume, DELTA_X
+                )
             )
+            - SHUT_ACCUMULATION_FLOOR
         )
-        == 1.0
+        < 1e-6
+    )
+    # a Python scalar occupancy is accepted (setup.n_people[index] callers)
+    assert (
+        abs(
+            float(shut_accumulation_scale(0, shut, SOURCE_H2O, volume, DELTA_X))
+            - SHUT_ACCUMULATION_FLOOR
+        )
+        < 1e-6
     )
     # the shut threshold is q_in <= 1e-6 m3/s: 1e-9 fires, 1e-3 does not
     fired = float(

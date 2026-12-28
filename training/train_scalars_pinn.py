@@ -1158,7 +1158,7 @@ SHUT_ACCUMULATION_FLOOR = 0.22
 
 
 def shut_accumulation_scale(
-    n_people: torch.Tensor,
+    n_people: torch.Tensor | float,
     q_in_m3_s: torch.Tensor,
     source_rate: float,
     volume_m3: float,
@@ -1171,17 +1171,20 @@ def shut_accumulation_scale(
     ``(t_ref / V) * N * source_rate / delta_phi``: 0.1197 for CO2, 0.0274 for H2O and 0.0420
     for temperature at 30 people, so the H2O term is 19x weaker in L2 and temperature 8x.
     Dividing by ``clamp(expected / SHUT_ACCUMULATION_REF, SHUT_ACCUMULATION_FLOOR, 1.0)``
-    equalises all three to ``SHUT_ACCUMULATION_REF`` up to the floor; a room with an open
-    window (``q_in > 1e-6``) or no people is returned unchanged.
+    equalises all three to ``SHUT_ACCUMULATION_REF`` up to the floor. Every shut room
+    (``q_in <= 1e-6``) is divided, the empty one included: there expected is 0 and the
+    divisor sits on the 0.22 floor, so a drift that should be exactly zero is weighted
+    20.7x in L2. A room with an open window (``q_in > 1e-6``) is returned unchanged.
     """
-    is_shut_occupied = (q_in_m3_s <= 1e-6) & (n_people > 0.0)
+    people = torch.as_tensor(n_people, dtype=q_in_m3_s.dtype, device=q_in_m3_s.device)
+    is_shut = q_in_m3_s <= 1e-6
     expected_norm = (
-        (t_ref / float(volume_m3)) * n_people * float(source_rate) / float(delta_phi)
+        (t_ref / float(volume_m3)) * people * float(source_rate) / float(delta_phi)
     )
     ratio = torch.clamp(
         expected_norm / SHUT_ACCUMULATION_REF, min=SHUT_ACCUMULATION_FLOOR, max=1.0
     )
-    return torch.where(is_shut_occupied, ratio, torch.ones_like(ratio)).detach()
+    return torch.where(is_shut, ratio, torch.ones_like(ratio)).detach()
 
 
 DEFAULT_SCALAR_FLOOR_PDE = 0.5
