@@ -316,6 +316,14 @@ $L_k$ & loss term $k$: mean square of its residual & -- \\
 $w_k$ & balancer weight of term $k$ & -- \\
 $\lambda_s$ & scale divisor of a residual ($s\in$ force, continuity, window, mass, energy) & -- \\
 $L$ & weighted total $\sum_k w_kL_k$ & -- \\
+\multicolumn{3}{@{}l}{\textit{divisors and derived symbols}}\\
+$\lambda_c,\lambda_f,\lambda_w,\lambda_e$ & continuity, momentum force, window speed, energy transport divisors (Eqs.~\ref{eq:div_c}--\ref{eq:energy_scale}) & -- \\
+$\lambda_q,\lambda_{\mathrm{glob}},\lambda_{\mathrm{adv}},\lambda_{\mathrm{in}}$ & mass, budget, advection and inflow divisors & -- \\
+$\gamma_k$ & window thermal blend $g_k\,\mathrm{frame}(x)$ & -- \\
+$T_v,x_{\mathrm{sat}}$ & virtual temperature and saturation mole fraction & K, -- \\
+$\hat\phi,\hat S$ & scaled field and scaled source & -- \\
+$R^{\mathrm{CDR}}$ & scalar transport residual (Eq.~\ref{eq:cdr}) & -- \\
+$S_{\mathrm{ref}},S_{\mathrm{floor}}$ & shut-room accumulation reference and floor (0.12, 0.22) & -- \\
 \multicolumn{3}{@{}l}{\textit{scalar model specifics}}\\
 $\rho_{\mathrm{occ}}(\bX,N)$ & occupancy spot density (Eq.~\ref{eq:occ}) & m$^{-3}$ \\
 $D_\parallel,D_z$ & parallel and vertical effective diffusivity & m$^2$/s \\
@@ -380,7 +388,7 @@ $1\,572\,864$ nodes. Two scalar fields live on the nodes: the \emph{domain} dist
 intact) and the \emph{mask} distance (envelope cut at every aperture). The domain grid is not
 smoothed; the mask grid is blurred by one voxel of Gaussian smoothing and re-clamped to zero
 where its raw value is below half the largest spacing:
-\begin{equation}
+\begin{equation}\large
 d^{\mathrm{mask}}\leftarrow \mathrm{gauss}_1\!\left(|d_{\mathrm{raw}}|\right),\qquad
 d^{\mathrm{mask}}=0\ \text{where}\ |d_{\mathrm{raw}}|<0.5\max_i h_i .
 \end{equation}
@@ -391,7 +399,7 @@ Let $P=\{n:d^{\mathrm{domain}}(n)>0.5\max_i h_i\}$ be the set of passable nodes.
 is the union of the 6-connected components of $P$ that contain a seed: the room centre and each
 opening centre stepped $0.3$\,m along $\mathbf{n}_{\mathrm{in}}$. No erosion and no dilation is
 applied. The result is
-\begin{equation}
+\begin{equation}\large
 N_{\mathrm{fluid}}=1\,067\,194\ \text{nodes},\qquad
 V_{\mathrm{fluid}}=N_{\mathrm{fluid}}\,\prod_i h_i=413.4378\ \mathrm{m^3}
 \quad (67.85\ \%\ \text{of the lattice}).
@@ -410,7 +418,7 @@ replace it where the lattice cannot hold the geometry:
 \item nothing else.
 \end{enumerate}
 For a point $x$ and a degenerate box $[l_k,r_k]$ the point-to-box distance is
-\begin{equation}
+\begin{equation}\large
 d_{\mathrm{rect}}(x;k)=\Big\|\max\!\big(l_k,\min(x,r_k)\big)-x\Big\|_2 ,
 \qquad
 g_k(\mu_k)=\tanh\!\left(\frac{\mu_k}{\Delta_{\mathrm{inlet}}}\right)\in[0,1],
@@ -441,7 +449,7 @@ $\ell$ is the hard wall: it is $\ell=0$ on the wall and $\to1$ in the core, and 
 multiplied into the velocity, so the no-slip condition is structural. $\psi$ is the quiescent
 gate: $\psi(\mu=0)=0$ exactly, so a room with every window shut has $\bU=0$ identically, and
 $\psi(0.01,0,\dots)=0.987$ at the weakest single-window draw. The frame taper of an aperture is
-\begin{equation}
+\begin{equation}\large
 \mathrm{frame}(x)=\tanh\!\left(\frac{d_{\mathrm{edge}}(x)}{\delta_{\mathrm{frame}}}\right),
 \qquad \delta_{\mathrm{frame}}=0.05\ \mathrm{m},
 \end{equation}
@@ -453,7 +461,7 @@ aperture's rectangle (the minimum over the two in-plane axes).
 \subsection{The eleven columns}
 
 Both networks of the flow family and the scalar family's flow queries read the same row
-\begin{equation}
+\begin{equation}\large
 \mathbf{F}=\big(\tilde x,\tilde y,\tilde z,\ \mu_1,\dots,\mu_6,\ \thetav_{\mathrm{in}},\
 \thetav_{\mathrm{room}}\big)\in\mathbb{R}^{11},
 \end{equation}
@@ -470,7 +478,7 @@ space only, so $\mu$ and $\thetav$ enter the network linearly.
 
 \subsection{Dimensionless quantities the residuals use}
 
-\begin{equation}
+\begin{equation}\large
 \bU=\frac{\mathbf{u}}{U_{\mathrm{ref}}},\qquad
 \tilde p=\frac{p}{\rho U_{\mathrm{ref}}^2},\qquad
 \bX\text{ as in Eq.~\ref{eq:features}},\qquad
@@ -505,7 +513,7 @@ state dict, so a checkpoint rebuilds it exactly.
 
 Let $W_1\in\mathbb{R}^{320\times262}$, $b_1\in\mathbb{R}^{320}$ and, for $\ell=2\dots5$,
 $W_\ell\in\mathbb{R}^{320\times320}$:
-\begin{equation}
+\begin{equation}\large
 \mathbf{h}_1=\mathrm{SiLU}(W_1\mathbf{e}+b_1),\qquad
 \mathbf{h}_\ell=\mathrm{SiLU}(W_\ell\mathbf{h}_{\ell-1}+b_\ell),\qquad \ell=2,\dots,5 .
 \end{equation}
@@ -518,18 +526,18 @@ depth five layers, from the run default.
 $\mathbf{V}\in\mathbb{R}^{3\times320}$ (the default PyTorch initialisation).
 
 \paragraph{Pressure head.} A two-layer head on $\mathbf{h}_5$:
-\begin{equation}
+\begin{equation}\large
 p_{\mathrm{raw}}=\mathbf{p}_2\,\mathrm{SiLU}(\mathbf{p}_1\mathbf{h}_5+\mathbf{b}_{p1})+b_{p2},
 \qquad \mathbf{p}_1\in\mathbb{R}^{64\times320}.
 \end{equation}
 
 \paragraph{Temperature head.} Decoupled from the trunk: it reads the encoding itself,
-\begin{equation}
+\begin{equation}\large
 \mathbf{t}_0=\big[\mathbf{e},\ \thetav_{\mathrm{in}},\ \thetav_{\mathrm{room}},\
 g_1,\dots,g_6\big]\in\mathbb{R}^{270},\qquad g_k=\tanh\!\left(\mu_k/\Delta_{\mathrm{inlet}}\right),
 \end{equation}
 through two width-128 SiLU layers to six logits:
-\begin{equation}
+\begin{equation}\large
 \mathbf{z}=\mathbf{T}_3\,\mathrm{SiLU}\big(\mathbf{T}_2\,\mathrm{SiLU}(\mathbf{T}_1\mathbf{t}_0
 +\mathbf{b}_{t1})+\mathbf{b}_{t2}\big)+b_{t3}\in\mathbb{R}^{6},
 \end{equation}
@@ -539,7 +547,7 @@ $1-(1-0.0180)^6=0.1032$ and a single open window at $0.0180$.
 
 \paragraph{Buoyancy head.} It reads the first trunk layer, the eight parameters, the six shut
 gates and the detached mixing fraction,
-\begin{equation}
+\begin{equation}\large
 \mathbf{b}=\mathbf{B}_3\,\mathrm{SiLU}\big(\mathbf{B}_2\,\mathrm{SiLU}(
 \mathbf{B}_1[\mathbf{h}_1,\mathbf{F}_{4:11},g_1,\dots,g_6,m_{\mathrm{detached}}])
 +\cdots\big)\in\mathbb{R}^{4},
@@ -590,7 +598,7 @@ R_c=J_{ii}=\nabla\cdot\bU .
 \end{EQ}
 The gradient of the divergence, $\partial_i R_c=\sum_j\partial_jJ_{ij}$, falls out of the nine
 Laplacian passes at no extra cost, and the strain rate is symmetric:
-\begin{equation}
+\begin{equation}\large
 \tilde S_{ij}=\tfrac12\big(J_{ij}+J_{ji}\big)=
 \tfrac12\left(\frac{\partial \tilde u_i}{\partial \tilde x_j}
 +\frac{\partial \tilde u_j}{\partial \tilde x_i}\right).
@@ -721,7 +729,7 @@ would be five to eight orders smaller under the squared loss and the row would p
 \subsection{The wall thermal condition and the sealed panes}
 
 Near-wall nodes (the lattice band of width 0.04\,m, 1\,600 nodes per step) carry
-\begin{equation}
+\begin{equation}\large
 R^{\mathrm{wall}}_t=\thetav-\thetav_{\mathrm{room}} ,
 \end{equation}
 the wall relaxing to the room reference. The two sealed end panes carry the zero-velocity
@@ -790,7 +798,7 @@ $\mu_{\mathrm{ref}}=0.5$,
 \lambda_f=\frac{\max\Big[(\mu_{\max}u_r)^2,\ \mathrm{Ri}_0\,|\thetav_{\mathrm{in}}-\thetav_{\mathrm{room}}|,\
 F_{\min}\Big]}{(\mu_{\mathrm{ref}}u_r)^2},\quad F_{\min}=0.012,\quad \lambda_f=1\ (\mu_{\max}=0),
 \end{EQ}
-\begin{equation}
+\begin{equation}\large
 L_{\mathrm{mom},i}=\left\langle\left(R_{m,i}/\lambda_f\right)^2\right\rangle,\qquad
 i=x,y,z .
 \end{equation}
@@ -981,9 +989,9 @@ supplied by the v12 backbone and never trained here.
 \Delta\phi&=\big(\Delta C,\,\Delta x,\,\Delta T\big)=(1000,\ 0.015,\ 30).
 \end{aligned}
 \end{EQ}
-Hence $\hat C=(C-420)/1000$, $\hat x=(x-0.010)/0.015$, $\hat T=(T-10)/30$. The physical unit
-of each field is kept through the system: the network works in physical units and only the
-residuals are divided by $\Delta\phi$.
+Hence $\hat C=(C-420)/1000$, $\hat x=(x-0.010)/0.015$, $\hat T=(T-10)/30$. The field itself is
+carried in physical units: the head output is multiplied by $\Delta\phi$ (Eq.~\ref{eq:scalar_field})
+and the residuals are divided by $\Delta\phi$.
 
 \subsection{The psychrometric relations}
 
@@ -1041,7 +1049,7 @@ with $\varphi_y=\tfrac12\big(1-\cos(\pi\tilde y/\ell_y)\big)$: a constant, a lin
 Gaussian column per window, a mixing profile and two vertical terms. The initial field of a
 field $f$ is $\phi_0^{f}(\bX)=\Phi_0(\bX)^\top\boldsymbol{\beta}^{f}$ with a 12-vector
 $\boldsymbol{\beta}^{f}$; zero-mean Gaussian blobs may be added,
-\begin{equation}
+\begin{equation}\large
 \phi_0^{f}(\bX)\leftarrow \phi_0^{f}(\bX)+\sum_{k=1}^{2}a_{k}^{f}
 \exp\!\left(-\frac{\|x-x_k\|^2}{2\sigma_{\mathrm{blob}}^2}\right),\qquad
 \sigma_{\mathrm{blob}}=0.6\ \mathrm{m}.
@@ -1148,7 +1156,7 @@ w_b=C_{\mathrm{buoy}}\sqrt{g\,L_{\mathrm{buoy}}\,
 where $T_v$ is the virtual temperature of Eq.~\eqref{eq:psyconv} from the predicted $T$ and
 $x_{\mathrm{H_2O}}$, and $\overline{T_v}$ its room mean. The velocity that carries the scalars
 is the flow field plus the buoyant vertical speed,
-\begin{equation}
+\begin{equation}\large
 \mathbf{u}^{\mathrm{tot}}=\big(u,\ v,\ w+w_b\big),\qquad u,v,w\ \text{from the frozen backbone in m/s}.
 \end{equation}
 
